@@ -653,14 +653,31 @@ impl App {
                     bail!(NOT_ALLOWED);
                 }
                 let cache = crate::extensions::cache_root().with_file_name("python");
-                let python = python::prepare(&cache, &self.cfg.python.env_packages()).await?;
+                let cfg = &self.cfg.python;
+                let (python, spark) = match python::prepare(&cache, &cfg.env_packages()).await {
+                    Ok(python) => (
+                        python,
+                        if cfg.spark {
+                            "1".to_owned()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    // SQLFrame is ucnb's addition: if it cannot be installed (say, a clash with
+                    // the user's own packages), plain Python cells must still work.
+                    Err(e) if cfg.spark => (
+                        python::prepare(&cache, &cfg.packages).await?,
+                        format!("its package (sqlframe) could not be installed: {e:#}"),
+                    ),
+                    Err(e) => return Err(e),
+                };
                 let callback = format!("http://127.0.0.1:{}/py/sql", self.port);
                 let kernel = python::Kernel::start(
                     &python,
                     &callback,
                     self.cfg.server.max_rows,
                     session,
-                    self.cfg.python.spark,
+                    &spark,
                 )?;
                 let mut calls = self.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
                 calls.token = Some(kernel.token.clone());
@@ -723,6 +740,10 @@ async fn py_stop(State(app): S, Json(b): Json<PyStopBody>) -> Json<Value> {
 #[derive(Deserialize)]
 struct PySqlBody {
     sql: String,
+    /// Only to be looked at: give back the first `max_rows` rows and say
+    /// whether there were more, instead of refusing. Never for computing.
+    #[serde(default)]
+    preview: bool,
 }
 
 /// One call from the running Python process: checked against its token,
@@ -816,14 +837,24 @@ async fn py_sql(
     headers: axum::http::HeaderMap,
     Json(b): Json<PySqlBody>,
 ) -> std::result::Result<Response, ApiError> {
-    let ipc = python_call(&app, &headers, move |app, call| {
+    let (ipc, truncated) = python_call(&app, &headers, move |app, call| {
         let result = app
             .engine
             .run_stoppable(&b.sql, true, Some(&call.id), call.stop)?;
-        whole(result, app.cfg.server.max_rows, "this query returns")
+        if b.preview {
+            return Ok((result.to_ipc()?, result.truncated));
+        }
+        Ok((
+            whole(result, app.cfg.server.max_rows, "this query returns")?,
+            false,
+        ))
     })
     .await?;
-    Ok(arrow_reply(ipc))
+    let cut = [(
+        HeaderName::from_static("x-ucnb-truncated"),
+        HeaderValue::from(u16::from(truncated)),
+    )];
+    Ok((cut, arrow_reply(ipc)).into_response())
 }
 
 /// `_sqldf` for a Python cell: what the last SQL cell of its notebook produced.

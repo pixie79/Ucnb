@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use ucnb::config::Config;
 use ucnb::server::{App, router};
 
+/// One test at a time: a test here sets an environment variable for the whole
+/// test process, and starting Python reads the environment.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Server {
     base: String,
     http: reqwest::Client,
@@ -55,6 +59,7 @@ impl Server {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python_is_off_unless_configured_and_needs_consent() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let off = Server::start("").await;
     let (status, body) = off
         .post(
@@ -98,6 +103,7 @@ async fn python_is_off_unless_configured_and_needs_consent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     if std::process::Command::new("uv")
         .arg("--version")
         .output()
@@ -107,7 +113,8 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         return;
     }
     // A secret in ucnb's environment that Python must not inherit.
-    // SAFETY: set before any Python is started; the other test in this file starts none.
+    // SAFETY: the tests in this file run one at a time (`ONE_AT_A_TIME`), so nothing else
+    // is reading the environment or starting Python while this is set.
     unsafe { std::env::set_var("DATABRICKS_TOKEN", "dapi-must-not-leak") };
     let s = Server::start("[server]\nmax_rows = 50\n[python]\nenabled = true").await;
 
@@ -554,6 +561,7 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
 /// PySpark-style code, translated by SQLFrame and run as SQL through ucnb.
 #[tokio::test(flavor = "multi_thread")]
 async fn spark_code_runs_as_sql_through_ucnb() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     if std::process::Command::new("uv")
         .arg("--version")
         .output()
@@ -623,7 +631,8 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         write["error"].is_string(),
         "writing through spark must not work: {write}"
     );
-    // More rows than max_rows is refused loudly when collected, and capped when only shown.
+    // More rows than max_rows is refused loudly when collected. When only shown it is cut,
+    // and says so: that flag is what stops a job saving a short file.
     let big = s
         .run("spark.sql('SELECT * FROM range(1000)').collect()")
         .await;
@@ -633,9 +642,54 @@ async fn spark_code_runs_as_sql_through_ucnb() {
             .is_some_and(|e| e.contains("more than 50 rows")),
         "{big}"
     );
-    let capped = s.run("spark.sql('SELECT * FROM range(1000)')").await;
+    for (code, cut) in [
+        ("spark.sql('SELECT * FROM range(1000)')", true),
+        ("display(spark.sql('SELECT * FROM range(1000)'))", true),
+        ("spark.sql('SELECT * FROM range(50)')", false),
+        ("display(spark.sql('SELECT * FROM range(50)'))", false),
+    ] {
+        let shown = s.run(code).await;
+        assert!(
+            shown["error"].is_null() && shown["arrow"].is_string(),
+            "{code}: {shown}"
+        );
+        assert_eq!(shown["truncated"], cut, "{code}");
+    }
+
+    // A table wider than max_rows columns can still be opened, and one that has been
+    // replaced is described again rather than remembered.
+    let wide = (0..120)
+        .map(|i| format!("{i} AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let q = json!({"sql": format!("CREATE TABLE wide AS SELECT {wide}"), "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+    assert_eq!(
+        s.run(
+            "len(spark.table('wide').columns), spark.table('wide').select('c119').collect()[0][0]"
+        )
+        .await["text"],
+        "(120, 119)"
+    );
+    let replaced = s
+        .run("import pyarrow as pa\nucnb.table('totals', pa.table({'z': [1], 'y': [2]}))\nspark.table('totals').columns")
+        .await;
+    assert_eq!(replaced["text"], "['z', 'y']", "{replaced}");
+    let batches = s
+        .run("sum(b.num_rows for b in df.toArrow(batch_size=2))")
+        .await;
+    assert_eq!(batches["text"], "3", "{batches}");
+
+    // If SQLFrame cannot be installed alongside the user's packages, Python cells still
+    // work and `spark` says why it is missing.
+    let clash =
+        Server::start("[python]\nenabled = true\nspark = true\npackages = ['sqlframe<4.13']").await;
+    assert_eq!(clash.run("1 + 1").await["text"], "2");
+    let why = clash.run("spark.table('x')").await;
     assert!(
-        capped["error"].is_null() && capped["arrow"].is_string(),
-        "{capped}"
+        why["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("could not be installed")),
+        "{why}"
     );
 }

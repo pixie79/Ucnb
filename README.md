@@ -487,11 +487,11 @@ each and a `SHA256SUMS` file:
 | `windows-x86_64` | Windows (also runs on Windows arm64, under emulation) |
 
 ```zsh
-git tag v0.4.0
+git tag v0.5.0
 ```
 
 ```zsh
-git push origin v0.4.0
+git push origin v0.5.0
 ```
 
 - Each binary has DuckDB and its `httpfs`, `delta` and `unity_catalog`

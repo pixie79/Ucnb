@@ -26,7 +26,8 @@ import pyarrow as pa
 URL = os.environ.pop("UCNB_PY_URL")
 TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
-SPARK = os.environ.pop("UCNB_SPARK", "") == "1"
+# "1": give cells a `spark`. Empty: not switched on. Anything else: why it could not be.
+SPARK = os.environ.pop("UCNB_SPARK", "")
 # This process's private folder; ucnb picks up tables left here by name.
 DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -40,7 +41,7 @@ _requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
 
 
-def _call(path, body):
+def _call(path, body, info=None):
     request = urllib.request.Request(
         URL.rsplit("/", 1)[0] + path,
         data=json.dumps(body).encode(),
@@ -50,6 +51,8 @@ def _call(path, body):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request) as response:
+            if info is not None:
+                info["truncated"] = response.headers.get("x-ucnb-truncated") == "1"
             return response.read()
     except urllib.error.HTTPError as e:
         try:
@@ -116,9 +119,15 @@ def _as_table(value, shown=False):
     if isinstance(value, _NoSpark):
         return None
     if type(value).__module__.startswith("sqlframe.") and hasattr(value, "toArrow"):
-        # shortcut: a result of exactly MAX_ROWS rows shows no "more rows" note;
-        # count the rows first if that note ever matters.
-        return (value.limit(MAX_ROWS) if shown else value).toArrow()
+        if not shown:
+            return value.toArrow()
+        # Only to look at: ucnb cuts it at max_rows and says whether there was more.
+        global _previewing, _preview_cut
+        _previewing, _preview_cut = True, False
+        try:
+            return value.toArrow()
+        finally:
+            _previewing = False
     if isinstance(value, pa.Table):
         return value
     if isinstance(value, pa.RecordBatch):
@@ -146,13 +155,30 @@ class _NoSpark:
         return "<spark unavailable: %s>" % self._why
 
 
+_previewing = False
+_preview_cut = False
+
+
+def _spark_sql(query):
+    """What `spark` runs its SQL with: ucnb.sql(), or a capped look when only displaying."""
+    global _preview_cut
+    if not _previewing:
+        return sql(query)
+    info = {}
+    table = pa.ipc.open_stream(_call("/sql", {"sql": str(query), "preview": True}, info)).read_all()
+    _preview_cut = info["truncated"]
+    return table
+
+
 def _make_spark():
     if not SPARK:
         return _NoSpark("not switched on. Set spark = true under [python] in ucnb's config; it runs PySpark-style code as SQL")
+    if SPARK != "1":
+        return _NoSpark(SPARK)
     try:
         import ucnb_spark
 
-        return ucnb_spark.session(sql)
+        return ucnb_spark.session(_spark_sql)
     except Exception as e:  # a SQLFrame this shim does not fit must not take Python cells down with it
         return _NoSpark("could not be set up with the installed SQLFrame (%s: %s)" % (type(e).__name__, e))
 
@@ -168,7 +194,7 @@ def display(value):
     if table is None:
         print(value)
     else:
-        _displayed = table
+        _displayed = (table, _preview_cut)
 
 
 _scope["display"] = display
@@ -211,7 +237,7 @@ def _load_sqldf(rev):
 
 
 def _run(code, sqldf=None):
-    global _displayed
+    global _displayed, _preview_cut
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
     _displayed = None
@@ -223,13 +249,15 @@ def _run(code, sqldf=None):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             exec(compile(tree, "<cell>", "exec"), _scope)
             value = eval(compile(ast.Expression(last.value), "<cell>", "eval"), _scope) if last else None
+        _preview_cut = False
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             table = _as_table(value, shown=True)
+        cut = _preview_cut
         if table is None and _displayed is not None:
             # The last display() of the cell, when the cell does not end in a table itself.
-            table = _displayed
+            table, cut = _displayed
         if table is not None:
-            reply["truncated"] = table.num_rows > MAX_ROWS
+            reply["truncated"] = cut or table.num_rows > MAX_ROWS
             table = table.slice(0, MAX_ROWS)
             sink = pa.BufferOutputStream()
             with pa.ipc.new_stream(sink, table.schema) as writer:

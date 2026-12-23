@@ -165,13 +165,14 @@ fn random() -> Result<String> {
 impl Kernel {
     /// Start `python` with nothing from ucnb's environment: no Databricks
     /// or cloud credentials, and a home folder of its own.
-    /// `spark`: also give cells a PySpark-style `spark` (the environment must have SQLFrame).
+    /// `spark`: `"1"` to give cells a PySpark-style `spark` (the environment must
+    /// have SQLFrame), empty for none, or the reason it could not be set up.
     pub fn start(
         python: &Path,
         callback: &str,
         max_rows: usize,
         session: &str,
-        spark: bool,
+        spark: &str,
     ) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("ucnb-py-{}", &random()?[..16]));
         std::fs::create_dir_all(&dir)?;
@@ -200,7 +201,7 @@ impl Kernel {
             .env("UCNB_PY_URL", callback)
             .env("UCNB_PY_TOKEN", &token)
             .env("UCNB_MAX_ROWS", max_rows.to_string())
-            .env("UCNB_SPARK", if spark { "1" } else { "" })
+            .env("UCNB_SPARK", spark)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

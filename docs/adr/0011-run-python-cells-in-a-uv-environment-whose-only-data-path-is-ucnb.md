@@ -71,6 +71,14 @@ Option 1, in steps. Built: the uv process, state across cells, the scoped callba
 - Pros: fast calls.
 - Cons: needs a Python runtime shipped or installed; runs unsandboxed with the user's credentials in the same process.
 
+### Option 4: An operating-system sandbox around the Python process
+
+**Description:** Keep option 1 and confine the child: bubblewrap or Landlock on Linux, `sandbox-exec` on macOS, a restricted token or AppContainer on Windows, allowing its own folder and the loopback callback only.
+
+**Consequences:**
+- Pros: would remove the file and network access a cell has today.
+- Cons: three mechanisms to build and keep working, one per system (Apple marks `sandbox-exec` deprecated); packages that read local files or call services would stop working unless holes are opened for them. **Decided against by the repository owner on 23 December 2026.** What is accepted instead: a cell can read the user's files and reach the network, limited only by Python being off by default, allowed per notebook by a person, given none of ucnb's credentials, and refused together with the network allowlist.
+
 ## Document version history
 
 | Version | Date | Notes |
