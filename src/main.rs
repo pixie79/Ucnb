@@ -272,11 +272,20 @@ async fn main() -> Result<()> {
         if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
             return ask_genie(&app, &name, &g, question, out.clone()).await;
         }
+        let python = python_listener.is_some();
         if let Some(l) = python_listener {
             let router = server::python_router(Arc::clone(&app));
             tokio::spawn(async move { axum::serve(l, router).await });
+            // Python can run long past a token's life; keep the sign-in fresh as the UI does.
+            app.spawn_refresher();
         }
-        return tokio::task::spawn_blocking(move || run_job(&app, command, read_only)).await?;
+        let job = Arc::clone(&app);
+        let done = tokio::task::spawn_blocking(move || run_job(&job, command, read_only)).await;
+        if python {
+            // Whatever a cell left running (a thread still in ucnb.sql()) ends with the job.
+            app.stop_python().await;
+        }
+        return done?;
     };
     app.spawn_refresher();
 

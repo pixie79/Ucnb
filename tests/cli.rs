@@ -142,6 +142,25 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
     );
     assert!(text(&ran.stderr).contains("ran 3 cells, skipped 0"));
 
+    // A thread left in a long query does not keep the finished job alive.
+    let left = dir.path().join("left.ipynb");
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell(
+        "import threading, time, ucnb\nthreading.Thread(target=ucnb.sql, args=('SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3',), daemon=True).start()\ntime.sleep(1)\nprint('done')"
+    )]});
+    std::fs::write(&left, doc.to_string()).unwrap();
+    let began = std::time::Instant::now();
+    let quick = ucnb(&["--config", on, "run", left.to_str().unwrap(), "--python"]);
+    assert!(
+        quick.status.success() && text(&quick.stdout).contains("done"),
+        "{}",
+        text(&quick.stderr)
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(30),
+        "the job waited for an abandoned query: {:?}",
+        began.elapsed()
+    );
+
     // A Python error fails the job with the cell's number.
     let bad = dir.path().join("bad.ipynb");
     let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell("1 / 0")]});

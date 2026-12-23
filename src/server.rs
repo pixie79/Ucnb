@@ -540,6 +540,13 @@ impl App {
         }
     }
 
+    /// End Python at the end of a job, with any query it still had running.
+    pub async fn stop_python(&self) {
+        self.py.stop.notify_waiters();
+        let mut slot = self.py.kernel.lock().await;
+        self.end_python(&mut slot);
+    }
+
     fn python_owner(&self) -> Option<String> {
         self.py.active.lock().ok().and_then(|a| a.clone())
     }
@@ -950,10 +957,14 @@ async fn dbx_save(State(app): S, Json(b): Json<DbxSave>) -> Api {
     Ok(Json(json!({"saved": b.path})))
 }
 
+/// Large enough for a notebook with long generated SQL.
+const BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 /// Job mode's whole server: the callback a Python cell reaches data by.
 pub fn python_router(app: Arc<App>) -> Router {
     Router::new()
         .route("/py/sql", post(py_sql))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
         .with_state(app)
 }
@@ -985,7 +996,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/ipynb/render", post(ipynb_render))
         .route("/api/databricks/open", post(dbx_open))
         .route("/api/databricks/save", post(dbx_save))
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
         .with_state(app)
 }

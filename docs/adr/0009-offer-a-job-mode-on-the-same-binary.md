@@ -11,7 +11,7 @@ architectural-significance: MEDIUM
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "0.2"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | MEDIUM |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 0.2 |
 
 ## Reference
 
@@ -49,11 +49,11 @@ Option 1.
 
 ### Option 1: Subcommands on the same binary
 
-**Description:** Same engine, config and auth; no listener.
+**Description:** Same engine, config and auth. No listener, except that a job started with `--python` serves the Python callback alone on a free loopback port (ADR-0011).
 
 **Consequences:**
 - Pros: one artefact; identical SQL behaviour interactively and in jobs; the binary starts in tens of milliseconds, so start-up cost is sign-in and attach.
-- Cons: runs SQL cells only; Python and Genie cells are skipped.
+- Cons: Genie cells are skipped, and Python cells too unless `--python` is given (ADR-0011).
 
 ### Option 2: A separate runner
 
@@ -68,3 +68,4 @@ Option 1.
 | Version | Date | Notes |
 |---------|------|-------|
 | 0.1 | 2026-12-23 | Initial draft, written from the working implementation. |
+| 0.2 | 2026-12-23 | Job mode runs Python cells with --python and then serves the Python callback (ADR-0011). |
