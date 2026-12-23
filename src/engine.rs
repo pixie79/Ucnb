@@ -39,7 +39,8 @@ impl QueryResult {
     }
 }
 
-type Running = Mutex<HashMap<String, Arc<InterruptHandle>>>;
+/// Per running query: DuckDB's interrupt, and a flag for work done before DuckDB starts.
+type Running = Mutex<HashMap<String, (Arc<InterruptHandle>, Arc<std::sync::atomic::AtomicBool>)>>;
 
 pub struct Engine {
     root: Mutex<Connection>,
@@ -179,8 +180,13 @@ impl Engine {
 
     /// Stop the query registered as `id`. `false` if it is not running.
     pub fn cancel(&self, id: &str) -> bool {
-        let handle = self.running.lock().ok().and_then(|m| m.get(id).cloned());
-        handle.inspect(|h| h.interrupt()).is_some()
+        let entry = self.running.lock().ok().and_then(|m| m.get(id).cloned());
+        entry
+            .inspect(|(handle, stop)| {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                handle.interrupt();
+            })
+            .is_some()
     }
 
     /// Check and run everything but the last statement; return the last.
@@ -202,7 +208,11 @@ impl Engine {
     /// given an `id` can be stopped with [`Engine::cancel`].
     /// Fetch the members of archives that `text` names and point the SQL
     /// at the local copies.
-    fn with_archives(&self, text: &str) -> Result<(String, Scratch)> {
+    fn with_archives(
+        &self,
+        text: &str,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, Scratch)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         // One folder per query and per archive in it: queries never see each other's files.
         let scratch = Scratch(
@@ -213,7 +223,7 @@ impl Engine {
         );
         let mut n = 0;
         let mut budget = crate::archive::Budget::default();
-        // shortcut: Stop does not interrupt a download in progress (requests time out after 120 s), make it cancellable if archives get slow.
+        budget.stop = Arc::clone(stop);
         let text = crate::archive::rewrite(text, |spec| {
             n += 1;
             let root = scratch.0.join(n.to_string());
@@ -231,18 +241,24 @@ impl Engine {
     }
 
     pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
-        let (text, _scratch) = self.with_archives(text)?;
-        let text = &text;
         let started = Instant::now();
         let conn = self.conn()?;
+        // Registered before any archive is fetched, so Stop works from the first moment.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(id) = id {
             let mut map = self
                 .running
                 .lock()
                 .map_err(|_| anyhow!("engine lock poisoned"))?;
-            map.insert(id.to_owned(), conn.interrupt_handle());
+            map.insert(id.to_owned(), (conn.interrupt_handle(), Arc::clone(&stop)));
         }
         let _registered = Registered(&self.running, id);
+        let prepared = self.with_archives(text, &stop);
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Query cancelled.");
+        }
+        let (text, _scratch) = prepared?;
+        let text = &text;
         self.run_on(&conn, text, read_only, started)
             .map_err(|e| match e.to_string() {
                 m if m.to_lowercase().contains("interrupt") => anyhow!("Query cancelled."),
@@ -292,7 +308,7 @@ impl Engine {
             Some("json") => "JSON",
             _ => bail!("output file must end in .csv, .parquet or .json"),
         };
-        let (text, _scratch) = self.with_archives(text)?;
+        let (text, _scratch) = self.with_archives(text, &Default::default())?;
         let text = &text;
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;

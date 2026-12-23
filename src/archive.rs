@@ -28,6 +28,8 @@ pub enum Cred {
 // shortcut: fixed limits against zip bombs, make them config when someone needs more.
 const MAX_BYTES: u64 = 50 << 30;
 const MAX_FILES: usize = 50_000;
+/// Bytes of file names one query may hold for listings.
+const MAX_LISTING: usize = 16 << 20;
 /// Range requests start small (a header) and double while reading on.
 const FIRST: u64 = 64 << 10;
 const CHUNK: u64 = 4 << 20;
@@ -144,6 +146,19 @@ pub struct Budget {
     files: usize,
     /// Bytes decompressed while walking `.tar.gz` streams, skipped members included.
     scanned: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Bytes of member names held for listings.
+    listed: usize,
+    /// Set when the user presses Stop: checked before each download and each member.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Budget {
+    fn check_stop(&self) -> Result<()> {
+        match self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(anyhow!("Query cancelled.")),
+            false => Ok(()),
+        }
+    }
 }
 
 /// Counts what a decompressor produces, so a small download cannot expand
@@ -182,11 +197,15 @@ struct Unpack<'a> {
 impl Unpack<'_> {
     /// Take one entry: record it for a listing, or write it out if it is wanted.
     fn entry(&mut self, name: &str, size: u64, data: &mut dyn Read) -> Result<()> {
+        self.budget.check_stop()?;
         if self.spec.member.is_empty() {
             // A listing is held in memory and written out, so it has the same limit.
             self.budget.files += 1;
-            if self.budget.files > MAX_FILES {
-                bail!("the archive lists more than {MAX_FILES} files");
+            self.budget.listed += name.len();
+            if self.budget.files > MAX_FILES || self.budget.listed > MAX_LISTING {
+                bail!(
+                    "the archive lists more than {MAX_FILES} files, or its file names are too long to list"
+                );
             }
             self.listing.push((name.to_owned(), size));
             return Ok(());
@@ -327,6 +346,8 @@ pub struct Ranged {
     step: u64,
     /// Bytes downloaded so far, for the log.
     pub fetched: u64,
+    /// Set to stop before the next request.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn signed(
@@ -388,6 +409,9 @@ fn signed(
 
 impl Ranged {
     fn get(&self, start: u64, end: u64) -> Result<(reqwest::StatusCode, Option<u64>, Vec<u8>)> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Query cancelled.");
+        }
         self.rt.block_on(async {
             let req = self.http.get(self.url.clone()).header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
             let res = signed(req, &self.url, self.cred.as_ref())?.send().await.context("cannot reach the archive")?;
@@ -453,6 +477,7 @@ impl Ranged {
             at: 0,
             step: FIRST,
             fetched: 0,
+            stop: Default::default(),
         };
         let (status, total, body) = me.get(0, 0)?;
         me.len = total.context("the server did not say how big the archive is")?;
@@ -604,7 +629,9 @@ pub fn fetch(
     if !listed(name) {
         return Err(refused());
     }
+    budget.check_stop()?;
     let mut input = Ranged::open(url, cred)?;
+    input.stop = budget.stop.clone();
     let size = input.len;
     let out = unpack(spec, &mut input, root, budget)?;
     tracing::info!(
@@ -946,6 +973,38 @@ mod tests {
             format!("{err:#}").contains("expands to more than"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn stop_ends_unpacking_and_long_listings_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::default();
+        budget
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut budget = budget;
+        let err = unpack(
+            &spec("zip://t.zip/a.csv"),
+            zip_of(&[("a.csv", "x")]),
+            dir.path(),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Query cancelled.");
+        assert!(!dir.path().join("a.csv").exists());
+
+        let mut budget = Budget {
+            listed: MAX_LISTING,
+            ..Budget::default()
+        };
+        let err = unpack(
+            &spec("zip://t.zip"),
+            zip_of(&[("a.csv", "x")]),
+            dir.path(),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("too long to list"), "{err}");
     }
 
     #[test]

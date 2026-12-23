@@ -257,8 +257,8 @@ SELECT * FROM 'zip:///home/me/downloads/day.zip';
 - Files are unpacked into a private temporary folder for that query,
   deleted when the query ends. Nothing is cached between queries.
 - An archive address that redirects is refused; use the final address.
-  **Stop** does not interrupt a download in progress (each request times
-  out after two minutes).
+  **Stop** takes effect before the next download request or file, and
+  each request times out after two minutes.
 - Guards: a member cannot be written outside that folder, and one query
   may unpack at most 50 GB and 50,000 files. A `.tar.gz` that expands to
   more than 50 GB while being read is refused, even if the file you want
