@@ -452,14 +452,12 @@ impl Engine {
     /// Give DuckDB an external source's credential. Errors never contain it.
     pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
         let load = self.load_sql(prepared.extension);
-        if let Some(cred) = &prepared.fetch {
-            let mut all = self
-                .fetchers
-                .lock()
-                .map_err(|_| anyhow!("engine lock poisoned"))?;
-            all.retain(|(scope, _)| *scope != prepared.scope);
-            all.push((prepared.scope.clone(), cred.clone()));
-        }
+        // Held across the DuckDB update, so the two copies of a credential
+        // change together and a failed update changes neither.
+        let mut all = self
+            .fetchers
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?;
         self.conn()?
             .execute_batch(&format!("{load}{}", prepared.sql))
             .map_err(|e| {
@@ -468,7 +466,12 @@ impl Engine {
                     .iter()
                     .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
                 anyhow!("{scrubbed}")
-            })
+            })?;
+        all.retain(|(scope, _)| *scope != prepared.scope);
+        if let Some(cred) = &prepared.fetch {
+            all.push((prepared.scope.clone(), cred.clone()));
+        }
+        Ok(())
     }
 
     fn list(&self, query: &str, params: &[&str], width: usize) -> Result<Vec<Vec<String>>> {

@@ -71,7 +71,7 @@ impl Auth {
 
     /// Finish a browser sign-in with the code the browser came back with.
     pub async fn browser_finish(&self, pending: &oauth::Pending, code: &str) -> Result<()> {
-        let tokens = oauth::exchange(&self.http, pending, code).await?;
+        let tokens = oauth::exchange(pending, code).await?;
         let mut slot = self.browser.lock().await;
         self.activate(Some(tokens.access.clone()), Some("browser"))
             .await?;
@@ -97,7 +97,7 @@ impl Auth {
             .refresh
             .as_deref()
             .context("the browser sign-in has run out; sign in again")?;
-        b.tokens = oauth::refresh(&self.http, &b.token_endpoint, &b.client_id, refresh)
+        b.tokens = oauth::refresh(&b.token_endpoint, &b.client_id, refresh)
             .await
             .context("could not renew the browser sign-in; sign in again")?;
         self.activate(Some(b.tokens.access.clone()), Some("browser"))

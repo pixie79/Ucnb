@@ -98,3 +98,41 @@ async fn a_short_or_misplaced_range_is_an_error_not_a_crash() {
     .unwrap();
     assert!(read.unwrap_err().contains("different range"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_file_is_not_accepted_for_a_range_in_the_middle() {
+    use std::io::{Read, Seek, SeekFrom};
+    // Honest about the size, then ignores `Range` and sends the file from the start.
+    let routes = Router::new().route(
+        "/a.zip",
+        get(|h: axum::http::HeaderMap| async move {
+            match h[header::RANGE] == "bytes=0-0" {
+                true => (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_RANGE, "bytes 0-0/1000")],
+                    vec![7u8; 1],
+                ),
+                false => (
+                    StatusCode::OK,
+                    [(header::CONTENT_RANGE, "")],
+                    vec![7u8; 1000],
+                ),
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = reqwest::Url::parse(&format!(
+        "http://127.0.0.1:{}/a.zip",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let read = tokio::task::spawn_blocking(move || {
+        let mut input = Ranged::open(url, None).unwrap();
+        input.seek(SeekFrom::Start(500)).unwrap();
+        input.read(&mut [0u8; 1]).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap();
+    assert!(read.unwrap_err().contains("partial downloads"));
+}

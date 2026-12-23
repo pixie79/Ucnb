@@ -59,10 +59,14 @@ pub fn start(
         ],
     )
     .context("the workspace's sign-in address is not a URL")?;
-    // The browser is sent here, so it must be a web address and nothing else.
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
-    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
-        bail!("the workspace's sign-in address is not https");
+    // The browser is sent to one and the code and tokens to the other, so
+    // both must be https (or this machine, for tests) and nothing else.
+    let web = |u: &reqwest::Url| {
+        let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+        u.scheme() == "https" || (u.scheme() == "http" && local)
+    };
+    if !web(&url) || !reqwest::Url::parse(token_endpoint).is_ok_and(|u| web(&u)) {
+        bail!("the workspace's sign-in addresses are not https");
     }
     Ok(Pending {
         url: url.into(),
@@ -82,7 +86,12 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-async fn token(http: &reqwest::Client, endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens> {
+async fn token(endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens> {
+    // Never redirected: a redirect would resend the code or refresh token to another address.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()?;
     let res = http
         .post(endpoint)
         .form(form)
@@ -106,7 +115,7 @@ async fn token(http: &reqwest::Client, endpoint: &str, form: &[(&str, &str)]) ->
 }
 
 /// Swap the code the browser came back with for tokens.
-pub async fn exchange(http: &reqwest::Client, p: &Pending, code: &str) -> Result<Tokens> {
+pub async fn exchange(p: &Pending, code: &str) -> Result<Tokens> {
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -114,21 +123,16 @@ pub async fn exchange(http: &reqwest::Client, p: &Pending, code: &str) -> Result
         ("client_id", &p.client_id),
         ("redirect_uri", REDIRECT),
     ];
-    token(http, &p.token_endpoint, &form).await
+    token(&p.token_endpoint, &form).await
 }
 
-pub async fn refresh(
-    http: &reqwest::Client,
-    endpoint: &str,
-    client_id: &str,
-    refresh: &str,
-) -> Result<Tokens> {
+pub async fn refresh(endpoint: &str, client_id: &str, refresh: &str) -> Result<Tokens> {
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh),
         ("client_id", client_id),
     ];
-    let mut t = token(http, endpoint, &form).await?;
+    let mut t = token(endpoint, &form).await?;
     // A service that does not rotate refresh tokens sends none back.
     t.refresh.get_or_insert_with(|| refresh.to_owned());
     Ok(t)
@@ -172,6 +176,23 @@ mod tests {
                 "{bad}"
             );
         }
-        assert!(start("http://127.0.0.1:9/authorize", "x", DEFAULT_CLIENT).is_ok());
+        assert!(
+            start(
+                "http://127.0.0.1:9/authorize",
+                "http://127.0.0.1:9/token",
+                DEFAULT_CLIENT
+            )
+            .is_ok()
+        );
+        // Tokens are never sent over plain HTTP either.
+        assert!(
+            start(
+                "https://w.test/authorize",
+                "http://w.test/token",
+                DEFAULT_CLIENT
+            )
+            .is_err()
+        );
+        assert!(start("https://w.test/authorize", "x", DEFAULT_CLIENT).is_err());
     }
 }

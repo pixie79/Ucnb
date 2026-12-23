@@ -94,16 +94,33 @@ pub fn parse(literal: &str) -> Option<Result<Spec>> {
 
 /// `*` and `?` stay inside one folder; `**` crosses folders.
 fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern, name) {
-        ([], []) => true,
-        ([b'*', b'*', rest @ ..], _) => (0..=name.len()).any(|i| glob(rest, &name[i..])),
-        ([b'*', rest @ ..], _) => (0..=name.len())
-            .take_while(|&i| i == 0 || name[i - 1] != b'/')
-            .any(|i| glob(rest, &name[i..])),
-        ([b'?', rest @ ..], [c, tail @ ..]) => *c != b'/' && glob(rest, tail),
-        ([p, rest @ ..], [c, tail @ ..]) => p == c && glob(rest, tail),
-        _ => false,
+    // Each (pattern, name) position is worked out once: a pattern with many
+    // stars cannot make this take longer than pattern length x name length.
+    fn at(p: &[u8], n: &[u8], i: usize, j: usize, memo: &mut [Option<bool>]) -> bool {
+        let key = i * (n.len() + 1) + j;
+        if let Some(known) = memo[key] {
+            return known;
+        }
+        let result = match (&p[i..], &n[j..]) {
+            ([], []) => true,
+            ([b'*', b'*', ..], _) => (j..=n.len()).any(|k| at(p, n, i + 2, k, memo)),
+            ([b'*', ..], _) => (j..=n.len())
+                .take_while(|&k| k == j || n[k - 1] != b'/')
+                .any(|k| at(p, n, i + 1, k, memo)),
+            ([b'?', ..], [c, ..]) => *c != b'/' && at(p, n, i + 1, j + 1, memo),
+            ([q, ..], [c, ..]) => q == c && at(p, n, i + 1, j + 1, memo),
+            _ => false,
+        };
+        memo[key] = Some(result);
+        result
     }
+    at(
+        pattern,
+        name,
+        0,
+        0,
+        &mut vec![None; (pattern.len() + 1) * (name.len() + 1)],
+    )
 }
 
 /// A member name as a path that cannot leave the folder it is unpacked into.
@@ -141,6 +158,11 @@ impl Unpack<'_> {
     /// Take one entry: record it for a listing, or write it out if it is wanted.
     fn entry(&mut self, name: &str, size: u64, data: &mut dyn Read) -> Result<()> {
         if self.spec.member.is_empty() {
+            // A listing is held in memory and written out, so it has the same limit.
+            self.budget.files += 1;
+            if self.budget.files > MAX_FILES {
+                bail!("the archive lists more than {MAX_FILES} files");
+            }
             self.listing.push((name.to_owned(), size));
             return Ok(());
         }
@@ -355,7 +377,9 @@ impl Ranged {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit('/').next()?.parse().ok());
             let whole = res.content_length().filter(|_| status == reqwest::StatusCode::OK);
-            if status == reqwest::StatusCode::OK && whole.is_none_or(|n| n > CHUNK) {
+            // A whole file is only an answer to a request from the start: anywhere
+            // else its bytes would be taken for a different part of the archive.
+            if status == reqwest::StatusCode::OK && (start != 0 || whole.is_none_or(|n| n > CHUNK)) {
                 bail!("this server does not allow partial downloads; download the archive and read it from a local path");
             }
             // A 206 must be the range that was asked for, not some other part of the file.
@@ -678,6 +702,17 @@ mod tests {
             ("sub/?.csv", "sub/ab.csv", false),
             ("**/a.csv", "x/y/a.csv", true),
             ("*", "", true),
+            // Many stars against a name that cannot match: answered at once, not after 2^n tries.
+            (
+                "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*ab",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                false,
+            ),
+            (
+                "**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**a**b",
+                "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a",
+                false,
+            ),
         ] {
             assert_eq!(
                 glob(pattern.as_bytes(), name.as_bytes()),

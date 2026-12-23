@@ -88,7 +88,9 @@ pub async fn fetch(
 ) -> Result<String> {
     match secret {
         SecretRef::Env(name) => {
-            std::env::var(name).with_context(|| format!("environment variable {name} is not set"))
+            // No cause attached: the error for a value that is not text quotes the value.
+            std::env::var(name)
+                .map_err(|_| anyhow!("environment variable {name} is not set, or is not text"))
         }
         SecretRef::AwsSm { id, field } => {
             // The user's ordinary AWS sign-in: environment, profile or SSO.
