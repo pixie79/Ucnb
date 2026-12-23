@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use arrow::util::pretty::pretty_format_batches;
 
-use crate::engine::{Engine, QueryResult};
+use crate::engine::Engine;
 use crate::ipynb::{self, Cell, Kind};
 use crate::python::{Reply, SqlResult};
 use crate::sql::{self, BuildSpec};
@@ -20,20 +20,24 @@ pub fn run_sql(
     out: Option<&Path>,
     w: &mut impl Write,
 ) -> Result<()> {
-    sql_step(engine, text, read_only, out, w).map(|_| ())
+    sql_step(engine, text, read_only, out, false, w).map(|_| ())
 }
 
-/// As `run_sql`, handing back the printed result (none when it went to a file).
+/// As `run_sql`. With `keep`, also hands back what this run produced, for
+/// Python's `_sqldf`: the printed rows, or the file it wrote just now.
 fn sql_step(
     engine: &Engine,
     text: &str,
     read_only: bool,
     out: Option<&Path>,
+    keep: bool,
     w: &mut impl Write,
-) -> Result<Option<QueryResult>> {
+) -> Result<Option<SqlResult>> {
     if let Some(path) = out {
-        engine.export(text, read_only, path)?;
-        return Ok(None);
+        // A statement with nothing to save (a CREATE) writes no file, and an
+        // older file of that name is not this run's result.
+        let wrote = engine.export(text, read_only, path)?;
+        return Ok((keep && wrote).then(|| SqlResult::Parquet(path.to_owned())));
     }
     let result = engine.run(text, read_only, None)?;
     writeln!(w, "{}", pretty_format_batches(&result.batches)?)?;
@@ -43,7 +47,13 @@ fn sql_step(
         ""
     };
     writeln!(w, "{} rows{cap}", result.num_rows())?;
-    Ok(Some(result))
+    if !keep {
+        return Ok(None);
+    }
+    Ok(Some(SqlResult::Rows {
+        ipc: result.to_ipc()?,
+        truncated: result.truncated,
+    }))
 }
 
 #[derive(Debug, PartialEq)]
@@ -157,17 +167,10 @@ pub fn run_notebook(
             if out.is_none() {
                 writeln!(w, "-- cell {n}")?;
             }
-            let shown = sql_step(engine, &text, read_only || locked, out.as_deref(), w)?;
+            let keep = python.is_some();
+            let made = sql_step(engine, &text, read_only || locked, out.as_deref(), keep, w)?;
             if let Some(py) = python.as_mut() {
-                py.sql_ran(match (shown, out) {
-                    (Some(r), _) => Some(SqlResult::Rows {
-                        ipc: r.to_ipc()?,
-                        truncated: r.truncated,
-                    }),
-                    // A statement with nothing to save (a CREATE) writes no file.
-                    (None, Some(file)) if file.exists() => Some(SqlResult::Parquet(file)),
-                    _ => None,
-                });
+                py.sql_ran(made);
             }
             Ok(true)
         };
@@ -354,6 +357,9 @@ mod tests {
                 code("t", json!({}))
             ]),
         );
+        // A file left by an earlier run under the CREATE cell's name is not its result.
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("cell-02.parquet"), "stale").unwrap();
         fake.seen.clear();
         run_notebook(
             &e,

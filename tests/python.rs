@@ -257,12 +257,20 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
     assert_eq!(s.run("later()").await["text"], "[10]");
     // Naming it in a string fetches nothing and fails nothing.
     assert_eq!(s.run("print('_sqldf')").await["stdout"], "_sqldf\n");
-    // Another notebook's SQL is not this notebook's _sqldf.
+    // Another notebook's SQL is not this notebook's _sqldf, and does not discard it either:
+    // a new result of this notebook's, made before the other ran, is still the one fetched.
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 77 AS d", "nb-1")).await.0,
+        200
+    );
     assert_eq!(
         s.post("/api/query", cell("SELECT 99 AS d", "nb-2")).await.0,
         200
     );
-    assert_eq!(s.run("later()").await["text"], "[10]");
+    assert_eq!(s.run("later()").await["text"], "[77]");
+    // Two threads giving the same table name do not trip over each other's file.
+    let both = s.run("import threading\nts = [threading.Thread(target=ucnb.table, args=('twice', pa.table({'n': [i] * 1000}))) for i in range(4)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nucnb.sql('SELECT count(*)::INT AS c, count(DISTINCT n)::INT AS k FROM twice').to_pylist()").await;
+    assert_eq!(both["text"], "[{'c': 1000, 'k': 1}]", "{both}");
     // A result cut at max_rows is refused when used, with the reason, and other cells still run.
     assert_eq!(
         s.post("/api/query", cell("SELECT * FROM range(1000)", "nb-1"))

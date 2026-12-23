@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import threading
 import traceback
 import types
 import urllib.request
@@ -77,12 +78,17 @@ def table(name, data):
     import pyarrow.parquet
 
     path = os.path.join(DIR, name + ".parquet")
-    pyarrow.parquet.write_table(converted, path)
-    try:
-        _call("/table", {"name": name})
-    finally:
-        if os.path.exists(path):
-            os.remove(path)
+    # One at a time: two threads giving the same name would share this file.
+    with _table_lock:
+        pyarrow.parquet.write_table(converted, path)
+        try:
+            _call("/table", {"name": name})
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+
+_table_lock = threading.Lock()
 
 
 _module = types.ModuleType("ucnb")

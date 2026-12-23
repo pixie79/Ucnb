@@ -91,23 +91,26 @@ struct Py {
     stop: tokio::sync::Notify,
 }
 
-/// The newest SQL cell result, for Python's `_sqldf`.
+/// Each notebook's newest SQL cell result, for Python's `_sqldf`.
 #[derive(Default)]
 struct LastSql {
-    /// The notebook it belongs to; no other notebook's Python may read it.
-    session: String,
     /// Goes up with every SQL cell that runs, so Python knows to fetch again.
     rev: u64,
-    result: Option<Arc<python::SqlResult>>,
+    /// Newest first: (notebook session, revision, result). No notebook
+    /// reads another's, and one running SQL does not discard another's.
+    kept: Vec<(String, u64, Option<Arc<python::SqlResult>>)>,
 }
+
+/// How many notebooks' last results are kept; older ones are dropped.
+const KEPT_NOTEBOOKS: usize = 8;
 
 /// The running kernel's `ucnb.sql()` calls, readable while a cell runs.
 #[derive(Default)]
 struct Calls {
     /// What the kernel must present; gone when it ends.
     token: Option<String>,
-    /// The kernel's private folder, where it leaves tables to load.
-    dir: Option<PathBuf>,
+    /// The kernel's private folder and the notebook it runs for.
+    dir: Option<(PathBuf, String)>,
     /// Set when the kernel ends, so a query admitted a moment earlier never starts.
     dead: Arc<AtomicBool>,
     /// Queries in flight: a cell's threads can make several at once.
@@ -577,9 +580,19 @@ impl App {
     pub fn remember_sql(&self, session: &str, result: Option<python::SqlResult>) {
         if let Ok(mut last) = self.py.last_sql.lock() {
             last.rev += 1;
-            last.session = session.to_owned();
-            last.result = result.map(Arc::new);
+            let rev = last.rev;
+            last.kept.retain(|(s, ..)| s != session);
+            last.kept
+                .insert(0, (session.to_owned(), rev, result.map(Arc::new)));
+            last.kept.truncate(KEPT_NOTEBOOKS);
         }
+    }
+
+    /// The revision and result of `session`'s last SQL cell, if it ran one.
+    fn last_sql(&self, session: &str) -> Option<(u64, Option<Arc<python::SqlResult>>)> {
+        let last = self.py.last_sql.lock().ok()?;
+        let (_, rev, result) = last.kept.iter().find(|(s, ..)| s == session)?;
+        Some((*rev, result.clone()))
     }
 
     fn python_owner(&self) -> Option<String> {
@@ -600,12 +613,7 @@ impl App {
         consent: bool,
     ) -> Result<python::Reply> {
         // Set when this notebook has run a SQL cell: Python then has a `_sqldf` to fetch.
-        let sqldf = self
-            .py
-            .last_sql
-            .lock()
-            .ok()
-            .and_then(|last| (last.session == session).then_some(last.rev));
+        let sqldf = self.last_sql(session).map(|(rev, _)| rev);
         if !self.cfg.python.enabled {
             bail!(
                 "Python cells are off. Set enabled = true under [python] in the config to use them."
@@ -653,7 +661,7 @@ impl App {
                     python::Kernel::start(&python, &callback, self.cfg.server.max_rows, session)?;
                 let mut calls = self.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
                 calls.token = Some(kernel.token.clone());
-                calls.dir = Some(kernel.dir.clone());
+                calls.dir = Some((kernel.dir.clone(), session.to_owned()));
                 calls.dead = Arc::default();
                 *slot = Some(kernel);
             }
@@ -713,12 +721,12 @@ struct PySqlBody {
 
 /// One call from the running Python process: checked against its token,
 /// listed so that ending Python cancels it (or stops it starting), and run
-/// off the async threads. `work` gets the call's query id, the kernel's
-/// stop flag and the kernel's own folder.
+/// off the async threads. `work` gets what was true of the kernel when the
+/// call was admitted, so a takeover in between cannot change whose it is.
 async fn python_call<T: Send + 'static>(
     app: &Arc<App>,
     headers: &axum::http::HeaderMap,
-    work: impl FnOnce(&App, &str, Arc<AtomicBool>, &std::path::Path) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&App, PythonCall) -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {
     let given = headers
         .get(header::AUTHORIZATION)
@@ -732,16 +740,21 @@ async fn python_call<T: Send + 'static>(
             .as_ref()
             .is_some_and(|t| same(given.as_bytes(), t.as_bytes()));
         match (known, calls.dir.clone()) {
-            (true, Some(dir)) => {
+            (true, Some((dir, session))) => {
                 calls.next += 1;
                 let id = format!("python-cell-{}", calls.next);
                 calls.running.push(id.clone());
-                Some((id, Arc::clone(&calls.dead), dir))
+                Some(PythonCall {
+                    id,
+                    stop: Arc::clone(&calls.dead),
+                    dir,
+                    session,
+                })
             }
             _ => None,
         }
     };
-    let Some((id, dead, dir)) = admitted else {
+    let Some(call) = admitted else {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "not the running Python process".into(),
@@ -749,7 +762,8 @@ async fn python_call<T: Send + 'static>(
     };
     let worker = Arc::clone(app);
     let done = tokio::task::spawn_blocking(move || {
-        let done = work(&worker, &id, dead, &dir);
+        let id = call.id.clone();
+        let done = work(&worker, call);
         if let Ok(mut calls) = worker.py.calls.lock() {
             calls.running.retain(|running| running != &id);
         }
@@ -757,6 +771,18 @@ async fn python_call<T: Send + 'static>(
     })
     .await??;
     Ok(done)
+}
+
+/// One admitted call from Python, as the kernel stood when it was let in.
+struct PythonCall {
+    /// The query id DuckDB knows this call by, so ending Python can cancel it.
+    id: String,
+    /// Set when the kernel ends.
+    stop: Arc<AtomicBool>,
+    /// The kernel's private folder.
+    dir: PathBuf,
+    /// The notebook the kernel runs for.
+    session: String,
 }
 
 fn arrow_reply(ipc: Vec<u8>) -> Response {
@@ -784,8 +810,10 @@ async fn py_sql(
     headers: axum::http::HeaderMap,
     Json(b): Json<PySqlBody>,
 ) -> std::result::Result<Response, ApiError> {
-    let ipc = python_call(&app, &headers, move |app, id, dead, _| {
-        let result = app.engine.run_stoppable(&b.sql, true, Some(id), dead)?;
+    let ipc = python_call(&app, &headers, move |app, call| {
+        let result = app
+            .engine
+            .run_stoppable(&b.sql, true, Some(&call.id), call.stop)?;
         whole(result, app.cfg.server.max_rows, "this query returns")
     })
     .await?;
@@ -797,25 +825,29 @@ async fn py_sqldf(
     State(app): S,
     headers: axum::http::HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
-    let ipc = python_call(&app, &headers, |app, id, dead, _| {
-        let kept = {
-            let last = app.py.last_sql.lock().map_err(|_| anyhow!("lock poisoned"))?;
-            // Only the notebook that owns Python reads its own SQL results.
-            (Some(&last.session) == app.python_owner().as_ref())
-                .then(|| last.result.clone())
-                .flatten()
-        };
+    let ipc = python_call(&app, &headers, |app, call| {
+        // The asking kernel's own notebook, as admitted: never whoever owns Python now.
+        let kept = app.last_sql(&call.session).and_then(|(_, result)| result);
+        if call.stop.load(Ordering::Relaxed) {
+            bail!("Python was stopped");
+        }
         let max = app.cfg.server.max_rows;
         match kept.as_deref() {
             None => bail!("the last SQL cell left no result"),
-            Some(python::SqlResult::Rows { truncated: true, .. }) => {
-                bail!("the last SQL cell returned more than {max} rows, so its result here would be incomplete; use ucnb.sql() with a filter or an aggregate")
+            Some(python::SqlResult::Rows {
+                truncated: true, ..
+            }) => {
+                bail!(
+                    "the last SQL cell returned more than {max} rows, so its result here would be incomplete; use ucnb.sql() with a filter or an aggregate"
+                )
             }
             Some(python::SqlResult::Rows { ipc, .. }) => Ok(ipc.clone()),
             Some(python::SqlResult::Parquet(file)) => {
                 let file = file.to_str().context("the file's path is not text")?;
                 let text = format!("FROM read_parquet({})", sql::quote_lit(file));
-                let result = app.engine.run_stoppable(&text, true, Some(id), dead)?;
+                let result = app
+                    .engine
+                    .run_stoppable(&text, true, Some(&call.id), call.stop)?;
                 whole(result, max, "the last SQL cell returned")
             }
         }
@@ -847,9 +879,9 @@ async fn py_table(
     if !plain || sql::is_genie_table(&b.name.to_lowercase()) {
         return Err(anyhow!("{:?} cannot be used as a table name here", b.name).into());
     }
-    python_call(&app, &headers, move |app, id, dead, dir| {
-        let file = dir.join(format!("{}.parquet", b.name));
-        app.engine.load_parquet(&b.name, &file, id, dead)
+    python_call(&app, &headers, move |app, call| {
+        let file = call.dir.join(format!("{}.parquet", b.name));
+        app.engine.load_parquet(&b.name, &file, &call.id, call.stop)
     })
     .await?;
     Ok(Json(json!({"ok": true})))

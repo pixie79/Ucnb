@@ -539,12 +539,14 @@ async function run(cell) {
   cell.queryId = crypto.randomUUID();
   cell.runBtn.textContent = STOP;
   renderOutput(cell);
+  // Read before anything is awaited: the result belongs to the notebook that started the run.
+  const session = state.pySession;
   try {
     if (mode === 'build') cell.source = await buildSql(cell);
     const text = mode === 'genie' ? genieSql(cell) : cell.source;
     if (!text.trim()) throw new Error(mode === 'ask' ? 'Press "Write SQL" first.' : 'Nothing to run.');
     // The session ties the result to this notebook: its Python cells see it as _sqldf.
-    cell.result = await query({ sql: text, mode, id: cell.queryId, session: state.pySession });
+    cell.result = await query({ sql: text, mode, id: cell.queryId, session });
   } catch (e) {
     cell.error = mode === 'genie' && /does not exist/i.test(e.message)
       ? 'The saved answer is gone because ucnb was restarted. Press "Ask again" to fetch it.'
