@@ -1,6 +1,6 @@
 """ucnb's Python cell runner. Started by ucnb; talks JSON lines on stdin/stdout.
 
-Request:  {"code": "...", "sqldf": "the last SQL cell's query" | null}
+Request:  {"code": "...", "sqldf": revision of the last SQL cell's result | null}
 Reply:    {"stdout": str, "error": str|null, "text": str|null,
            "arrow": base64 Arrow IPC stream|null, "truncated": bool}
 
@@ -114,29 +114,45 @@ def _as_table(value):
     return None
 
 
-_sqldf_query = None
+_sqldf_rev = None
 
 
-def _load_sqldf(code, query):
-    """Like Databricks: `_sqldf` is the result of the last SQL cell.
+class _NoSqldf:
+    """Stands in for `_sqldf` when there is no result to give; says why when used."""
 
-    Fetched only when a cell names it, and only when that query changed.
+    def __init__(self, why):
+        self._why = why
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_why":
+            raise AttributeError(name)
+        raise RuntimeError("_sqldf: " + self._why)
+
+    def __repr__(self):
+        return "<_sqldf unavailable: %s>" % self._why
+
+
+def _load_sqldf(rev):
+    """Like Databricks: `_sqldf` is the result of the last SQL cell that ran.
+
+    `rev` changes each time a SQL cell runs, so this is the result the user
+    saw, fetched once and never a re-run of the query.
     """
-    global _sqldf_query
-    if not query or query == _sqldf_query or "_sqldf" not in code:
+    global _sqldf_rev
+    if rev is None or rev == _sqldf_rev:
         return
+    _sqldf_rev = rev
     try:
-        _scope["_sqldf"] = sql(query)
+        _scope["_sqldf"] = pa.ipc.open_stream(_call("/sqldf", {})).read_all()
     except RuntimeError as e:
-        raise RuntimeError("_sqldf: the last SQL cell could not be read again as a query: %s" % e) from None
-    _sqldf_query = query
+        _scope["_sqldf"] = _NoSqldf(str(e))
 
 
 def _run(code, sqldf=None):
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
     try:
-        _load_sqldf(code, sqldf)
+        _load_sqldf(sqldf)
         tree = ast.parse(code, "<cell>")
         # Like a notebook: the value of a final expression is the cell's result.
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None

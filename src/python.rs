@@ -17,6 +17,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const RUNNER: &str = include_str!("runner.py");
 
+/// What a SQL cell produced, kept so Python can read it as `_sqldf`.
+pub enum SqlResult {
+    /// The rows the user saw, as an Arrow IPC stream; `truncated` if cut at `max_rows`.
+    Rows { ipc: Vec<u8>, truncated: bool },
+    /// A job wrote the whole result to this Parquet file instead.
+    Parquet(PathBuf),
+}
+
 /// What one cell produced.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Reply {
@@ -201,8 +209,9 @@ impl Kernel {
     }
 
     /// Run one cell and wait for its reply.
-    /// Run one cell. `sqldf` is the query behind `_sqldf`: the last SQL cell's.
-    pub async fn run(&mut self, code: &str, sqldf: Option<&str>) -> Result<Reply> {
+    /// Run one cell. `sqldf` changes whenever a SQL cell has run since, so
+    /// Python fetches that cell's result as `_sqldf` before running.
+    pub async fn run(&mut self, code: &str, sqldf: Option<u64>) -> Result<Reply> {
         let request = serde_json::json!({"code": code, "sqldf": sqldf}).to_string();
         self.stdin
             .write_all(format!("{request}\n").as_bytes())

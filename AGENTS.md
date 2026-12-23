@@ -74,6 +74,9 @@ a new ADR.
     and refuses a truncated result. `/py/table` takes the same token and
     only ever creates a table in local memory (`memory.main`), from a
     file in the kernel's own folder under a name ucnb has checked.
+    `/py/sqldf` hands over only the owning notebook's last SQL result.
+    Every `/py/*` call goes through `python_call`, so ending Python
+    cancels it.
 
 ## Dependencies
 

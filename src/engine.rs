@@ -242,9 +242,25 @@ impl Engine {
 
     /// Make a Parquet file a local table that any later query can read,
     /// replacing one of the same name. Local memory only: never a catalog.
-    pub fn load_parquet(&self, name: &str, path: &std::path::Path) -> Result<()> {
+    /// Cancellable like a query, through `id` and `stop`.
+    pub fn load_parquet(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        id: &str,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let file = path.to_str().context("the file's path is not text")?;
-        self.conn()?.execute_batch(&format!(
+        let conn = self.conn()?;
+        self.running
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?
+            .insert(id.to_owned(), (conn.interrupt_handle(), Arc::clone(&stop)));
+        let _registered = Registered(&self.running, Some(id));
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Query cancelled.");
+        }
+        conn.execute_batch(&format!(
             "CREATE OR REPLACE TABLE memory.main.{} AS FROM read_parquet({})",
             sql::quote_ident(name),
             sql::quote_lit(file)

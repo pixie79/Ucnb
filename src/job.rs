@@ -6,9 +6,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use arrow::util::pretty::pretty_format_batches;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, QueryResult};
 use crate::ipynb::{self, Cell, Kind};
-use crate::python::Reply;
+use crate::python::{Reply, SqlResult};
 use crate::sql::{self, BuildSpec};
 
 /// Run `text`. With `out`, the whole result goes to that file; otherwise a
@@ -20,9 +20,20 @@ pub fn run_sql(
     out: Option<&Path>,
     w: &mut impl Write,
 ) -> Result<()> {
+    sql_step(engine, text, read_only, out, w).map(|_| ())
+}
+
+/// As `run_sql`, handing back the printed result (none when it went to a file).
+fn sql_step(
+    engine: &Engine,
+    text: &str,
+    read_only: bool,
+    out: Option<&Path>,
+    w: &mut impl Write,
+) -> Result<Option<QueryResult>> {
     if let Some(path) = out {
         engine.export(text, read_only, path)?;
-        return Ok(());
+        return Ok(None);
     }
     let result = engine.run(text, read_only, None)?;
     writeln!(w, "{}", pretty_format_batches(&result.batches)?)?;
@@ -32,7 +43,7 @@ pub fn run_sql(
         ""
     };
     writeln!(w, "{} rows{cap}", result.num_rows())?;
-    Ok(())
+    Ok(Some(result))
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,9 +53,13 @@ pub struct Summary {
     pub skipped: usize,
 }
 
-/// Runs one Python cell's source, given the last SQL cell's text (for
-/// `_sqldf`); present only when the job was started with `--python`.
-pub type Python<'a> = &'a mut dyn FnMut(&str, Option<&str>) -> Result<Reply>;
+/// The Python side of a job; present only when it was started with `--python`.
+pub trait PythonCells {
+    /// A SQL cell ran: what it produced is the next Python cell's `_sqldf`.
+    fn sql_ran(&mut self, result: Option<SqlResult>);
+    /// Run one Python cell's source.
+    fn run(&mut self, code: &str) -> Result<Reply>;
+}
 
 /// Show what a Python cell produced; its failure is the cell's failure.
 /// A table result is printed, or saved as `cell-NN.arrow` with `out_dir`.
@@ -115,7 +130,7 @@ pub fn run_notebook(
     notebook: &Path,
     read_only: bool,
     out_dir: Option<&Path>,
-    mut python: Option<Python>,
+    mut python: Option<&mut dyn PythonCells>,
     w: &mut impl Write,
 ) -> Result<Summary> {
     let bytes =
@@ -125,15 +140,14 @@ pub fn run_notebook(
         std::fs::create_dir_all(dir)?;
     }
     let mut summary = Summary { ran: 0, skipped: 0 };
-    let mut last_sql: Option<String> = None;
     for (i, cell) in nb.cells.iter().enumerate() {
         let n = i + 1;
         let mut step = || -> Result<bool> {
-            if let (Kind::Python, Some(run)) = (&cell.kind, python.as_mut()) {
+            if let (Kind::Python, Some(py)) = (&cell.kind, python.as_mut()) {
                 if cell.source.trim().is_empty() {
                     return Ok(false);
                 }
-                finish_python(run(&cell.source, last_sql.as_deref())?, n, out_dir, w)?;
+                finish_python(py.run(&cell.source)?, n, out_dir, w)?;
                 return Ok(true);
             }
             let Some((text, locked)) = cell_sql(cell)? else {
@@ -143,8 +157,18 @@ pub fn run_notebook(
             if out.is_none() {
                 writeln!(w, "-- cell {n}")?;
             }
-            run_sql(engine, &text, read_only || locked, out.as_deref(), w)?;
-            last_sql = Some(text);
+            let shown = sql_step(engine, &text, read_only || locked, out.as_deref(), w)?;
+            if let Some(py) = python.as_mut() {
+                py.sql_ran(match (shown, out) {
+                    (Some(r), _) => Some(SqlResult::Rows {
+                        ipc: r.to_ipc()?,
+                        truncated: r.truncated,
+                    }),
+                    // A statement with nothing to save (a CREATE) writes no file.
+                    (None, Some(file)) if file.exists() => Some(SqlResult::Parquet(file)),
+                    _ => None,
+                });
+            }
             Ok(true)
         };
         match step().map_err(|e| anyhow!("cell {n} failed: {e:#}"))? {
@@ -268,17 +292,38 @@ mod tests {
             .to_ipc()
             .unwrap();
         let table = base64::engine::general_purpose::STANDARD.encode(table);
-        let mut seen = Vec::new();
-        let mut fake = |source: &str, last_sql: Option<&str>| {
-            seen.push(format!("{source} after {}", last_sql.unwrap_or("-")));
-            let failed = source.contains("boom");
-            Ok(Reply {
-                stdout: "printed\n".into(),
-                error: failed.then(|| "NameError: boom".into()),
-                text: None,
-                arrow: (!failed).then(|| table.clone()),
-                truncated: false,
-            })
+        /// Stands in for Python: answers every cell with `table`, or an error for `boom`.
+        struct Fake {
+            table: String,
+            truncated: bool,
+            seen: Vec<String>,
+        }
+        impl PythonCells for Fake {
+            fn sql_ran(&mut self, result: Option<SqlResult>) {
+                self.seen.push(match result {
+                    Some(SqlResult::Rows { truncated, .. }) => format!("sql rows cut={truncated}"),
+                    Some(SqlResult::Parquet(file)) => {
+                        format!("sql file {}", file.file_name().unwrap().to_str().unwrap())
+                    }
+                    None => "sql nothing".into(),
+                });
+            }
+            fn run(&mut self, code: &str) -> Result<Reply> {
+                self.seen.push(code.to_owned());
+                let failed = code.contains("boom");
+                Ok(Reply {
+                    stdout: "printed\n".into(),
+                    error: failed.then(|| "NameError: boom".into()),
+                    text: None,
+                    arrow: (!failed).then(|| self.table.clone()),
+                    truncated: self.truncated,
+                })
+            }
+        }
+        let mut fake = Fake {
+            table,
+            truncated: false,
+            seen: Vec::new(),
         };
         let mut out = Vec::new();
         let err = run_notebook(&e, &nb, true, None, Some(&mut fake), &mut out)
@@ -286,12 +331,9 @@ mod tests {
             .to_string();
         assert_eq!(err, "cell 3 failed: NameError: boom");
         assert_eq!(
-            seen,
-            [
-                "make_table() after SELECT 1 AS one",
-                "boom() after SELECT 1 AS one"
-            ],
-            "the magic is not sent, and cell 4 never ran"
+            fake.seen,
+            ["sql rows cut=false", "make_table()", "boom()"],
+            "Python is told what SQL produced; the magic is not sent; cell 4 never ran"
         );
         let text = String::from_utf8(out).unwrap();
         assert!(
@@ -301,43 +343,51 @@ mod tests {
             "{text}"
         );
 
-        // With an output folder the table is saved as Arrow, and never a cut-off one.
+        // With an output folder a SQL result is handed over as its file, a Python
+        // table is saved as Arrow, and never a cut-off one.
         let out_dir = dir.path().join("out");
-        let mut ok = |_: &str, _: Option<&str>| {
-            Ok(Reply {
-                stdout: String::new(),
-                error: None,
-                text: None,
-                arrow: Some(table.clone()),
-                truncated: false,
-            })
-        };
-        let one = notebook(dir.path(), json!([code("t", json!({}))]));
+        let one = notebook(
+            dir.path(),
+            json!([
+                code("%sql\nSELECT 1 AS one", json!({})),
+                code("%sql\nCREATE TABLE made(i INT)", json!({})),
+                code("t", json!({}))
+            ]),
+        );
+        fake.seen.clear();
         run_notebook(
             &e,
             &one,
-            true,
+            false,
             Some(&out_dir),
-            Some(&mut ok),
+            Some(&mut fake),
             &mut Vec::new(),
         )
         .unwrap();
-        assert!(out_dir.join("cell-01.arrow").metadata().unwrap().len() > 0);
-        let mut cut = |_: &str, _: Option<&str>| {
-            Ok(Reply {
-                stdout: String::new(),
-                error: None,
-                text: None,
-                arrow: Some(table.clone()),
-                truncated: true,
-            })
-        };
+        assert_eq!(fake.seen, ["sql file cell-01.parquet", "sql nothing", "t"]);
+        assert!(out_dir.join("cell-03.arrow").metadata().unwrap().len() > 0);
+        fake.truncated = true;
         let err = run_notebook(
             &e,
             &one,
             true,
             Some(&out_dir),
-            Some(&mut cut),
+            Some(&mut fake),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("read-only") || err.contains("not saved"),
+            "{err}"
+        );
+        let just_python = notebook(dir.path(), json!([code("t", json!({}))]));
+        let err = run_notebook(
+            &e,
+            &just_python,
+            true,
+            Some(&out_dir),
+            Some(&mut fake),
             &mut Vec::new(),
         )
         .unwrap_err()

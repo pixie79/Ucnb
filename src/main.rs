@@ -375,6 +375,23 @@ async fn ask_genie(
     .await?
 }
 
+/// Python cells in a job: the same process and callbacks as the notebook UI.
+struct JobPython<'a> {
+    app: &'a App,
+    runtime: tokio::runtime::Handle,
+}
+
+impl job::PythonCells for JobPython<'_> {
+    fn sql_ran(&mut self, result: Option<ucnb::python::SqlResult>) {
+        self.app.remember_sql("job", result);
+    }
+
+    fn run(&mut self, code: &str) -> Result<ucnb::python::Reply> {
+        self.runtime
+            .block_on(self.app.run_python(code, "job", true))
+    }
+}
+
 fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     match command {
@@ -394,16 +411,16 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             python,
         } => {
             // `--python` on the command line is the person's yes for this notebook.
-            let runtime = tokio::runtime::Handle::current();
-            let mut cell = |code: &str, last_sql: Option<&str>| {
-                runtime.block_on(app.run_python(code, "job", true, last_sql))
+            let mut cells = JobPython {
+                app,
+                runtime: tokio::runtime::Handle::current(),
             };
             let s = job::run_notebook(
                 &app.engine,
                 &notebook,
                 read_only,
                 out_dir.as_deref(),
-                python.then_some(&mut cell as job::Python),
+                python.then_some(&mut cells as &mut dyn job::PythonCells),
                 &mut stdout,
             )?;
             let unasked = if python {

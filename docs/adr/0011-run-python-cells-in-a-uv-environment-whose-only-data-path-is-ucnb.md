@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-A Python cell runs in a Python process that ucnb starts from a uv-built environment. Its only route to data is `ucnb.sql()`, a loopback call authorised by a token made for that process. `_sqldf` (the last SQL cell's result) is fetched the same way, and `ucnb.table()` hands a table back to SQL cells as a local in-memory table, never to a catalog. It is off by default, needs the user's consent per notebook, and is not a sandbox.
+A Python cell runs in a Python process that ucnb starts from a uv-built environment. Its only route to data is `ucnb.sql()`, a loopback call authorised by a token made for that process. `_sqldf` (the result of the notebook's last SQL cell, kept by ucnb) is fetched the same way, and `ucnb.table()` hands a table back to SQL cells as a local in-memory table, never to a catalog. It is off by default, needs the user's consent per notebook, and is not a sandbox.
 
 ## Context
 
@@ -78,4 +78,4 @@ Option 1, in steps. Built: the uv process, state across cells, the scoped callba
 | 0.1 | 2026-12-23 | Initial draft of a proposal; nothing is built yet. |
 | 1.0 | 2026-12-23 | Draft to For Review: the first step is built (uv process, scoped callback, consent); the title and options now describe what was built. |
 | 1.1 | 2026-12-23 | Job mode runs Python cells when started with --python. |
-| 1.2 | 2026-12-23 | SQL and Python cells mix both ways: `_sqldf` is the last SQL cell's result, and `ucnb.table()` hands a table back as a local table. Still nothing reaches data except through ucnb. |
+| 1.2 | 2026-12-23 | SQL and Python cells mix both ways: `_sqldf` is the result the last SQL cell of the same notebook produced (kept by ucnb, not re-run), and `ucnb.table()` hands a table back as a local table. Still nothing reaches data except through ucnb. |

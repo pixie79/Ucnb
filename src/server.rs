@@ -87,7 +87,18 @@ struct Py {
     /// which stays locked for as long as a cell runs.
     active: Mutex<Option<String>>,
     calls: Mutex<Calls>,
+    last_sql: Mutex<LastSql>,
     stop: tokio::sync::Notify,
+}
+
+/// The newest SQL cell result, for Python's `_sqldf`.
+#[derive(Default)]
+struct LastSql {
+    /// The notebook it belongs to; no other notebook's Python may read it.
+    session: String,
+    /// Goes up with every SQL cell that runs, so Python knows to fetch again.
+    rev: u64,
+    result: Option<Arc<python::SqlResult>>,
 }
 
 /// The running kernel's `ucnb.sql()` calls, readable while a cell runs.
@@ -495,12 +506,16 @@ struct QueryBody {
     /// Lets the browser cancel this query later.
     #[serde(default)]
     id: Option<String>,
+    /// The notebook this cell is in, so its Python can read the result as `_sqldf`.
+    #[serde(default)]
+    session: Option<String>,
 }
 
 /// Rows go back as an Arrow IPC stream; the extras ride in headers.
 async fn query(State(app): S, Json(b): Json<QueryBody>) -> std::result::Result<Response, ApiError> {
     let read_only = app.cfg.server.read_only || b.mode.as_deref().is_some_and(|m| m != "sql");
     let engine = Arc::clone(&app.engine);
+    let session = b.session.clone();
     let result =
         tokio::task::spawn_blocking(move || engine.run(&b.sql, read_only, b.id.as_deref()))
             .await??;
@@ -515,7 +530,15 @@ async fn query(State(app): S, Json(b): Json<QueryBody>) -> std::result::Result<R
             HeaderValue::from(result.elapsed_ms as u64),
         ),
     ];
-    Ok((headers, result.to_ipc()?).into_response())
+    let ipc = result.to_ipc()?;
+    if let (true, Some(session)) = (app.cfg.python.enabled, session) {
+        let kept = python::SqlResult::Rows {
+            ipc: ipc.clone(),
+            truncated: result.truncated,
+        };
+        app.remember_sql(&session, Some(kept));
+    }
+    Ok((headers, ipc).into_response())
 }
 
 #[derive(Deserialize)]
@@ -527,9 +550,6 @@ struct PyBody {
     /// The user agreed, in this browser tab, to run Python for this notebook.
     #[serde(default)]
     consent: bool,
-    /// The last SQL cell this notebook ran, for `_sqldf`.
-    #[serde(default)]
-    last_sql: Option<String>,
 }
 
 impl App {
@@ -553,6 +573,15 @@ impl App {
         self.end_python(&mut slot);
     }
 
+    /// Keep what a notebook's SQL cell just produced, for `_sqldf`.
+    pub fn remember_sql(&self, session: &str, result: Option<python::SqlResult>) {
+        if let Ok(mut last) = self.py.last_sql.lock() {
+            last.rev += 1;
+            last.session = session.to_owned();
+            last.result = result.map(Arc::new);
+        }
+    }
+
     fn python_owner(&self) -> Option<String> {
         self.py.active.lock().ok().and_then(|a| a.clone())
     }
@@ -564,17 +593,19 @@ impl App {
     /// Run one Python cell for `session`, starting the Python process on
     /// first use. `consent` is a person's yes: the UI's prompt, or `--python`
     /// on the command line.
-    ///
-    /// `last_sql` is the last SQL cell that ran; its final statement is
-    /// what Python sees as `_sqldf`.
     pub async fn run_python(
         &self,
         code: &str,
         session: &str,
         consent: bool,
-        last_sql: Option<&str>,
     ) -> Result<python::Reply> {
-        let sqldf = last_sql.and_then(|text| sql::split_statements(text).pop());
+        // Set when this notebook has run a SQL cell: Python then has a `_sqldf` to fetch.
+        let sqldf = self
+            .py
+            .last_sql
+            .lock()
+            .ok()
+            .and_then(|last| (last.session == session).then_some(last.rev));
         if !self.cfg.python.enabled {
             bail!(
                 "Python cells are off. Set enabled = true under [python] in the config to use them."
@@ -627,7 +658,7 @@ impl App {
                 *slot = Some(kernel);
             }
             let kernel = slot.as_mut().context("no Python process")?;
-            kernel.run(code, sqldf.as_deref()).await
+            kernel.run(code, sqldf).await
         };
         let reply = tokio::select! {
             reply = work => reply,
@@ -644,9 +675,7 @@ impl App {
 /// Run one Python cell from the notebook UI.
 async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
     let started = std::time::Instant::now();
-    let reply = app
-        .run_python(&b.code, &b.session, b.consent, b.last_sql.as_deref())
-        .await?;
+    let reply = app.run_python(&b.code, &b.session, b.consent).await?;
     let mut out = json!(reply);
     out["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(Json(out))
@@ -682,6 +711,72 @@ struct PySqlBody {
     sql: String,
 }
 
+/// One call from the running Python process: checked against its token,
+/// listed so that ending Python cancels it (or stops it starting), and run
+/// off the async threads. `work` gets the call's query id, the kernel's
+/// stop flag and the kernel's own folder.
+async fn python_call<T: Send + 'static>(
+    app: &Arc<App>,
+    headers: &axum::http::HeaderMap,
+    work: impl FnOnce(&App, &str, Arc<AtomicBool>, &std::path::Path) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let admitted = {
+        let mut calls = app.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        let known = calls
+            .token
+            .as_ref()
+            .is_some_and(|t| same(given.as_bytes(), t.as_bytes()));
+        match (known, calls.dir.clone()) {
+            (true, Some(dir)) => {
+                calls.next += 1;
+                let id = format!("python-cell-{}", calls.next);
+                calls.running.push(id.clone());
+                Some((id, Arc::clone(&calls.dead), dir))
+            }
+            _ => None,
+        }
+    };
+    let Some((id, dead, dir)) = admitted else {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "not the running Python process".into(),
+        ));
+    };
+    let worker = Arc::clone(app);
+    let done = tokio::task::spawn_blocking(move || {
+        let done = work(&worker, &id, dead, &dir);
+        if let Ok(mut calls) = worker.py.calls.lock() {
+            calls.running.retain(|running| running != &id);
+        }
+        done
+    })
+    .await??;
+    Ok(done)
+}
+
+fn arrow_reply(ipc: Vec<u8>) -> Response {
+    (
+        [(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM))],
+        ipc,
+    )
+        .into_response()
+}
+
+/// A cut-off table would make every sum and count in Python quietly wrong.
+fn whole(result: crate::engine::QueryResult, max_rows: usize, what: &str) -> Result<Vec<u8>> {
+    if result.truncated {
+        bail!(
+            "{what} more than {max_rows} rows; aggregate or filter in SQL, add a LIMIT, or raise max_rows in the config"
+        );
+    }
+    result.to_ipc()
+}
+
 /// `ucnb.sql()` from a Python cell. Not under `/api/`: it is authorised by
 /// the running kernel's own token, never the browser's, and is read-only.
 async fn py_sql(
@@ -689,51 +784,75 @@ async fn py_sql(
     headers: axum::http::HeaderMap,
     Json(b): Json<PySqlBody>,
 ) -> std::result::Result<Response, ApiError> {
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or("");
-    // Admitted and listed under one lock, so ending Python cancels this query or stops it starting.
-    let (id, dead) = {
-        let mut calls = app.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        let known = calls
-            .token
-            .as_ref()
-            .is_some_and(|t| same(given.as_bytes(), t.as_bytes()));
-        if !known {
-            return Err(ApiError(
-                StatusCode::UNAUTHORIZED,
-                "not the running Python process".into(),
-            ));
-        }
-        calls.next += 1;
-        let id = format!("python-cell-{}", calls.next);
-        calls.running.push(id.clone());
-        (id, Arc::clone(&calls.dead))
-    };
-    let worker = Arc::clone(&app);
-    let result = tokio::task::spawn_blocking(move || {
-        let result = worker.engine.run_stoppable(&b.sql, true, Some(&id), dead);
-        if let Ok(mut calls) = worker.py.calls.lock() {
-            calls.running.retain(|running| running != &id);
-        }
-        result
+    let ipc = python_call(&app, &headers, move |app, id, dead, _| {
+        let result = app.engine.run_stoppable(&b.sql, true, Some(id), dead)?;
+        whole(result, app.cfg.server.max_rows, "this query returns")
     })
-    .await??;
-    if result.truncated {
-        // A cut-off table would make every sum and count in Python quietly wrong.
-        return Err(anyhow!(
-            "this query returns more than {} rows; aggregate or filter in SQL, add a LIMIT, or raise max_rows in the config",
-            app.cfg.server.max_rows
-        )
-        .into());
+    .await?;
+    Ok(arrow_reply(ipc))
+}
+
+/// `_sqldf` for a Python cell: what the last SQL cell of its notebook produced.
+async fn py_sqldf(
+    State(app): S,
+    headers: axum::http::HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    let ipc = python_call(&app, &headers, |app, id, dead, _| {
+        let kept = {
+            let last = app.py.last_sql.lock().map_err(|_| anyhow!("lock poisoned"))?;
+            // Only the notebook that owns Python reads its own SQL results.
+            (Some(&last.session) == app.python_owner().as_ref())
+                .then(|| last.result.clone())
+                .flatten()
+        };
+        let max = app.cfg.server.max_rows;
+        match kept.as_deref() {
+            None => bail!("the last SQL cell left no result"),
+            Some(python::SqlResult::Rows { truncated: true, .. }) => {
+                bail!("the last SQL cell returned more than {max} rows, so its result here would be incomplete; use ucnb.sql() with a filter or an aggregate")
+            }
+            Some(python::SqlResult::Rows { ipc, .. }) => Ok(ipc.clone()),
+            Some(python::SqlResult::Parquet(file)) => {
+                let file = file.to_str().context("the file's path is not text")?;
+                let text = format!("FROM read_parquet({})", sql::quote_lit(file));
+                let result = app.engine.run_stoppable(&text, true, Some(id), dead)?;
+                whole(result, max, "the last SQL cell returned")
+            }
+        }
+    })
+    .await?;
+    Ok(arrow_reply(ipc))
+}
+
+#[derive(Deserialize)]
+struct PyTableBody {
+    name: String,
+}
+
+/// `ucnb.table()` from a Python cell: load the Parquet file the kernel
+/// left in its own folder as a local table that SQL cells can read.
+async fn py_table(
+    State(app): S,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<PyTableBody>,
+) -> Api {
+    // The name becomes a file name and a table name, so it is checked here too, not only in Python.
+    let plain = !b.name.is_empty()
+        && b.name.len() <= 63
+        && !b.name.starts_with(|c: char| c.is_ascii_digit())
+        && b.name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // DuckDB names ignore case, so a Genie answer's table is protected in any case.
+    if !plain || sql::is_genie_table(&b.name.to_lowercase()) {
+        return Err(anyhow!("{:?} cannot be used as a table name here", b.name).into());
     }
-    Ok((
-        [(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM))],
-        result.to_ipc()?,
-    )
-        .into_response())
+    python_call(&app, &headers, move |app, id, dead, dir| {
+        let file = dir.join(format!("{}.parquet", b.name));
+        app.engine.load_parquet(&b.name, &file, id, dead)
+    })
+    .await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -973,55 +1092,6 @@ async fn dbx_save(State(app): S, Json(b): Json<DbxSave>) -> Api {
     Ok(Json(json!({"saved": b.path})))
 }
 
-#[derive(Deserialize)]
-struct PyTableBody {
-    name: String,
-}
-
-/// `ucnb.table()` from a Python cell: load the Parquet file the kernel
-/// left in its own folder as a local table that SQL cells can read.
-async fn py_table(
-    State(app): S,
-    headers: axum::http::HeaderMap,
-    Json(b): Json<PyTableBody>,
-) -> Api {
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let dir = {
-        let calls = app.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        let known = calls
-            .token
-            .as_ref()
-            .is_some_and(|t| same(given.as_bytes(), t.as_bytes()));
-        known.then(|| calls.dir.clone()).flatten()
-    };
-    let Some(dir) = dir else {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "not the running Python process".into(),
-        ));
-    };
-    // The name becomes a file name and a table name, so it is checked here too, not only in Python.
-    let plain = !b.name.is_empty()
-        && b.name.len() <= 63
-        && !b.name.starts_with(|c: char| c.is_ascii_digit())
-        && b.name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !plain || sql::is_genie_table(&b.name) {
-        return Err(anyhow!("{:?} cannot be used as a table name here", b.name).into());
-    }
-    let engine = Arc::clone(&app.engine);
-    tokio::task::spawn_blocking(move || {
-        engine.load_parquet(&b.name, &dir.join(format!("{}.parquet", b.name)))
-    })
-    .await??;
-    Ok(Json(json!({"ok": true})))
-}
-
 /// Large enough for a notebook with long generated SQL.
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -1030,6 +1100,7 @@ pub fn python_router(app: Arc<App>) -> Router {
     Router::new()
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
+        .route("/py/sqldf", post(py_sqldf))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
         .with_state(app)
@@ -1049,6 +1120,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/py/stop", post(py_stop))
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
+        .route("/py/sqldf", post(py_sqldf))
         .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))

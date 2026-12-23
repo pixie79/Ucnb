@@ -224,34 +224,79 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .run("[f for f in os.listdir(os.path.expanduser('~')) if f.endswith('.parquet')]")
         .await;
     assert_eq!(left["text"], "[]");
-    // The endpoint behind it is closed to anything but the running process.
-    let res = s
-        .http
-        .post(format!("{}/py/table", s.base))
-        .bearer_auth("session")
-        .json(&json!({"name": "x"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 401);
 
-    // _sqldf is the last SQL cell's result: its final statement, fetched when a cell names it.
-    let last = "CREATE TABLE ignored_here AS SELECT 1; SELECT n * 2 AS d FROM py_made ORDER BY d";
-    let body = json!({"code": "_sqldf.column('d').to_pylist()", "session": "nb-1", "consent": true, "last_sql": last});
-    let (_, sqldf) = s.post("/api/py/run", body).await;
-    assert_eq!(sqldf["text"], "[20, 40]", "{sqldf}");
-    // A cell that does not name it costs no query, and without a SQL cell there is none.
-    let body = json!({"code": "1 + 1", "session": "nb-1", "consent": true, "last_sql": "SELECT broken syntax here"});
-    assert_eq!(s.post("/api/py/run", body).await.1["text"], "2");
-    // A last SQL cell that is not a query says so instead of running it again.
-    let body = json!({"code": "_sqldf", "session": "nb-1", "consent": true, "last_sql": "CREATE TABLE nope AS SELECT 1"});
-    let (_, not_query) = s.post("/api/py/run", body).await;
-    assert!(
-        not_query["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("_sqldf: the last SQL cell")),
-        "{not_query}"
+    // _sqldf is what the last SQL cell of this notebook produced: the result itself, not a re-run.
+    let before = s.run("'_sqldf' in globals()").await;
+    assert_eq!(before["text"], "False", "no SQL cell has run yet");
+    let cell = |sql: &str, session: &str| json!({"sql": sql, "mode": "sql", "session": session});
+    assert_eq!(
+        s.post(
+            "/api/query",
+            cell("SELECT n * 2 AS d FROM py_made ORDER BY d", "nb-1")
+        )
+        .await
+        .0,
+        200
     );
+    assert_eq!(
+        s.run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
+            .await["text"],
+        "[20, 40]"
+    );
+    // The same SQL run again over new data is a new result, even through an old function.
+    s.run("ucnb.table('py_made', pa.table({'n': [5]}))").await;
+    assert_eq!(
+        s.post(
+            "/api/query",
+            cell("SELECT n * 2 AS d FROM py_made ORDER BY d", "nb-1")
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(s.run("later()").await["text"], "[10]");
+    // Naming it in a string fetches nothing and fails nothing.
+    assert_eq!(s.run("print('_sqldf')").await["stdout"], "_sqldf\n");
+    // Another notebook's SQL is not this notebook's _sqldf.
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 99 AS d", "nb-2")).await.0,
+        200
+    );
+    assert_eq!(s.run("later()").await["text"], "[10]");
+    // A result cut at max_rows is refused when used, with the reason, and other cells still run.
+    assert_eq!(
+        s.post("/api/query", cell("SELECT * FROM range(1000)", "nb-1"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(s.run("1 + 1").await["text"], "2");
+    let cut = s.run("_sqldf.num_rows").await;
+    assert!(
+        cut["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("_sqldf: the last SQL cell returned more than 50 rows")),
+        "{cut}"
+    );
+    // A Genie answer's table cannot be replaced from Python, whatever the case.
+    let genie = s.run("ucnb.table('GENIE_abc', pa.table({'n': [1]}))").await;
+    assert!(
+        genie["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot be used as a table name")),
+        "{genie}"
+    );
+    for path in ["/py/table", "/py/sqldf"] {
+        let res = s
+            .http
+            .post(format!("{}{path}", s.base))
+            .bearer_auth("session")
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "{path}");
+    }
 
     // Another notebook never reuses this process: it needs its own consent and starts empty.
     let (status, other) = s

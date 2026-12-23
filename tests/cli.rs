@@ -158,6 +158,31 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
         "{out}"
     );
 
+    // The same with results going to files: _sqldf then comes from the SQL cell's file.
+    let files = dir.path().join("files");
+    let saved = ucnb(&[
+        "--config",
+        on,
+        "run",
+        mixed.to_str().unwrap(),
+        "--python",
+        "--out-dir",
+        files.to_str().unwrap(),
+    ]);
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    let check = ucnb(&[
+        "sql",
+        &format!(
+            "SELECT sum(amount) AS total FROM '{}'",
+            files.join("cell-03.parquet").display()
+        ),
+    ]);
+    assert!(
+        text(&check.stdout).contains("34"),
+        "{}",
+        text(&check.stdout)
+    );
+
     // A thread left in a long query does not keep the finished job alive.
     let left = dir.path().join("left.ipynb");
     let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell(

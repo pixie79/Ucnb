@@ -331,9 +331,10 @@ total
 - If the last line of a cell is a table (pyarrow, pandas or polars), it
   is shown in the grid and can be charted. Anything else is printed.
 - **SQL and Python cells mix, both ways**, as in Databricks:
-  - `_sqldf` is the result of the last SQL cell you ran, as a
-    `pyarrow.Table`. It is fetched only when a cell uses it, by running
-    that cell's last statement again read-only, so it must be a query.
+  - `_sqldf` is the result of the last SQL cell you ran in this
+    notebook, as a `pyarrow.Table`. It is the result you saw, not a
+    second run of the query. If that result was cut at `max_rows`,
+    using `_sqldf` is an error that says so, rather than a short table.
   - `ucnb.table("name", data)` makes a pyarrow, pandas or polars table
     readable by later SQL cells as `name`, like
     `createOrReplaceTempView`. It is a local table inside ucnb: it
