@@ -1,16 +1,22 @@
 [package]
 name = "ucnb"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/pixie79/Ucnb"
+description = "Notebook and job runner over Databricks Unity Catalog on embedded DuckDB"
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
 arrow = { version = "60", default-features = false, features = ["ipc", "prettyprint"] }
+aws-config = "1.15.0"
+aws-sdk-secretsmanager = "1.133.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 community-databricks-core = "0.2.1"
-duckdb = "1.20001.0"
+duckdb = { version = "1.20001.0", features = ["vscalar", "vscalar-arrow"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
 reqwest = { version = "0.13", default-features = false }

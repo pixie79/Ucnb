@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,10 +17,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{Auth, refresh_once};
-use crate::config::{Config, Workspace};
+use crate::config::{Config, Source, Workspace};
 use crate::dbx;
 use crate::engine::Engine;
 use crate::ipynb::{self, Notebook};
+use crate::sources;
 use crate::sql::{self, BuildSpec, TableRef};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
@@ -46,8 +48,16 @@ impl Ws {
     }
 }
 
+/// One external source and whether its credential is in place.
+pub struct Src {
+    pub cfg: Source,
+    ready: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
 pub struct App {
     pub cfg: Config,
+    pub sources: BTreeMap<String, Src>,
     pub engine: Arc<Engine>,
     pub workspaces: BTreeMap<String, Ws>,
     /// Secret the browser must present on every API call.
@@ -80,14 +90,53 @@ impl App {
                 (name.clone(), state)
             })
             .collect();
+        let sources = cfg
+            .sources
+            .iter()
+            .map(|(name, src)| {
+                let state = Src {
+                    cfg: src.clone(),
+                    ready: AtomicBool::new(false),
+                    error: Mutex::new(None),
+                };
+                (name.clone(), state)
+            })
+            .collect();
         Ok(Arc::new(Self {
             cfg,
+            sources,
             engine,
             workspaces,
             session,
             port,
             http: reqwest::Client::new(),
         }))
+    }
+
+    /// Fetch one source's credential from its store and hand it to DuckDB.
+    pub async fn connect_source(&self, name: &str) -> Result<()> {
+        let src = self
+            .sources
+            .get(name)
+            .with_context(|| format!("no source named {name:?}"))?;
+        let outcome = async {
+            let secret = match &src.cfg.secret {
+                Some(text) => {
+                    let api = |w: &str| self.workspace(Some(w))?.1.auth.api();
+                    Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
+                }
+                None => None,
+            };
+            let prepared = sources::prepare(name, &src.cfg, secret.as_deref())?;
+            let engine = Arc::clone(&self.engine);
+            tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?
+        }
+        .await;
+        src.ready.store(outcome.is_ok(), Ordering::Relaxed);
+        if let Ok(mut slot) = src.error.lock() {
+            *slot = outcome.as_ref().err().map(|e| format!("{e:#}"));
+        }
+        outcome
     }
 
     /// The named workspace, or the only one when no name is given.
@@ -300,8 +349,18 @@ async fn status(State(app): S) -> Json<Value> {
         "max_rows": app.cfg.server.max_rows,
         "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
+        // Never the credential or where it is kept: only what and whether.
+        "sources": app.sources.iter().map(|(name, src)| json!({
+            "name": name,
+            "kind": src.cfg.kind,
+            "scope": src.cfg.scope,
+            "ready": src.ready.load(Ordering::Relaxed),
+            "error": src.error.lock().ok().and_then(|e| e.clone()),
+        })).collect::<Vec<_>>(),
         // Extensions carried in the binary; an empty list means DuckDB downloads them.
         "embedded_extensions": app.engine.embedded_extensions(),
+        // Rust functions compiled in, as [name, help].
+        "functions": crate::udf::FUNCTIONS,
     }))
 }
 
@@ -321,6 +380,17 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
         return Err(anyhow!("paste a token first").into());
     }
     app.connect(name, token).await?;
+    Ok(status(State(app)).await)
+}
+
+#[derive(Deserialize)]
+struct SourceBody {
+    name: String,
+}
+
+/// Look a source's credential up again, for example after it was rotated.
+async fn source_connect(State(app): S, Json(b): Json<SourceBody>) -> Api {
+    app.connect_source(&b.name).await?;
     Ok(status(State(app)).await)
 }
 
@@ -464,6 +534,48 @@ async fn genie_ask(State(app): S, Json(b): Json<GenieBody>) -> Api {
 }
 
 #[derive(Deserialize)]
+struct GenieRefresh {
+    space: String,
+    conversation_id: String,
+    message_id: String,
+    attachment_id: String,
+    table: String,
+}
+
+/// Run a Genie cell's SQL again on Databricks and replace the local copy.
+/// Unlike asking again, the SQL is not rewritten.
+async fn genie_refresh(State(app): S, Json(b): Json<GenieRefresh>) -> Api {
+    let space = app
+        .cfg
+        .genie
+        .get(&b.space)
+        .with_context(|| format!("no Genie space named {:?} in the config", b.space))?;
+    let (_, ws) = app.workspace(space.workspace.as_deref())?;
+    let api = ws.auth.api()?;
+    if !sql::is_genie_table(&b.table) {
+        return Err(anyhow!("Genie answers are kept in tables named genie_...").into());
+    }
+    let result = dbx::genie_rerun(
+        &api,
+        &app.http,
+        &space.space_id,
+        &b.conversation_id,
+        &b.message_id,
+        &b.attachment_id,
+    )
+    .await?;
+    let engine = Arc::clone(&app.engine);
+    let (rows, truncated, table) = (result.rows.len(), result.truncated, b.table.clone());
+    let typed = tokio::task::spawn_blocking(move || {
+        engine.load_rows(&table, &result.columns, &result.rows)
+    })
+    .await??;
+    Ok(Json(
+        json!({"table": b.table, "rows": rows, "truncated": truncated, "typed": typed}),
+    ))
+}
+
+#[derive(Deserialize)]
 struct Where {
     catalog: Option<String>,
     schema: Option<String>,
@@ -560,11 +672,13 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/status", get(status))
         .route("/api/auth/connect", post(auth_connect))
+        .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))
         .route("/api/build", post(build))
         .route("/api/ask", post(ask))
         .route("/api/genie/ask", post(genie_ask))
+        .route("/api/genie/refresh", post(genie_refresh))
         .route("/api/tree", get(tree))
         .route("/api/notebooks", get(notebooks))
         .route("/api/notebooks/{name}", get(notebook_get).put(notebook_put))

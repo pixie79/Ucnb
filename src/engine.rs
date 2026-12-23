@@ -67,6 +67,7 @@ impl Engine {
     pub fn open(max_rows: usize) -> Result<Self> {
         let root = Connection::open_in_memory()?;
         let embedded = crate::extensions::install(&root)?;
+        crate::udf::register(&root)?;
         Ok(Self {
             root: Mutex::new(root),
             embedded,
@@ -325,6 +326,26 @@ impl Engine {
             .map_err(|e| anyhow!("{}", sql::scrub(&e.to_string(), token)))
     }
 
+    /// Give DuckDB an external source's credential. Errors never contain it.
+    pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
+        let ext = prepared.extension;
+        let load = match (self.embedded.contains(&ext), ext) {
+            (true, _) => format!("LOAD {ext};\n"),
+            // sshfs is a community extension, so it has its own repository.
+            (false, "sshfs") => "INSTALL sshfs FROM community; LOAD sshfs;\n".to_owned(),
+            (false, _) => format!("INSTALL {ext}; LOAD {ext};\n"),
+        };
+        self.conn()?
+            .execute_batch(&format!("{load}{}", prepared.sql))
+            .map_err(|e| {
+                let scrubbed = prepared
+                    .sensitive
+                    .iter()
+                    .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
+                anyhow!("{scrubbed}")
+            })
+    }
+
     fn list(&self, query: &str, params: &[&str], width: usize) -> Result<Vec<Vec<String>>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(query)?;
@@ -581,6 +602,33 @@ mod tests {
             ["genie_a", "genie_b"],
             "no staging tables left behind"
         );
+    }
+
+    #[test]
+    fn rust_functions_work_from_sql_on_every_connection() {
+        let e = Engine::open(100).unwrap();
+        // Read-only mode, on a cloned connection, over a column with a NULL.
+        let r = e
+            .run(
+                "SELECT price, odds_to_decimal(price) AS d FROM (VALUES ('5/2'), ('-200'), ('rubbish'), (NULL)) v(price)",
+                true,
+                None,
+            )
+            .unwrap();
+        let got: Vec<_> = text(&r).into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(
+            got,
+            [Some("3.5".to_owned()), Some("1.5".to_owned()), None, None]
+        );
+        // A whole column at once, across DuckDB's batches.
+        let r = e
+            .run(
+                "SELECT count(*), sum(odds_to_decimal(i || '/1')) FROM range(5000) t(i)",
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(text(&r), [row(&[Some("5000"), Some("12502500.0")])]);
     }
 
     #[test]

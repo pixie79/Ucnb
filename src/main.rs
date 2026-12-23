@@ -145,6 +145,15 @@ async fn main() -> Result<()> {
         }
     }
 
+    // After the workspaces: a source's secret may live in Databricks.
+    for name in app.sources.keys() {
+        match app.connect_source(name).await {
+            Ok(()) => tracing::info!("source {name}: ready"),
+            Err(e) if job => return Err(e.context(format!("source {name} is not ready"))),
+            Err(e) => tracing::warn!("source {name}: not ready: {e:#}"),
+        }
+    }
+
     let Some(listener) = listener else {
         for p in &args.params {
             let (name, value) = p

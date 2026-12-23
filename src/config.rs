@@ -37,6 +37,20 @@ prefix = "prod_"
 # endpoint = "<serving-endpoint-name>"
 # workspace = "prod"
 
+# Data outside Unity Catalog. The credential is looked up when ucnb starts;
+# only where to find it goes here. Then read it in SQL by its address,
+# e.g. FROM 's3://ref-bucket/prices/latest.parquet'.
+# [sources.ref_prices]
+# kind = "s3"
+# scope = "s3://ref-bucket/prices/"
+# region = "eu-west-2"
+# secret = "aws-sm:ref/prices-reader"
+#
+# [sources.partner_api]
+# kind = "http"
+# scope = "https://api.partner.example/"
+# secret = "databricks:prod/etl/partner-token"
+
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
 # space_id = "<genie-space-id>"
@@ -58,6 +72,42 @@ pub struct Config {
     /// Genie spaces by a short name of your choosing.
     #[serde(default)]
     pub genie: BTreeMap<String, Genie>,
+    /// Data outside Unity Catalog, by a short name of your choosing.
+    #[serde(default)]
+    pub sources: BTreeMap<String, Source>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    S3,
+    Http,
+    Sftp,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// The URL prefix the credential is valid for, e.g. `s3://bucket/path/`.
+    pub scope: String,
+    /// Where the credential is kept: `env:NAME`, `aws-sm:<name>[#field]` or
+    /// `databricks:<workspace>/<scope>/<key>`. Never the credential itself.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// S3: the bucket's region.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// S3-compatible stores: `host:port`, with `http://` in front for no TLS.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// SFTP: the account, its port and, instead of a password, a key file.
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,6 +269,53 @@ impl Config {
                 None => bail!("set genie.{name}.workspace to the workspace that holds the space"),
             }
         }
+        for (name, src) in &cfg.sources {
+            if name.is_empty() || !is_ident(name) {
+                bail!("source name {name:?} may only use letters, digits and _");
+            }
+            let loopback = src.scope.starts_with("http://127.0.0.1")
+                || src.scope.starts_with("http://localhost");
+            let scheme_ok = match src.kind {
+                SourceKind::S3 => src.scope.starts_with("s3://"),
+                // A bearer token must not travel in clear text.
+                SourceKind::Http => src.scope.starts_with("https://") || loopback,
+                SourceKind::Sftp => src.scope.starts_with("sshfs://"),
+            };
+            if !scheme_ok {
+                bail!(
+                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind"
+                );
+            }
+            if let Some(e) = &src.endpoint
+                && !e
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+            {
+                bail!(
+                    "sources.{name}.endpoint must be host:port, optionally with http:// in front"
+                );
+            }
+            match &src.secret {
+                Some(text) => {
+                    let parsed = crate::sources::SecretRef::parse(text)
+                        .with_context(|| format!("sources.{name}.secret"))?;
+                    if let crate::sources::SecretRef::Databricks { workspace, .. } = &parsed
+                        && !cfg.workspaces.contains_key(workspace)
+                    {
+                        bail!(
+                            "sources.{name}.secret names workspace {workspace:?}, which is not configured"
+                        );
+                    }
+                }
+                None if src.kind == SourceKind::Sftp && src.key_path.is_some() => {}
+                None => bail!("sources.{name} needs a secret (where its credential is kept)"),
+            }
+            if src.kind == SourceKind::Sftp && src.username.is_none() {
+                bail!("sources.{name} needs a username");
+            }
+        }
         if let Some(ai) = &mut cfg.ai {
             if !is_name(&ai.endpoint) {
                 bail!("ai.endpoint must be a serving endpoint name");
@@ -311,6 +408,32 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.ai.unwrap().workspace.as_deref(), Some("uat"));
+    }
+
+    #[test]
+    fn sources_are_validated() {
+        let ws = "[workspaces.prod]\nhost='https://p.test'\ncatalogs=['sales']\n";
+        let ok = format!(
+            "{ws}[sources.ref]\nkind='s3'\nscope='s3://b/p/'\nsecret='aws-sm:ref/keys'\n\
+             [sources.api]\nkind='http'\nscope='https://api.x.test/'\nsecret='databricks:prod/etl/token'\n\
+             [sources.files]\nkind='sftp'\nscope='sshfs://files.x.test'\nusername='etl'\nkey_path='/k'"
+        );
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(c.sources.len(), 3);
+        assert_eq!(c.sources["ref"].kind, SourceKind::S3);
+        for bad in [
+            "[sources.a]\nkind='s3'\nscope='https://b/'\nsecret='env:K'",
+            "[sources.a]\nkind='http'\nscope='http://plain.test/'\nsecret='env:K'",
+            "[sources.a]\nkind='http'\nscope='https://x.test/'",
+            "[sources.a]\nkind='http'\nscope='https://x.test/'\nsecret='hunter2'",
+            "[sources.a]\nkind='http'\nscope='https://x.test/'\nsecret='databricks:nope/s/k'",
+            "[sources.a]\nkind='sftp'\nscope='sshfs://h'\nkey_path='/k'",
+            "[sources.a]\nkind='ftp'\nscope='ftp://h'\nsecret='env:K'",
+            "[sources.a]\nkind='s3'\nscope='s3://b/'\nsecret='env:K'\nendpoint=\"h'; DROP\"",
+            "[sources.'a b']\nkind='s3'\nscope='s3://b/'\nsecret='env:K'",
+        ] {
+            assert!(Config::parse(bad).is_err(), "should reject: {bad}");
+        }
     }
 
     #[test]

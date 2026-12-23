@@ -120,6 +120,16 @@ await page.waitForTimeout(300);
 assert.equal(await page.evaluate(() => window.__xss), 0, 'no script from the notebook ran');
 assert.equal(await page.locator('#cells img').count(), 0);
 
+// A Rust function compiled into ucnb, inserted from the Data panel and run.
+await page.getByRole('button', { name: 'SQL', exact: true }).last().click();
+const udf = page.locator('.cell').last();
+await page.keyboard.type('SELECT ');
+await page.getByRole('button', { name: 'Insert odds_to_decimal into the selected SQL cell' }).click();
+await page.keyboard.type("'5/2') AS d");
+await page.keyboard.press('Control+Enter');
+await udf.getByText('1 row').waitFor();
+assert.deepEqual(await udf.locator('tbody td').allTextContents(), ['3.5']);
+
 // Optional pieces of the UI must not leak as the text "undefined".
 assert.doesNotMatch(await page.locator('header').innerText() + await page.locator('nav').innerText(), /\bundefined\b/);
 await page.locator('#conn').click();

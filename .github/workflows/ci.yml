@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Daily: a crate can be yanked or get an advisory with no change here.
+    - cron: "17 5 * * *"
 permissions:
   contents: read
 jobs:
@@ -22,3 +25,14 @@ jobs:
         with:
           node-version: 22
       - run: node --test ui/lib.test.mjs
+
+  # Dependency rules: see AGENTS.md "Dependencies" and ADR-0014.
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check-cooldown.py --self-test
+      # 48-hour cool-down and no yanked crate versions.
+      - run: python3 scripts/check-cooldown.py
+      # Advisories, yanked versions, licences and crate sources.
+      - uses: EmbarkStudios/cargo-deny-action@v2

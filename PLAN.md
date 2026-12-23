@@ -98,9 +98,12 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 11 | **Job mode**: `ucnb sql` and `ucnb run notebook.ipynb` with no web server, file output, parameters, exit codes | Built (v0.3) |
 | 12 | **Genie cell**: ask a Genie space, keep its SQL in the cell, cache the result in local DuckDB | Built (v0.3) against a mock; **not run against a real space** |
 | 12a | **Extensions built in**: DuckDB's unity_catalog, delta and httpfs files embedded at build time and loaded offline, so a firewall cannot block them | Built (v0.3); verified by loading the real extensions with no network |
-| 13 | **External sources and secrets**: named sources (HTTPS, S3, SFTP) backed by DuckDB secrets; values from AWS Secrets Manager, Databricks secrets (if callable off-cluster) or the environment; outbound host allowlist | Next |
+| 13 | **External sources and secrets**: named sources (HTTPS, S3, SFTP) backed by scoped DuckDB secrets; values from AWS Secrets Manager, Databricks secrets or the environment | Built (v0.4). S3 and HTTPS verified through the real `httpfs` against stand-ins; secret stores against stand-ins. **Not verified**: real AWS or Databricks secrets (including whether `secrets/get` answers off-cluster), SFTP |
+| 13a | **Genie re-execute** (refresh data without re-asking), **compiled-in Rust functions** (`odds_to_decimal`) | Built (v0.4); re-execute against a mock only |
+| 13b | **Dependency rules**: 48-hour cool-down, no yanked crates, advisories, licences; MIT licence | Built (v0.4); the CI job itself has not run yet |
+| 13c | **Outbound host allowlist** | Plan for review: ADR-0015. Not built |
 | 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |
-| 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), compiled-in Rust UDFs, Genie re-execute without re-asking, DataFusion spike | Later |
+| 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), DataFusion spike | Later |
 | 16 | Autocomplete, markdown rendering, saved outputs | Later |
 
 ## 5. Test plan
@@ -124,6 +127,10 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | Unit: refresh | A changed token is applied exactly once; a failed apply is retried |
 | Job mode | `ucnb sql` prints a table and writes CSV/Parquet/JSON; `ucnb run` executes cells in order, stops at the first failure with a non-zero exit, honours read-only and parameters |
 | Genie (mock) | Ask, poll to completion, follow-up in the same conversation, inline and external-link results, typed local table, failure and timeout surfaced, token never sent to an external link |
+| Sources and secrets | Secret references parse strictly; config rejects plain-text secrets, clear-text HTTP and unknown workspaces; each kind becomes a scoped secret; AWS Secrets Manager (signed request) and Databricks secrets against stand-ins; status never returns a credential or its location |
+| Real `httpfs`, stand-in API and S3 (`e2e-sources`) | Bearer token and signed S3 requests reach only their own source; nothing is sent outside a source's scope; a missing secret stops a job; no credential in any output |
+| Rust functions | Odds parsing; callable from SQL, NULL in and out |
+| Dependencies | Cool-down script self-test; lockfile passes cool-down and yanked checks; `cargo deny` |
 | Extensions | Embedded files unpack into DuckDB's layout, wrong versions are refused, a damaged file is repaired |
 | Real extension, stand-in workspaces (`e2e-uc`) | Offline load; two workspaces attach with their own tokens; browse both; one query spans both; row reads request storage credentials from the right workspace; a rotated token is picked up; no workspace sees another's token |
 | UI: logic | Chart-spec generation and Arrow decoding (decimals, dates, 64-bit integers) under `node --test` |
@@ -197,7 +204,11 @@ Run in this order; the first two decide a config default.
   Job-mode file output is not capped.
 - Job mode runs SQL cells only; Python and other cells are skipped and
   counted in the summary.
-- A Genie answer is a snapshot with an "as of" time. "Ask again" re-asks
-  Genie (one warehouse query). Running Genie's SQL locally is free but only
+- External sources are set up once at start-up; a rotated credential
+  needs "Look up its credential again" or a restart. There is no limit
+  yet on which hosts SQL can reach (ADR-0015).
+- A Genie answer is a snapshot with an "as of" time. "Refresh data"
+  re-runs the same SQL on Databricks; "Ask again" re-asks
+  Genie (one warehouse query each). Running Genie's SQL locally is free but only
   works when DuckDB accepts the Databricks SQL and can read the tables.
 - Genie results delivered as CSV links are not supported yet.

@@ -362,6 +362,8 @@ function genieBody(cell, body) {
     try {
       const a = await api('POST', '/api/genie/ask', { space: g.space, question: g.question, table: g.table, conversation_id: g.conversation_id });
       g.conversation_id = a.conversation_id;
+      g.message_id = a.attachment_id ? a.message_id : undefined;
+      g.attachment_id = a.attachment_id || undefined;
       g.fetched_at = a.table ? new Date().toISOString() : undefined;
       g.note = [a.text, a.description, a.truncated && 'Genie cut this result short; ask for less or add a filter.',
         a.typed === false && 'Some values did not fit their column types, so every column is text.']
@@ -378,6 +380,26 @@ function genieBody(cell, body) {
     }
   } }, g.fetched_at ? 'Ask again' : 'Ask Genie');
 
+  // Same SQL, fresh rows: runs on Databricks again without re-asking Genie.
+  const refresh = g.attachment_id && h('button', { onclick: async () => {
+    refresh.disabled = true;
+    refresh.textContent = 'Refreshing… (runs on Databricks)';
+    try {
+      const r = await api('POST', '/api/genie/refresh', {
+        space: g.space, table: g.table, conversation_id: g.conversation_id,
+        message_id: g.message_id, attachment_id: g.attachment_id,
+      });
+      g.fetched_at = new Date().toISOString();
+      cell.error = r.truncated ? 'Databricks cut this result short; the local copy is incomplete.' : null;
+      markDirty();
+      rerender(cell);
+      run(cell);
+    } catch (e) {
+      cell.error = e.message;
+      rerender(cell);
+    }
+  } }, 'Refresh data');
+
   put(body, 
     spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = undefined; markDirty(); }, 'Genie space')),
     h('textarea', {
@@ -385,9 +407,9 @@ function genieBody(cell, body) {
       placeholder: g.conversation_id ? 'Ask a follow-up, e.g. "now split that by month"' : 'Ask Genie a question about your data',
       oninput: (e) => { g.question = e.target.value; markDirty(); },
     }),
-    h('div', { class: 'meta' }, ask,
-      g.conversation_id && h('button', { onclick: () => { g.conversation_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
-      'Each question runs once on Databricks. After that the answer is on this computer and free to explore.'),
+    h('div', { class: 'meta' }, ask, refresh,
+      g.conversation_id && h('button', { onclick: () => { g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
+      'Asking and refreshing each run once on Databricks. After that the answer is on this computer and free to explore.'),
     g.note && h('p', {}, g.note),
     g.fetched_at && h('div', { class: 'meta' },
       `As of ${new Date(g.fetched_at).toLocaleString()}. A snapshot, kept in memory until ucnb closes.`));
@@ -596,6 +618,29 @@ async function loadTree() {
 
 // ---- connection -----------------------------------------------------------
 const connected = (w) => !!w.auth_type && !w.auth_error;
+const quoteLit = (text) => `'${String(text).replaceAll("'", "''")}'`;
+
+/** Put text at the cursor of the selected SQL cell. */
+function insertText(text) {
+  const cell = state.active;
+  if (!cell?.cm || modeOf(cell) !== 'sql') throw new Error('Select an SQL cell first.');
+  cell.cm.replaceSelection(text);
+  cell.cm.focus();
+}
+
+/** External sources and built-in functions, listed under the catalog tree. */
+function renderExtras(s) {
+  const item = (label, title, text) => h('div', { class: 'col' },
+    h('span', { class: 'name', title }, label),
+    h('button', { class: 'small', 'aria-label': `Insert ${label} into the selected SQL cell`,
+      onclick: () => { try { insertText(text); } catch (e) { fail(e); } } }, '+'));
+  $('extras').replaceChildren();
+  put($('extras'),
+    s.sources.length && h('h2', {}, 'Sources'),
+    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`, quoteLit(x.scope))),
+    s.functions.length && h('h2', {}, 'Functions'),
+    s.functions.map(([name, help]) => item(name, help, `${name}(`)));
+}
 
 function showStatus(s) {
   const before = state.status;
@@ -603,10 +648,12 @@ function showStatus(s) {
   const conn = $('conn');
   const all = s.workspaces;
   const up = all.filter(connected);
-  const ok = up.length === all.length;
+  const ok = up.length === all.length && s.sources.every((x) => x.ready);
+  renderExtras(s);
   conn.textContent = !all.length ? 'Local DuckDB'
     : all.length === 1 ? (ok ? `Connected (${all[0].auth_type})` : 'Not connected')
     : `${up.length} of ${all.length} workspaces connected`;
+  if (up.length === all.length && !ok) conn.textContent += ' · a source is not ready';
   conn.className = ok ? 'ok' : 'bad';
   for (const b of document.querySelectorAll('.needs-ws')) b.disabled = !all.length;
   for (const b of document.querySelectorAll('.needs-genie')) b.hidden = !s.genie.length;
@@ -623,6 +670,19 @@ function connectionDialog() {
   dialog('Connection', (body, close) => {
     const line = (k, v) => h('div', {}, h('b', {}, `${k}: `), v);
     put(body, line('Writes', s.read_only ? 'Off (read-only)' : 'Allowed in SQL cells'));
+    for (const src of s.sources) {
+      put(body, h('fieldset', {},
+        h('legend', {}, `Source: ${src.name} ${src.ready ? '✓' : '✕'}`),
+        line('Reads', `${src.kind} under ${src.scope}`),
+        src.error && h('pre', { class: 'error' }, src.error),
+        h('div', { class: 'row' }, h('button', { type: 'button', onclick: async () => {
+          try {
+            showStatus(await api('POST', '/api/sources/connect', { name: src.name }));
+            toast(`${src.name} is ready.`);
+            close();
+          } catch (e) { fail(e); refreshStatus(); }
+        } }, 'Look up its credential again'))));
+    }
     if (!s.workspaces.length) {
       put(body, line('Mode', 'Local DuckDB only (no workspace in the config)'));
       return;

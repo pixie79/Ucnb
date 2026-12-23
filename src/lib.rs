@@ -8,4 +8,6 @@ pub mod extensions;
 pub mod ipynb;
 pub mod job;
 pub mod server;
+pub mod sources;
 pub mod sql;
+pub mod udf;

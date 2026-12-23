@@ -24,7 +24,7 @@ Queries run in an embedded DuckDB on your machine, so reads cost no DBUs.
   automatically.
 
 See [PLAN.md](PLAN.md) for the build phases and test plan,
-[docs/adr](docs/adr/README.md) for the design decisions, and
+[docs/adr](docs/adr/0015-we-are-considering-an-outbound-allowlist-for-hosts-that-sql-can-reach.md) for the design decisions, and
 [AGENTS.md](AGENTS.md) for how to work on the code.
 
 ## Status
@@ -108,6 +108,7 @@ A single `[workspace]` block still works and is named `default`.
 | `workspaces.<name>.reattach_on_refresh` | Default `true`. The extension keeps the token a catalog was attached with, so catalogs are re-attached when the token rotates. |
 | `ai.endpoint`, `ai.workspace` | Model serving endpoint (chat) used by Ask, and the workspace that serves it. |
 | `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
+| `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
 
 A prefixed name such as `prod_main` exists only inside ucnb, so a cell
 that uses it will not run unchanged on Databricks.
@@ -175,7 +176,52 @@ charting, filtering and re-running cost nothing more.
 - **Run this SQL locally** tries Genie's SQL directly in DuckDB: free and
   always current, but only when DuckDB accepts the Databricks SQL and can
   read the tables.
+- **Refresh data** re-runs the same SQL on Databricks without asking
+  Genie again, so the numbers are current and the query cannot change
+  under you. It costs one warehouse query.
 - The local copy lives in memory only and is gone when ucnb exits.
+
+## External sources
+
+Reference data outside Unity Catalog: an S3 bucket, an HTTPS API, an SFTP
+drop. Name it in the config and say where its credential is kept; ucnb
+looks the credential up at start-up and gives it to DuckDB for that
+address only. SQL then just reads the address:
+
+```sql
+SELECT * FROM 's3://ref-bucket/prices/latest.parquet';
+SELECT * FROM read_json('https://api.partner.example/v1/fixtures');
+```
+
+| `secret =` | Looked up with |
+|---|---|
+| `aws-sm:<name or ARN>` or `aws-sm:<name>#<field>` | AWS Secrets Manager, using your normal AWS sign-in (profile, SSO or environment) |
+| `databricks:<workspace>/<scope>/<key>` | Databricks secrets, as the user signed in to that workspace |
+| `env:NAME` | an environment variable |
+
+- `s3`: the secret is JSON with `access_key_id` and `secret_access_key`
+  (and `session_token` if temporary). `endpoint` points at an
+  S3-compatible store.
+- `http`: the secret is a bearer token. `scope` must be `https://`.
+- `sftp`: `username` plus a `key_path`, or a secret holding the password.
+  It needs DuckDB's community `sshfs` extension, which is **not built in
+  and not tested**. FTP is not supported.
+- In job mode a source that cannot be set up stops the run. In the
+  notebook it shows as not ready, with **Look up its credential again**
+  in the connection dialog (use that after a credential is rotated).
+- There is **no limit yet on which hosts SQL can reach**; see "Not yet".
+
+## Built-in functions
+
+Rust functions compiled into the binary and callable from SQL. They are
+listed in the Data panel; **+** inserts one into the selected cell.
+
+| Function | Returns |
+|---|---|
+| `odds_to_decimal(text)` | decimal odds from `5/2`, `+250`, `-200`, `evens` or `3.5`; NULL when it cannot be read |
+
+These exist only in ucnb: a query that uses one will not run on
+Databricks. Add one in `src/udf.rs`.
 
 ## Security model
 
@@ -190,7 +236,10 @@ ucnb is a local web server that can run SQL with your credentials, so:
   from it, chart and Genie settings are re-validated);
 - Ask sends table and column names to the model, never rows;
 - Genie result files are fetched from cloud storage without the
-  Databricks token.
+  Databricks token;
+- a source's credential is read from its secret store at run time, kept
+  in memory, limited to that source's address, and never sent to the
+  browser, written to a notebook or shown in an error.
 
 ## Building
 
@@ -246,14 +295,41 @@ UCNB_BIN=target/debug/ucnb node tests/e2e-genie.mjs
 UCNB_BIN=target/release/ucnb node tests/e2e-uc.mjs
 ```
 
+```zsh
+UCNB_BIN=target/release/ucnb node tests/e2e-sources.mjs
+```
+
 `e2e-uc` drives two stand-in workspaces through the real `unity_catalog`
-extension and needs a build with embedded extensions.
+extension, and `e2e-sources` reads a token-protected API and a signed
+S3-compatible store through the real `httpfs` extension. Both need a
+build with embedded extensions.
 
 The UI is plain HTML and JS in `ui/`, compiled into the binary. Vendored
 in `ui/vendor/`: Vega, Vega-Lite, Vega-Embed and Apache Arrow JS
 (BSD-3-Clause / Apache-2.0) and CodeMirror 5 (MIT).
 
+## Dependencies
+
+`Cargo.lock` only names crate versions that have been public for at least
+48 hours, and never a yanked one. CI enforces both, plus advisories and
+licences. After changing a dependency:
+
+```zsh
+python3 scripts/check-cooldown.py
+```
+
+```zsh
+cargo deny check
+```
+
+The rules and the exception process are in `AGENTS.md`.
+
 ## Not yet
 
-External sources and secrets, Python cells, SQL autocomplete, rendered
+An allowlist of hosts SQL may reach (planned in
+[ADR-0015](docs/adr/0015-we-are-considering-an-outbound-allowlist-for-hosts-that-sql-can-reach.md)), Python cells, SQL autocomplete, rendered
 markdown, results saved inside the notebook. See PLAN.md section 4.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -19,6 +19,14 @@ const mock = createServer((req, res) => {
       asked.push(`${u.endsWith('/messages') ? 'follow-up' : 'new'}: ${JSON.parse(body).content}`);
       return send({ conversation_id: 'c1', message_id: `m${asked.length}` });
     }
+    if (u.endsWith('/execute-query')) {
+      asked.push('rerun');
+      return send({ statement_response: { status: { state: 'SUCCEEDED' },
+        manifest: { format: 'JSON_ARRAY', schema: { columns: [
+          { name: 'sport', type_name: 'STRING', type_text: 'STRING' },
+          { name: 'stake', type_name: 'DECIMAL', type_text: 'DECIMAL(12,2)' }] } },
+        result: { data_array: [['football', '999.00']] } } });
+    }
     if (u.endsWith('/query-result')) {
       const second = u.includes('/m2/');
       return send({ statement_response: {
@@ -74,6 +82,13 @@ try {
   await cell.getByRole('button', { name: '▶ Run' }).click();
   await cell.locator('.chart canvas').waitFor();
   assert.deepEqual(asked, ['new: stake by sport?']);
+
+  // Refresh re-runs Genie's SQL on Databricks without asking a new question.
+  await cell.getByRole('button', { name: 'Refresh data' }).click();
+  await cell.getByRole('button', { name: 'Table' }).click();
+  await cell.locator('td', { hasText: '999.00' }).waitFor();
+  assert.deepEqual(asked, ['new: stake by sport?', 'rerun']);
+  asked.pop();
 
   // A follow-up continues the conversation and replaces the cached answer.
   await cell.getByLabel('Your question for Genie').fill('now by month');

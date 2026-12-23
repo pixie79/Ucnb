@@ -17,10 +17,13 @@ this way.
 | `src/sql.rs` | Statement splitting, quoting, the drag-and-drop query builder |
 | `src/ipynb.rs` | `.ipynb` read/write; validation of cell settings |
 | `src/dbx.rs` | Databricks REST: notebooks, Ask, Genie |
+| `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
+| `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
 | `ui/` | Plain HTML/JS, no build step; `ui/lib.mjs` is the pure, tested part |
-| `tests/` | `http.rs`, `cli.rs` (cargo); `e2e*.mjs` (browser and stand-in workspaces) |
+| `scripts/check-cooldown.py`, `cooldown.toml`, `deny.toml` | Dependency rules |
+| `tests/` | `http.rs`, `cli.rs`, `sources.rs` (cargo); `e2e*.mjs` (browser and stand-in workspaces) |
 | `docs/adr/` | Architecture decision records |
 
 Skills for common tasks are in `.claude/skills/`.
@@ -47,6 +50,32 @@ a new ADR.
    `quote_lit` or validated against a closed set first.
 7. Identifiers from a server response that go into a URL path are
    validated before use.
+8. A source's credential is fetched from its secret store at run time and
+   goes only into a temporary DuckDB secret limited to that source's
+   `scope`. Config holds where the credential is kept, never the value;
+   `/api/status` returns neither. Errors pass through the source's
+   `sensitive` list before they are shown.
+
+## Dependencies
+
+Checked in CI (`supply-chain` job) and by `scripts/check-cooldown.py`.
+
+1. **48-hour cool-down.** `Cargo.lock` may only name crate versions that
+   were published at least 48 hours ago. After `cargo add` or
+   `cargo update`, run `python3 scripts/check-cooldown.py`; if it fails,
+   `python3 scripts/check-cooldown.py --pin` moves each too-new crate
+   back to its newest version that is old enough.
+2. **No yanked versions.** A yanked crate version fails the build
+   (`check-cooldown.py` and `cargo deny`). Move off it; do not wait.
+3. **Exceptions are written down.** Our own crates (`own` in
+   `cooldown.toml`) skip the cool-down. Anything else, such as a security
+   fix that cannot wait 48 hours, needs an `[[exception]]` in
+   `cooldown.toml` with a reason and an expiry date.
+4. `Cargo.lock` is committed and CI builds with it. crates.io is the only
+   source; licences must be on the allow-list in `deny.toml`.
+5. If ucnb is ever published: yank a release only when it is unsafe to
+   use (a security or data-loss bug), publish the fix first, and never
+   yank just to tidy up.
 
 ## Things learned the hard way
 
@@ -58,6 +87,11 @@ a new ADR.
 - `sum()` of an integer column is a 128-bit value; Parquet stores it as a
   double.
 - `element.append(cond && node)` prints "false": always use `put()`.
+- A test that runs ucnb against stand-in servers in the same Node process
+  must not use `spawnSync`: it stops the stand-ins answering.
+- DuckDB's `allowed_directories` matches a URL as text, so
+  `https://host/ok/../other` passes a `https://host/ok/` rule. Only trust
+  it per host or per bucket.
 
 ## Conventions
 
