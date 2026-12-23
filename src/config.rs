@@ -517,18 +517,23 @@ mod tests {
 
     #[test]
     fn allowlist_is_built_per_host_and_bucket() {
-        let c = Config::parse(
+        // An absolute folder is spelled differently on Windows.
+        let (folder, listed) = match cfg!(windows) {
+            true => (r"C:\data\in", r"C:\data\in\"),
+            false => ("/data/in", "/data/in/"),
+        };
+        let c = Config::parse(&format!(
             "[workspaces.prod]\nhost='https://p.test'\ncatalogs=['sales']\n\
              [sources.ref]\nkind='s3'\nscope='s3://ref-bucket/prices/2026/'\nsecret='env:K'\n\
              [sources.api]\nkind='http'\nscope='https://api.x.test/v1/'\nsecret='env:K'\n\
-             [network]\nmode='enforce'\nallow=['s3://tables', 'https://api.x.test/', '/data/in']",
-        )
+             [network]\nmode='enforce'\nallow=['s3://tables', 'https://api.x.test/', '{folder}']",
+        ))
         .unwrap();
         assert_eq!(c.network.mode, NetworkMode::Enforce);
         assert_eq!(
             c.allowed(),
             [
-                "/data/in/",
+                listed,
                 "https://api.x.test/",
                 "https://p.test/",
                 "s3://ref-bucket/",

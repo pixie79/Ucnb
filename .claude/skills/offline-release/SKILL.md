@@ -5,6 +5,10 @@ description: Produce a ucnb release binary with DuckDB and its extensions built 
 
 # Offline release build
 
+For a normal release, push a tag `vX.Y.Z`: `.github/workflows/release.yml`
+does every step below for six platforms. Use the steps by hand for a
+one-off or air-gapped build.
+
 The release binary carries DuckDB (compiled in) and DuckDB's signed
 extension files (embedded, unpacked on first start). See ADR-0008.
 

@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,12 +19,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       # bundled: DuckDB is compiled in, so nothing has to be found at run time.
-      - run: cargo clippy --all-targets --features bundled -- -D warnings
-      - run: cargo test --features bundled
+      - run: cargo clippy --all-targets --locked --features bundled -- -D warnings
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: node --test ui/lib.test.mjs
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --features bundled
 
   # Dependency rules: see AGENTS.md "Dependencies" and ADR-0014.
   supply-chain:

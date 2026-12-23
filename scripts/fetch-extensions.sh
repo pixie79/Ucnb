@@ -7,7 +7,8 @@
 #
 # The version must be exactly the DuckDB version the build links (ucnb
 # refuses to start otherwise). Platforms: linux_amd64, linux_arm64,
-# osx_amd64, osx_arm64, windows_amd64. Run it once per platform you build.
+# osx_amd64, osx_arm64, windows_amd64, windows_arm64. Run it once per
+# platform you build.
 set -euo pipefail
 
 version="${1:?DuckDB version, e.g. v2.0.1}"
