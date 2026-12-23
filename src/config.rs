@@ -357,6 +357,12 @@ impl Config {
             if name.is_empty() || !is_ident(name) {
                 bail!("source name {name:?} may only use letters, digits and _");
             }
+            // No host or bucket would make the credential cover every address.
+            if host_level(&src.scope).is_none() {
+                bail!(
+                    "sources.{name}.scope needs a host or bucket, e.g. https://api.example.com/ or s3://bucket/"
+                );
+            }
             let loopback = is_loopback_http(&src.scope);
             let scheme_ok = match src.kind {
                 SourceKind::S3 => src.scope.starts_with("s3://"),
@@ -583,6 +589,9 @@ mod tests {
             "[sources.a]\nkind='ftp'\nscope='ftp://h'\nsecret='env:K'",
             "[sources.a]\nkind='s3'\nscope='s3://b/'\nsecret='env:K'\nendpoint=\"h'; DROP\"",
             "[sources.'a b']\nkind='s3'\nscope='s3://b/'\nsecret='env:K'",
+            "[sources.a]\nkind='http'\nscope='https://'\nsecret='env:K'",
+            "[sources.a]\nkind='s3'\nscope='s3://'\nsecret='env:K'",
+            "[sources.a]\nkind='http'\nscope='https:///path/'\nsecret='env:K'",
         ] {
             assert!(Config::parse(bad).is_err(), "should reject: {bad}");
         }

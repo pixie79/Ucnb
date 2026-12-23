@@ -212,6 +212,7 @@ impl Engine {
             ),
         );
         let mut n = 0;
+        let mut budget = crate::archive::Budget::default();
         // shortcut: Stop does not interrupt a download in progress (requests time out after 120 s), make it cancellable if archives get slow.
         let text = crate::archive::rewrite(text, |spec| {
             n += 1;
@@ -223,7 +224,7 @@ impl Engine {
                 .lock()
                 .map_err(|_| anyhow!("engine lock poisoned"))?
                 .clone();
-            crate::archive::fetch(spec, &root, &sources, allowed.as_deref())
+            crate::archive::fetch(spec, &root, &sources, allowed.as_deref(), &mut budget)
                 .with_context(|| format!("archive {}", spec.archive))
         })?;
         Ok((text, scratch))

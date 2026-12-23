@@ -27,6 +27,11 @@ use crate::sql::{self, BuildSpec, TableRef};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const MAX_ASK_TABLES: usize = 20;
+const SIGN_IN_NONE: u8 = 0;
+const SIGN_IN_PENDING: u8 = 1;
+const SIGN_IN_DONE: u8 = 2;
+const SIGN_IN_FAILED: u8 = 3;
+const SIGN_IN_NAMES: [&str; 4] = ["none", "pending", "done", "failed"];
 const SOURCE_FAILED: &str =
     "its credential could not be read or was refused; the reason is in ucnb's log";
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
@@ -41,8 +46,8 @@ pub struct Ws {
     /// The token DuckDB currently holds for this workspace.
     applied: tokio::sync::Mutex<Option<String>>,
     error: Mutex<Option<String>>,
-    /// A browser sign-in has been started and has not finished or timed out.
-    signing_in: AtomicBool,
+    /// The latest browser sign-in attempt: one of the `SIGN_IN_*` values.
+    sign_in: std::sync::atomic::AtomicU8,
 }
 
 impl Ws {
@@ -91,7 +96,7 @@ impl App {
                     auth: Auth::new(ws.clone()),
                     applied: tokio::sync::Mutex::new(None),
                     error: Mutex::new(None),
-                    signing_in: AtomicBool::new(false),
+                    sign_in: std::sync::atomic::AtomicU8::new(SIGN_IN_NONE),
                 };
                 (name.clone(), state)
             })
@@ -346,7 +351,8 @@ async fn status(State(app): S) -> Json<Value> {
                 "catalogs": ws.cfg.catalogs.iter().map(|c| ws.cfg.alias(c)).collect::<Vec<_>>(),
                 "auth_type": ws.auth.kind(),
                 "auth_error": ws.error.lock().ok().and_then(|e| e.clone()),
-                "signing_in": ws.signing_in.load(Ordering::Relaxed),
+                // How the latest browser sign-in attempt ended, not whether an older session exists.
+                "sign_in": SIGN_IN_NAMES[usize::from(ws.sign_in.load(Ordering::Relaxed).min(3))],
             })
         })
         .collect();
@@ -410,7 +416,7 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
         )
     })?;
     let url = pending.url.clone();
-    ws.signing_in.store(true, Ordering::Relaxed);
+    ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
     let (app2, name) = (Arc::clone(&app), name.to_owned());
     tokio::spawn(async move {
         let wait = browser_callback(&app2, &name, &pending, listener);
@@ -420,8 +426,14 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
         {
             tracing::info!("{name}: browser sign-in was not finished in time");
         }
+        // Anything that did not end in a sign-in is a failed attempt.
         if let Ok((_, ws)) = app2.workspace(Some(&name)) {
-            ws.signing_in.store(false, Ordering::Relaxed);
+            let _ = ws.sign_in.compare_exchange(
+                SIGN_IN_PENDING,
+                SIGN_IN_FAILED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
     });
     Ok(Json(json!({"url": url})))
@@ -495,7 +507,12 @@ async fn browser_callback(
         sock.shutdown().await.ok();
         match outcome {
             None => continue,
-            Some(Ok(())) => tracing::info!("{name}: signed in with the browser"),
+            Some(Ok(())) => {
+                if let Ok((_, ws)) = app.workspace(Some(name)) {
+                    ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
+                }
+                tracing::info!("{name}: signed in with the browser");
+            }
             Some(Err(e)) => {
                 if let Ok((_, ws)) = app.workspace(Some(name)) {
                     ws.set_error(Some(format!("{e:#}")));

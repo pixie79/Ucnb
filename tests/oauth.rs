@@ -159,6 +159,7 @@ async fn browser_sign_in_exchanges_the_code_and_renews_the_token() {
     // Status names the sign-in and never a token; the listener is gone.
     let status = call(&app, "GET", "/api/status", Value::Null).await;
     assert_eq!(status["workspaces"][0]["auth_type"], "browser");
+    assert_eq!(status["workspaces"][0]["sign_in"], "done");
     assert!(!status.to_string().contains("access-") && !status.to_string().contains("refresh-"));
     assert!(http.get("http://127.0.0.1:8020/").send().await.is_err());
 

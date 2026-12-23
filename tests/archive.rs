@@ -61,3 +61,40 @@ async fn redirects_are_not_followed() {
     assert!(open(routes, "/a.zip").await.contains("redirects elsewhere"));
     assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_or_misplaced_range_is_an_error_not_a_crash() {
+    use std::io::{Read, Seek, SeekFrom};
+    // The size probe is honest; every later range comes back as one byte from the wrong place.
+    let routes = Router::new().route(
+        "/a.zip",
+        get(|h: axum::http::HeaderMap| async move {
+            let honest = h[header::RANGE] == "bytes=0-0";
+            let range = if honest {
+                "bytes 0-0/100000"
+            } else {
+                "bytes 5-5/100000"
+            };
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [(header::CONTENT_RANGE, range)],
+                vec![0u8; 1],
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = reqwest::Url::parse(&format!(
+        "http://127.0.0.1:{}/a.zip",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let read = tokio::task::spawn_blocking(move || {
+        let mut input = Ranged::open(url, None).unwrap();
+        input.seek(SeekFrom::End(-1)).unwrap();
+        input.read(&mut [0u8; 1]).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap();
+    assert!(read.unwrap_err().contains("different range"));
+}

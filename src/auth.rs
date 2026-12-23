@@ -47,8 +47,11 @@ impl Auth {
     /// Authenticate. `token` (from `--token` or the UI) wins over the chain.
     /// Returns the auth type that worked, e.g. `databricks-cli`.
     pub async fn login(&self, token: Option<String>) -> Result<String> {
-        *self.browser.lock().await = None;
-        self.activate(token, None).await
+        // The browser session is only given up once its replacement works.
+        let mut browser = self.browser.lock().await;
+        let kind = self.activate(token, None).await?;
+        *browser = None;
+        Ok(kind)
     }
 
     /// Start a browser sign-in: where to send the browser, and what to

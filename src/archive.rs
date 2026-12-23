@@ -121,10 +121,18 @@ fn safe(name: &str) -> Option<PathBuf> {
 }
 
 /// Where one archive's members are unpacked.
+/// What one query has unpacked so far, across every archive it names.
+#[derive(Default)]
+pub struct Budget {
+    bytes: u64,
+    files: usize,
+}
+
 struct Unpack<'a> {
     spec: &'a Spec,
     dest: &'a Path,
-    bytes: u64,
+    budget: &'a mut Budget,
+    /// Members written from this archive.
     files: usize,
     listing: Vec<(String, u64)>,
 }
@@ -142,13 +150,14 @@ impl Unpack<'_> {
         let rel = safe(name)
             .with_context(|| format!("{name:?} in the archive is not a safe file name"))?;
         self.files += 1;
-        if self.files > MAX_FILES {
+        self.budget.files += 1;
+        if self.budget.files > MAX_FILES {
             bail!("more than {MAX_FILES} files match; narrow the pattern");
         }
         let path = self.dest.join(rel);
         std::fs::create_dir_all(path.parent().context("no parent folder")?)?;
         // Count what is really written: the size an archive declares cannot be trusted.
-        let room = MAX_BYTES - self.bytes;
+        let room = MAX_BYTES - self.budget.bytes;
         let written = io::copy(&mut data.take(room + 1), &mut File::create(&path)?)?;
         if written > room {
             std::fs::remove_file(&path).ok();
@@ -157,7 +166,7 @@ impl Unpack<'_> {
                 MAX_BYTES >> 30
             );
         }
-        self.bytes += written;
+        self.budget.bytes += written;
         Ok(())
     }
 
@@ -191,14 +200,19 @@ impl Unpack<'_> {
 
 /// Unpack what `spec` asks for from `input` under `root`; returns the
 /// local path (or glob) to read instead.
-pub fn unpack<R: Read + Seek>(spec: &Spec, input: R, root: &Path) -> Result<PathBuf> {
+pub fn unpack<R: Read + Seek>(
+    spec: &Spec,
+    input: R,
+    root: &Path,
+    budget: &mut Budget,
+) -> Result<PathBuf> {
     // `root` is one fetch's own folder, so nothing from an earlier query is ever read.
     let dest = root.to_path_buf();
     std::fs::create_dir_all(&dest)?;
     let mut un = Unpack {
         spec,
         dest: &dest,
-        bytes: 0,
+        budget,
         files: 0,
         listing: Vec::new(),
     };
@@ -344,6 +358,15 @@ impl Ranged {
             if status == reqwest::StatusCode::OK && whole.is_none_or(|n| n > CHUNK) {
                 bail!("this server does not allow partial downloads; download the archive and read it from a local path");
             }
+            // A 206 must be the range that was asked for, not some other part of the file.
+            let begins = res
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim_start_matches("bytes ").split('-').next()?.parse::<u64>().ok());
+            if status == reqwest::StatusCode::PARTIAL_CONTENT && begins != Some(start) {
+                bail!("the server answered with a different range than was asked for");
+            }
             // Never trust the server to send only what was asked for.
             let limit = if status == reqwest::StatusCode::OK { CHUNK } else { end - start + 1 };
             let mut res = res;
@@ -409,8 +432,8 @@ impl Read for Ranged {
             };
             let end = (start + self.step).min(self.len) - 1;
             let (_, _, body) = self.get(start, end).map_err(io::Error::other)?;
-            if body.is_empty() {
-                return Err(io::Error::other("the server sent an empty range"));
+            if self.pos >= start + body.len() as u64 {
+                return Err(io::Error::other("the server sent less than was asked for"));
             }
             self.fetched += body.len() as u64;
             (self.buf, self.at) = (body, start);
@@ -438,15 +461,18 @@ impl Seek for Ranged {
 /// The web address of an archive and the credential to fetch it with.
 /// `sources` are (scope, credential) pairs; the longest matching scope wins.
 fn locate(archive: &str, sources: &[(String, Cred)]) -> Result<(reqwest::Url, Option<Cred>)> {
-    let cred = sources
-        .iter()
-        .filter(|(scope, _)| archive.starts_with(scope.as_str()))
-        .max_by_key(|(scope, _)| scope.len())
-        .map(|(_, c)| c.clone());
     if let Some(rest) = archive.strip_prefix("s3://") {
         let (bucket, key) = rest
             .split_once('/')
             .context("an S3 archive needs a bucket and a key")?;
+        // S3 keys are literal text, so the scope is compared as text.
+        let cred = sources
+            .iter()
+            .filter(|(scope, c)| {
+                matches!(c, Cred::S3 { .. }) && archive.starts_with(scope.as_str())
+            })
+            .max_by_key(|(scope, _)| scope.len())
+            .map(|(_, c)| c.clone());
         let Some(Cred::S3 {
             region, endpoint, ..
         }) = &cred
@@ -476,8 +502,19 @@ fn locate(archive: &str, sources: &[(String, Cred)]) -> Result<(reqwest::Url, Op
         return Ok((url, cred));
     }
     if archive.starts_with("https://") || archive.starts_with("http://") {
-        let bearer = cred.filter(|c| matches!(c, Cred::Bearer(_)));
-        return Ok((reqwest::Url::parse(archive)?, bearer));
+        let url = reqwest::Url::parse(archive)?;
+        // Compared after parsing, which resolves `..` however it was written
+        // (`%2e%2e`), so a path cannot climb out of a source's scope.
+        let cred = sources
+            .iter()
+            .filter(|(scope, c)| {
+                let scope = reqwest::Url::parse(scope);
+                matches!(c, Cred::Bearer(_))
+                    && scope.is_ok_and(|s| url.as_str().starts_with(s.as_str()))
+            })
+            .max_by_key(|(scope, _)| scope.len())
+            .map(|(_, c)| c.clone());
+        return Ok((url, cred));
     }
     bail!("archives can be read from a local path, https:// or s3://, not {archive}")
 }
@@ -489,30 +526,34 @@ pub fn fetch(
     root: &Path,
     sources: &[(String, Cred)],
     allowed: Option<&[String]>,
+    budget: &mut Budget,
 ) -> Result<PathBuf> {
-    let remote = spec.archive.contains("://");
-    let name = match remote {
-        true => spec.archive.clone(),
+    let listed =
+        |name: &str| allowed.is_none_or(|list| list.iter().any(|a| name.starts_with(a.as_str())));
+    let refused = || anyhow!("{} is outside the network allowlist", spec.archive);
+    if !spec.archive.contains("://") {
         // A real path, so a symlink or `..` cannot step around the allowlist.
-        false => {
-            let path = Path::new(&spec.archive)
-                .canonicalize()
-                .with_context(|| format!("cannot find {}", spec.archive))?;
-            path.to_string_lossy().into_owned()
+        let path = Path::new(&spec.archive)
+            .canonicalize()
+            .with_context(|| format!("cannot find {}", spec.archive))?;
+        if !listed(&path.to_string_lossy()) {
+            return Err(refused());
         }
-    };
-    if let Some(list) = allowed
-        && !list.iter().any(|a| name.starts_with(a.as_str()))
-    {
-        bail!("{} is outside the network allowlist", spec.archive);
-    }
-    if !remote {
-        return unpack(spec, File::open(&name)?, root);
+        return unpack(spec, File::open(&path)?, root, budget);
     }
     let (url, cred) = locate(&spec.archive, sources)?;
+    // The address as it will be requested, not as it was typed.
+    let name = if spec.archive.starts_with("s3://") {
+        spec.archive.as_str()
+    } else {
+        url.as_str()
+    };
+    if !listed(name) {
+        return Err(refused());
+    }
     let mut input = Ranged::open(url, cred)?;
     let size = input.len;
-    let out = unpack(spec, &mut input, root)?;
+    let out = unpack(spec, &mut input, root, budget)?;
     tracing::info!(
         "{}: downloaded {} of {} bytes",
         spec.archive,
@@ -537,6 +578,17 @@ pub fn rewrite(text: &str, mut local: impl FnMut(&Spec) -> Result<PathBuf>) -> R
             rest.find("*/").map_or(rest.len(), |e| e + 2)
         } else if let Some(name) = rest.strip_prefix('"') {
             name.find('"').map_or(rest.len(), |e| e + 2)
+        } else if let Some(tag) = rest.strip_prefix('$').and_then(|r| {
+            let end = r.find('$')?;
+            r[..end]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                .then(|| &rest[..end + 2])
+        }) {
+            // `$$…$$` and `$tag$…$tag$` are text: nothing inside is an address.
+            rest[tag.len()..]
+                .find(tag)
+                .map_or(rest.len(), |e| tag.len() + e + tag.len())
         } else if rest.starts_with('\'') {
             // A string ends at a quote that is not doubled.
             let mut end = 1;
@@ -682,6 +734,7 @@ mod tests {
                 &spec(&format!("{scheme}://{name}/sub/b.csv")),
                 input.clone(),
                 dir.path(),
+                &mut Budget::default(),
             )
             .unwrap();
             assert_eq!(std::fs::read_to_string(&one).unwrap(), "x\n2\n", "{name}");
@@ -699,6 +752,7 @@ mod tests {
                 &spec(&format!("{scheme}://{name}/**.csv")),
                 input.clone(),
                 dir.path(),
+                &mut Budget::default(),
             )
             .unwrap();
             assert!(
@@ -711,6 +765,7 @@ mod tests {
                 &spec(&format!("{scheme}://{name}")),
                 input.clone(),
                 dir.path(),
+                &mut Budget::default(),
             )
             .unwrap();
             assert_eq!(
@@ -723,6 +778,7 @@ mod tests {
                 &spec(&format!("{scheme}://{name}/nope.csv")),
                 input,
                 dir.path(),
+                &mut Budget::default(),
             )
             .unwrap_err()
             .to_string();
@@ -746,15 +802,64 @@ mod tests {
         raw.resize(512 * 4, 0);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
-        let err = unpack(&spec("tar://t.tar/**"), Cursor::new(raw), &root)
-            .unwrap_err()
-            .to_string();
+        let err = unpack(
+            &spec("tar://t.tar/**"),
+            Cursor::new(raw),
+            &root,
+            &mut Budget::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not a safe file name"), "{err}");
         assert!(!dir.path().join("escape.csv").exists() && !root.join("escape.csv").exists());
         assert!(
             safe("/etc/passwd").is_none() && safe("a/../../b").is_none() && safe("a\\b").is_none()
         );
         assert_eq!(safe("./a/b.csv").unwrap(), Path::new("a/b.csv"));
+    }
+
+    #[test]
+    fn a_credential_is_only_chosen_for_an_address_inside_its_scope() {
+        let sources = [(
+            "https://h.test/private/".to_owned(),
+            Cred::Bearer("t".into()),
+        )];
+        let chosen = |archive: &str| locate(archive, &sources).unwrap().1.is_some();
+        assert!(chosen("https://h.test/private/day.zip"));
+        // However `..` is written, the request would leave the scope: no credential.
+        assert!(!chosen("https://h.test/private/%2e%2e/public/day.zip"));
+        assert!(!chosen("https://h.test/private/%2E%2e/%2e%2e/day.zip"));
+        assert!(!chosen("https://h.test/public/day.zip"));
+        assert!(!chosen("https://h.test.evil.test/private/day.zip"));
+        assert!(!chosen("https://h.test@evil.test/private/day.zip"));
+        assert!(locate("s3://bucket/key.zip", &sources).is_err());
+    }
+
+    #[test]
+    fn limits_are_shared_by_every_archive_in_a_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut budget = Budget::default();
+        for n in 0..2 {
+            let input = zip_of(&[("a.csv", "x\n1\n")]);
+            unpack(
+                &spec("zip://t.zip/a.csv"),
+                input,
+                &dir.path().join(n.to_string()),
+                &mut budget,
+            )
+            .unwrap();
+        }
+        assert_eq!((budget.files, budget.bytes), (2, 8));
+        budget.files = MAX_FILES;
+        let over = unpack(
+            &spec("zip://t.zip/a.csv"),
+            zip_of(&[("a.csv", "x")]),
+            dir.path(),
+            &mut budget,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(over.contains("narrow the pattern"), "{over}");
     }
 
     #[test]
@@ -772,6 +877,8 @@ mod tests {
             "-- don't touch 'zip://c.zip/x'\nSELECT \"it's\", 'it''s', * FROM '/tmp/o''1' /* 'tar://c.tar' */ JOIN read_csv('/tmp/o''2')"
         );
         assert_eq!(rewrite("SELECT 1", |_| unreachable!()).unwrap(), "SELECT 1");
+        let dollars = "SELECT $$'zip://a.zip/x'$$, $q$ 'tar://b.tar' $q$, 1 $ 2";
+        assert_eq!(rewrite(dollars, |_| unreachable!()).unwrap(), dollars);
         assert!(rewrite("SELECT * FROM 'zip://a.zip/../x'", |_| unreachable!()).is_err());
     }
 }

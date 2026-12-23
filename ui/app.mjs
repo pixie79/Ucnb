@@ -356,17 +356,20 @@ function genieBody(cell, body) {
     put(body, h('p', { class: 'hint' }, 'Genie needs a [genie.<name>] block in the config file.'));
     return;
   }
+  // One Genie request per cell at a time: a slow refresh must not land on top of a newer answer.
   const ask = h('button', { class: 'primary', onclick: async () => {
+    if (cell.genieBusy) return;
+    cell.genieBusy = true;
     ask.disabled = true;
     ask.textContent = 'Asking Genie… (this part runs on Databricks)';
     try {
       const a = await api('POST', '/api/genie/ask', { space: g.space, question: g.question, table: g.table, conversation_id: g.conversation_id });
+      cell.genieBusy = false;
       g.conversation_id = a.conversation_id;
       g.message_id = a.attachment_id ? a.message_id : undefined;
       g.attachment_id = a.attachment_id || undefined;
       g.fetched_at = a.table ? new Date().toISOString() : undefined;
-      g.note = [a.text, a.description, a.truncated && 'Genie cut this result short; ask for less or add a filter.',
-        a.typed === false && 'Some values did not fit their column types, so every column is text.']
+      g.note = [a.text, a.description, a.truncated && RESULT_FLAGS[0], a.typed === false && RESULT_FLAGS[2]]
         .filter(Boolean).join(' ').slice(0, 3900) || undefined;
       cell.source = a.sql || '';
       cell.error = null;
@@ -375,6 +378,7 @@ function genieBody(cell, body) {
       rerender(cell);
       if (a.table) run(cell);
     } catch (e) {
+      cell.genieBusy = false;
       cell.error = e.message;
       rerender(cell);
     }
@@ -382,6 +386,8 @@ function genieBody(cell, body) {
 
   // Same SQL, fresh rows: runs on Databricks again without re-asking Genie.
   const refresh = g.attachment_id && h('button', { onclick: async () => {
+    if (cell.genieBusy) return;
+    cell.genieBusy = true;
     refresh.disabled = true;
     refresh.textContent = 'Refreshing… (runs on Databricks)';
     try {
@@ -389,20 +395,23 @@ function genieBody(cell, body) {
         space: g.space, table: g.table, conversation_id: g.conversation_id,
         message_id: g.message_id, attachment_id: g.attachment_id,
       });
+      cell.genieBusy = false;
       g.fetched_at = new Date().toISOString();
       // Kept in the note: running the cell clears `cell.error`.
-      const cut = 'Databricks cut this result short; the local copy is incomplete.';
-      const note = (g.note || '').replace(cut, '').trim();
-      g.note = [note, r.truncated && cut].filter(Boolean).join(' ') || undefined;
+      // The flags describe the rows now held, so they are rebuilt from this refresh.
+      const note = RESULT_FLAGS.reduce((text, flag) => text.replace(flag, ''), g.note || '').trim();
+      g.note = [note, r.truncated && RESULT_FLAGS[1], r.typed === false && RESULT_FLAGS[2]].filter(Boolean).join(' ') || undefined;
       cell.error = null;
       markDirty();
       rerender(cell);
       run(cell);
     } catch (e) {
+      cell.genieBusy = false;
       cell.error = e.message;
       rerender(cell);
     }
   } }, 'Refresh data');
+  if (cell.genieBusy) for (const b of [ask, refresh]) if (b) b.disabled = true;
 
   put(body, 
     spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); }, 'Genie space')),
@@ -632,6 +641,12 @@ function insertText(text) {
   cell.cm.focus();
 }
 
+const RESULT_FLAGS = [
+  'Genie cut this result short; ask for less or add a filter.',
+  'Databricks cut this result short; the local copy is incomplete.',
+  'Some values did not fit their column types, so every column is text.',
+];
+
 /** Sign in to a workspace on Databricks' own page, in a new tab. */
 async function browserSignIn(workspace, done) {
   // Opened before the request so the browser treats it as the user's click.
@@ -644,10 +659,10 @@ async function browserSignIn(workspace, done) {
       await new Promise((r) => { setTimeout(r, 2000); });
       const s = await api('GET', '/api/status');
       const w = s.workspaces.find((x) => x.name === workspace);
-      // This attempt is over when the server says so, whatever an earlier session left behind.
-      if (w && !w.signing_in) {
+      // This attempt's own outcome, whatever an earlier session left behind.
+      if (w && w.sign_in !== 'pending') {
         showStatus(s);
-        if (w.auth_type !== 'browser') throw new Error('The sign-in was not finished in time.');
+        if (w.sign_in !== 'done') throw new Error(w.auth_error || 'The sign-in was not completed.');
         if (w.auth_error) throw new Error(w.auth_error);
         toast(`Connected to ${workspace}.`);
         done();
