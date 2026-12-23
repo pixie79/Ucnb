@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "1.0"
+version: "1.1"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 1.0 |
+| **Document version** | 1.1 |
 
 ## Reference
 
@@ -53,7 +53,7 @@ Option 1, in steps. Built: the uv process, state across cells, the scoped callba
 
 **Consequences:**
 - Pros: real Python including loops and functions; ucnb's credentials never reach Python (environment cleared, private home folder); results are exact (Arrow); a truncated query is an error, not wrong numbers; no Python needed for SQL-only users.
-- Cons: **not a sandbox**: a cell can read the user's files and reach the network, so it is opt-in, asks per notebook and cannot be combined with the network allowlist; needs uv and a package index; Stop loses the variables; job mode still skips Python.
+- Cons: **not a sandbox**: a cell can read the user's files and reach the network, so it is opt-in, asks per notebook and cannot be combined with the network allowlist; needs uv and a package index; Stop loses the variables. In job mode the same process runs a notebook's Python cells, only when `--python` is given on the command line (ADR-0009).
 
 ### Option 2: Pyodide in the browser
 
@@ -77,3 +77,4 @@ Option 1, in steps. Built: the uv process, state across cells, the scoped callba
 |---------|------|-------|
 | 0.1 | 2026-12-23 | Initial draft of a proposal; nothing is built yet. |
 | 1.0 | 2026-12-23 | Draft to For Review: the first step is built (uv process, scoped callback, consent); the title and options now describe what was built. |
+| 1.1 | 2026-12-23 | Job mode runs Python cells when started with --python. |

@@ -182,8 +182,9 @@ ucnb genie "What was total stake by sport last week?" --workspace prod
   they are signed in to and attached. Without it, every configured
   workspace is used. It works for the notebook server too.
 - `--out` takes `.csv`, `.parquet` or `.json` and writes the whole result.
-- `run` executes SQL cells in order and stops at the first failure. Text,
-  Python and Genie cells are skipped and counted.
+- `run` executes SQL cells in order and stops at the first failure. Text
+  and Genie cells are skipped and counted, and so are Python cells unless
+  you add `--python` (see "Python cells").
 - `--param name=value` is read in SQL as `getvariable('name')`.
 - `--write` allows statements that change data (Build and Ask cells stay
   read-only).
@@ -339,8 +340,15 @@ total
   because the allowlist does not cover what Python does.
 - **Stop** ends the Python process, so its variables are lost. Opening or
   starting another notebook does the same.
-- Not yet: PySpark code is not translated to SQL, job mode (`ucnb run`)
-  still skips PySpark translation and a sandbox for Python cells, and there is no `display()` or plotting.
+- In job mode, `ucnb run notebook.ipynb --python` runs the Python cells
+  too, in order with the SQL cells and with the same `ucnb.sql()`. The
+  flag is your yes for that notebook: there is no prompt, so only use it
+  on notebooks you trust. A failing Python cell fails the job. What a
+  cell prints goes to the terminal; a table result is printed, or with
+  `--out-dir` saved as `cell-NN.arrow` (capped by `max_rows`; a longer
+  table is an error, so write big results to a file from Python).
+- Not yet: PySpark code is not translated to SQL, there is no sandbox,
+  and there is no `display()` or plotting.
 - The first run builds a Python environment with uv (it needs your
   package index); later starts reuse it.
 

@@ -106,7 +106,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 13c | **Network allowlist** (`[network] mode = "enforce"`): SQL limited to configured hosts, buckets and folders using DuckDB's own switch | Built (v0.4), off by default. Verified with the real `httpfs` against stand-ins. **Not verified**: Delta table reads through Unity Catalog |
 | 13f | **Archives**: `zip://` and `tar://` with partial downloads over HTTPS and S3 | Built (v0.4). Verified against stand-ins; **S3 request signing not checked by real AWS** |
 | 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |
-| 14a | **Python cells, first step**: Python in a uv environment with state across cells, `ucnb.sql()` as the only data path, consent per notebook, off by default | Built (v0.5). **Not built**: PySpark-to-SQL translation, job mode for Python, a sandbox |
+| 14a | **Python cells, first step**: Python in a uv environment with state across cells, `ucnb.sql()` as the only data path, consent per notebook, off by default | Built (v0.5). Job mode runs them with `ucnb run --python`. **Not built**: PySpark-to-SQL translation, a sandbox |
 | 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), DataFusion spike | Later |
 | 16 | Autocomplete, markdown rendering, saved outputs | Later |
 
@@ -209,8 +209,9 @@ Run in this order; the first two decide a config default.
   inside a shared file).
 - Results are capped by `max_rows`; the grid draws the first 500 rows.
   Job-mode file output is not capped.
-- Job mode runs SQL cells only; Python and other cells are skipped and
-  counted in the summary.
+- Job mode runs SQL cells, and Python cells only with `--python`; other
+  cells are skipped and counted in the summary. A Python table result is
+  saved as Arrow (`cell-NN.arrow`) and is capped by `max_rows`.
 - Archive members are fetched again by every query that names them.
 - External sources are set up once at start-up; a rotated credential
   needs "Look up its credential again" or a restart. There is no limit

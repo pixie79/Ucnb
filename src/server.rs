@@ -547,78 +547,86 @@ impl App {
 
 const NOT_ALLOWED: &str = "Python has not been allowed for this notebook yet";
 
-/// Run one Python cell, starting the Python process on first use.
-async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
-    if !app.cfg.python.enabled {
-        return Err(anyhow!(
-            "Python cells are off. Set enabled = true under [python] in the config to use them."
-        )
-        .into());
-    }
-    {
-        let mut active = app.py.active.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        if active.as_deref() != Some(b.session.as_str()) {
-            if !b.consent {
-                return Err(anyhow!(NOT_ALLOWED).into());
+impl App {
+    /// Run one Python cell for `session`, starting the Python process on
+    /// first use. `consent` is a person's yes: the UI's prompt, or `--python`
+    /// on the command line.
+    pub async fn run_python(
+        &self,
+        code: &str,
+        session: &str,
+        consent: bool,
+    ) -> Result<python::Reply> {
+        if !self.cfg.python.enabled {
+            bail!(
+                "Python cells are off. Set enabled = true under [python] in the config to use them."
+            );
+        }
+        {
+            let mut active = self
+                .py
+                .active
+                .lock()
+                .map_err(|_| anyhow!("lock poisoned"))?;
+            if active.as_deref() != Some(session) {
+                if !consent {
+                    bail!(NOT_ALLOWED);
+                }
+                // Another notebook's cell may be running or stuck: end it rather than wait behind it.
+                self.py.stop.notify_waiters();
+                *active = Some(session.to_owned());
             }
-            // Another notebook's cell may be running or stuck: end it rather than wait behind it.
-            app.py.stop.notify_waiters();
-            *active = Some(b.session.clone());
         }
-    }
-    // Listening from before any work starts: a Stop during set-up is not lost.
-    let stopped = app.py.stop.notified();
-    tokio::pin!(stopped);
-    stopped.as_mut().enable();
-    let mut slot = app.py.kernel.lock().await;
-    if app.python_owner().as_deref() != Some(b.session.as_str()) {
-        // Taken over while this cell waited its turn; the process is not this notebook's to touch.
-        return Err(anyhow!(
-            "Python is now running for another notebook. Run the cell again to bring it back here."
-        )
-        .into());
-    }
-    if slot.as_ref().is_some_and(|k| k.session != b.session) {
-        app.end_python(&mut slot);
-    }
-    let started = std::time::Instant::now();
-    let work = async {
-        if slot.is_none() {
-            // Nothing from a notebook file can start Python: only a person saying yes.
-            if !b.consent {
-                bail!(NOT_ALLOWED);
+        // Listening from before any work starts: a Stop during set-up is not lost.
+        let stopped = self.py.stop.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        let mut slot = self.py.kernel.lock().await;
+        if self.python_owner().as_deref() != Some(session) {
+            // Taken over while this cell waited its turn; the process is not this notebook's to touch.
+            bail!(
+                "Python is now running for another notebook. Run the cell again to bring it back here."
+            );
+        }
+        if slot.as_ref().is_some_and(|k| k.session != session) {
+            self.end_python(&mut slot);
+        }
+        let work = async {
+            if slot.is_none() {
+                // Nothing from a notebook file can start Python: only a person saying yes.
+                if !consent {
+                    bail!(NOT_ALLOWED);
+                }
+                let cache = crate::extensions::cache_root().with_file_name("python");
+                let python = python::prepare(&cache, &self.cfg.python.packages).await?;
+                let callback = format!("http://127.0.0.1:{}/py/sql", self.port);
+                let kernel =
+                    python::Kernel::start(&python, &callback, self.cfg.server.max_rows, session)?;
+                let mut calls = self.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
+                calls.token = Some(kernel.token.clone());
+                calls.dead = Arc::default();
+                *slot = Some(kernel);
             }
-            let cache = crate::extensions::cache_root().with_file_name("python");
-            let python = python::prepare(&cache, &app.cfg.python.packages).await?;
-            let callback = format!("http://127.0.0.1:{}/py/sql", app.port);
-            let kernel =
-                python::Kernel::start(&python, &callback, app.cfg.server.max_rows, &b.session)?;
-            let mut calls = app.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
-            calls.token = Some(kernel.token.clone());
-            calls.dead = Arc::default();
-            *slot = Some(kernel);
-        }
-        slot.as_mut()
-            .context("no Python process")?
-            .run(&b.code)
-            .await
-    };
-    let reply = tokio::select! {
-        reply = work => reply,
-        () = &mut stopped => Err(anyhow!("Python was stopped. Its variables are gone: run the earlier cells again.")),
-    };
-    match reply {
-        Ok(reply) => {
-            let mut out = json!(reply);
-            out["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
-            Ok(Json(out))
-        }
-        Err(e) => {
+            slot.as_mut().context("no Python process")?.run(code).await
+        };
+        let reply = tokio::select! {
+            reply = work => reply,
+            () = &mut stopped => Err(anyhow!("Python was stopped. Its variables are gone: run the earlier cells again.")),
+        };
+        if reply.is_err() {
             // Stopped, refused or broken: no process is left half-alive.
-            app.end_python(&mut slot);
-            Err(e.into())
+            self.end_python(&mut slot);
         }
+        reply
     }
+}
+
+/// Run one Python cell from the notebook UI.
+async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
+    let started = std::time::Instant::now();
+    let mut out = json!(app.run_python(&b.code, &b.session, b.consent).await?);
+    out["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -940,6 +948,14 @@ async fn dbx_save(State(app): S, Json(b): Json<DbxSave>) -> Api {
     let api = app.workspace(b.workspace.as_deref())?.1.auth.api()?;
     dbx::import_notebook(&api, &b.path, &ipynb::to_ipynb(&b.notebook), b.overwrite).await?;
     Ok(Json(json!({"saved": b.path})))
+}
+
+/// Job mode's whole server: the callback a Python cell reaches data by.
+pub fn python_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/py/sql", post(py_sql))
+        .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
+        .with_state(app)
 }
 
 pub fn router(app: Arc<App>) -> Router {

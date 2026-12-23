@@ -81,6 +81,10 @@ enum Command {
         /// Save each cell's result as cell-NN.parquet in this folder
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Also run the notebook's Python cells. They are not sandboxed:
+        /// only for notebooks you trust. Needs [python] enabled in the config
+        #[arg(long)]
+        python: bool,
     },
 }
 
@@ -163,7 +167,17 @@ async fn main() -> Result<()> {
             Some(l)
         }
     };
-    let port = match &listener {
+    // A job that runs Python listens too, on a free port, for `ucnb.sql()` and nothing else.
+    let python_listener = match &args.command {
+        Some(Command::Run { python: true, .. }) => {
+            if !cfg.python.enabled {
+                bail!("--python needs enabled = true under [python] in the config");
+            }
+            Some(tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?)
+        }
+        _ => None,
+    };
+    let port = match listener.as_ref().or(python_listener.as_ref()) {
         Some(l) => l.local_addr()?.port(),
         None => 0,
     };
@@ -257,6 +271,10 @@ async fn main() -> Result<()> {
         let command = args.command.expect("job mode has a command");
         if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
             return ask_genie(&app, &name, &g, question, out.clone()).await;
+        }
+        if let Some(l) = python_listener {
+            let router = server::python_router(Arc::clone(&app));
+            tokio::spawn(async move { axum::serve(l, router).await });
         }
         return tokio::task::spawn_blocking(move || run_job(&app, command, read_only)).await?;
     };
@@ -361,16 +379,29 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
         Command::Genie { .. } => unreachable!("handled before run_job"),
-        Command::Run { notebook, out_dir } => {
+        Command::Run {
+            notebook,
+            out_dir,
+            python,
+        } => {
+            // `--python` on the command line is the person's yes for this notebook.
+            let runtime = tokio::runtime::Handle::current();
+            let mut cell = |code: &str| runtime.block_on(app.run_python(code, "job", true));
             let s = job::run_notebook(
                 &app.engine,
                 &notebook,
                 read_only,
                 out_dir.as_deref(),
+                python.then_some(&mut cell as job::Python),
                 &mut stdout,
             )?;
+            let unasked = if python {
+                ""
+            } else {
+                ", Python without --python"
+            };
             eprintln!(
-                "ran {} cells, skipped {} (text, non-SQL or Genie)",
+                "ran {} cells, skipped {} (text, Genie, other languages{unasked})",
                 s.ran, s.skipped
             );
             Ok(())
