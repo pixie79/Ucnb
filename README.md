@@ -347,6 +347,8 @@ total
   cell prints goes to the terminal; a table result is printed, or with
   `--out-dir` saved as `cell-NN.arrow` (capped by `max_rows`; a longer
   table is an error, so write big results to a file from Python).
+- Data flows one way, by choice: Python reads what SQL can see through
+  `ucnb.sql()`, but a SQL cell cannot read a table made in Python.
 - Not yet: PySpark code is not translated to SQL, there is no sandbox,
   and there is no `display()` or plotting.
 - The first run builds a Python environment with uv (it needs your
