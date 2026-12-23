@@ -365,14 +365,14 @@ arguments for Azure storage.
 ### Releases
 
 Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` builds
-ucnb for six platforms and publishes a GitHub release with one archive
+ucnb for four platforms and publishes a GitHub release with one archive
 each and a `SHA256SUMS` file:
 
 | Archive | Platform |
 |---|---|
 | `linux-x86_64`, `linux-arm64` | Linux (built on Ubuntu 22.04) |
-| `macos-arm64`, `macos-x86_64` | macOS, Apple silicon and Intel |
-| `windows-x86_64`, `windows-arm64` | Windows |
+| `macos-arm64` | macOS on Apple silicon |
+| `windows-x86_64` | Windows (also runs on Windows arm64, under emulation) |
 
 ```zsh
 git tag v0.4.0
@@ -382,22 +382,16 @@ git tag v0.4.0
 git push origin v0.4.0
 ```
 
-- Each binary has DuckDB compiled in. `BUILD.txt` in the archive says
-  whether DuckDB's extensions are embedded for that platform; where
-  DuckDB does not publish them, ucnb downloads them on first use.
-- **Two builds cannot reach Unity Catalog**: DuckDB does not publish its
-  `unity_catalog` extension for Windows on arm64 or for Intel macOS, so
-  `windows-arm64` and `macos-x86_64` are for local DuckDB work only. On
-  Windows arm64 use the `windows-x86_64` build instead (Windows runs it
-  under emulation). There is no equivalent for an Intel Mac.
+- Each binary has DuckDB and its `httpfs`, `delta` and `unity_catalog`
+  extensions built in, so nothing is downloaded at run time.
+- There is no build for Intel macOS or native Windows arm64: DuckDB does
+  not publish its `unity_catalog` extension for them.
 - The binaries are **not code-signed**. On macOS clear the quarantine
   flag after downloading; on Windows, SmartScreen asks before the first
   run.
 - The same builds run, without publishing, on any pull request that
   changes the release workflow, and from "Run workflow" in the Actions
   tab.
-- DuckDB is dropping Intel macOS after its 2.0 series, so that build
-  will stop when ucnb moves to DuckDB 2.1.
 
 ### Browser and integration tests
 

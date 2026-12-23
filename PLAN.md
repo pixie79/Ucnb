@@ -93,7 +93,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 6 | UI: cells, SQL editor, results grid, Vega-Lite chart builder | Built |
 | 7 | Build mode (drag and drop to SQL) | Built |
 | 8 | Ask mode (prompt to SQL) | Built, tested against a mock |
-| 9 | Release: static (`bundled`) builds for Linux, macOS and Windows on x86-64 and arm64, published from a tag; tests on all three systems | Built (v0.5). **Not done**: code signing |
+| 9 | Release: static (`bundled`) builds for Linux (x86-64, arm64), macOS (arm64) and Windows (x86-64), published from a tag; tests on all three systems | Built (v0.5). **Not done**: code signing |
 | 10 | Arrow IPC to the browser, query cancel, several workspaces with separate sign-ins | Built (v0.2); multi-workspace attach verified against stand-ins |
 | 11 | **Job mode**: `ucnb sql` and `ucnb run notebook.ipynb` with no web server, file output, parameters, exit codes | Built (v0.3) |
 | 12 | **Genie cell**: ask a Genie space, keep its SQL in the cell, cache the result in local DuckDB | Built (v0.3) against a mock; **not run against a real space** |
