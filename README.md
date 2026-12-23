@@ -260,7 +260,9 @@ SELECT * FROM 'zip:///home/me/downloads/day.zip';
   **Stop** does not interrupt a download in progress (each request times
   out after two minutes).
 - Guards: a member cannot be written outside that folder, and one query
-  may unpack at most 50 GB and 50,000 files.
+  may unpack at most 50 GB and 50,000 files. A `.tar.gz` that expands to
+  more than 50 GB while being read is refused, even if the file you want
+  is small.
 - **S3 partial reads are only tested against a stand-in**, which does not
   check the request signature the way AWS does.
 

@@ -142,6 +142,32 @@ fn safe(name: &str) -> Option<PathBuf> {
 pub struct Budget {
     bytes: u64,
     files: usize,
+    /// Bytes decompressed while walking `.tar.gz` streams, skipped members included.
+    scanned: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Counts what a decompressor produces, so a small download cannot expand
+/// without limit while members are being skipped.
+struct Metered<R> {
+    inner: R,
+    used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        let total = self
+            .used
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
+            + n as u64;
+        if total > MAX_BYTES {
+            return Err(io::Error::other(format!(
+                "the archive expands to more than {} GB",
+                MAX_BYTES >> 30
+            )));
+        }
+        Ok(n)
+    }
 }
 
 struct Unpack<'a> {
@@ -260,7 +286,11 @@ pub fn unpack<R: Read + Seek>(
             walk_tar(tar.entries_with_seek()?, &mut un, exact)?;
         }
         Kind::TarGz => {
-            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(input));
+            let unzipped = Metered {
+                inner: flate2::read::GzDecoder::new(input),
+                used: un.budget.scanned.clone(),
+            };
+            let mut tar = tar::Archive::new(unzipped);
             walk_tar(tar.entries()?, &mut un, exact)?;
         }
     }
@@ -886,6 +916,36 @@ mod tests {
         assert!(!chosen("https://h.test.evil.test/private/day.zip"));
         assert!(!chosen("https://h.test@evil.test/private/day.zip"));
         assert!(locate("s3://bucket/key.zip", &sources).is_err());
+    }
+
+    #[test]
+    fn a_compressed_stream_cannot_expand_without_limit() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let files = [("big.bin", "0000000000"), ("a.csv", "x\n1\n")];
+        // Walking to the second member decompresses the first: that is counted.
+        let mut budget = Budget::default();
+        unpack(
+            &spec("tar://t.tar.gz/a.csv"),
+            tar_of(&files, true),
+            dir.path(),
+            &mut budget,
+        )
+        .unwrap();
+        assert!(budget.scanned.load(Ordering::Relaxed) > 1024 && budget.bytes == 4);
+        // Once the allowance is used up, the walk stops with an error.
+        budget.scanned.store(MAX_BYTES, Ordering::Relaxed);
+        let err = unpack(
+            &spec("tar://t.tar.gz/a.csv"),
+            tar_of(&files, true),
+            dir.path(),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expands to more than"),
+            "{err:#}"
+        );
     }
 
     #[test]

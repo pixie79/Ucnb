@@ -414,14 +414,18 @@ function genieBody(cell, body) {
   if (cell.genieBusy) for (const b of [ask, refresh]) if (b) b.disabled = true;
 
   put(body, 
-    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); }, 'Genie space')),
+    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => {
+      // Not while a request is out: its answer belongs to the space it was sent to.
+      if (!cell.genieBusy) { g.space = v; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); }
+      rerender(cell);
+    }, 'Genie space')),
     h('textarea', {
       value: g.question, 'aria-label': 'Your question for Genie',
       placeholder: g.conversation_id ? 'Ask a follow-up, e.g. "now split that by month"' : 'Ask Genie a question about your data',
       oninput: (e) => { g.question = e.target.value; markDirty(); },
     }),
     h('div', { class: 'meta' }, ask, refresh,
-      g.conversation_id && h('button', { onclick: () => { g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
+      g.conversation_id && h('button', { onclick: () => { if (cell.genieBusy) return; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
       'Asking and refreshing each run once on Databricks. After that the answer is on this computer and free to explore.'),
     g.note && h('p', {}, g.note),
     g.fetched_at && h('div', { class: 'meta' },
