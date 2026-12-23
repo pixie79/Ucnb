@@ -630,8 +630,12 @@ struct PyStopBody {
 
 /// End the Python process, whether or not a cell is running.
 async fn py_stop(State(app): S, Json(b): Json<PyStopBody>) -> Json<Value> {
+    // Held until the decision is carried out, so Python cannot change hands in between.
+    let Ok(active) = app.py.active.lock() else {
+        return Json(json!({"stopped": false}));
+    };
     // A Stop from a notebook that does not own Python touches nothing.
-    if b.session.is_some() && b.session != app.python_owner() {
+    if b.session.is_some() && b.session != *active {
         return Json(json!({"stopped": false}));
     }
     match app.py.kernel.try_lock() {
