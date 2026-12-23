@@ -1,0 +1,578 @@
+//! The local HTTP API and the embedded UI.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::{Auth, refresh_once};
+use crate::config::{Config, Workspace};
+use crate::dbx;
+use crate::engine::Engine;
+use crate::ipynb::{self, Notebook};
+use crate::sql::{self, BuildSpec, TableRef};
+
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+const MAX_ASK_TABLES: usize = 20;
+const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-eval'; \
+style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// One configured workspace: its own sign-in and its own DuckDB secret.
+pub struct Ws {
+    pub cfg: Workspace,
+    pub auth: Auth,
+    /// The token DuckDB currently holds for this workspace.
+    applied: tokio::sync::Mutex<Option<String>>,
+    error: Mutex<Option<String>>,
+}
+
+impl Ws {
+    fn set_error(&self, e: Option<String>) {
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = e;
+        }
+    }
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub engine: Arc<Engine>,
+    pub workspaces: BTreeMap<String, Ws>,
+    /// Secret the browser must present on every API call.
+    pub session: String,
+    /// Port actually bound, for the Host check.
+    pub port: u16,
+    /// For downloads from cloud storage: carries no Databricks credentials.
+    http: reqwest::Client,
+}
+
+pub fn new_session_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("no OS randomness: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+impl App {
+    pub fn new(cfg: Config, session: String, port: u16) -> Result<Arc<Self>> {
+        let engine = Arc::new(Engine::open(cfg.server.max_rows)?);
+        let workspaces = cfg
+            .workspaces
+            .iter()
+            .map(|(name, ws)| {
+                let state = Ws {
+                    cfg: ws.clone(),
+                    auth: Auth::new(ws.clone()),
+                    applied: tokio::sync::Mutex::new(None),
+                    error: Mutex::new(None),
+                };
+                (name.clone(), state)
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            cfg,
+            engine,
+            workspaces,
+            session,
+            port,
+            http: reqwest::Client::new(),
+        }))
+    }
+
+    /// The named workspace, or the only one when no name is given.
+    pub fn workspace(&self, name: Option<&str>) -> Result<(&str, &Ws)> {
+        let found = match name {
+            Some(n) => self.workspaces.get_key_value(n),
+            None if self.workspaces.len() == 1 => self.workspaces.iter().next(),
+            None if self.workspaces.is_empty() => bail!("no workspace in the config"),
+            None => bail!("say which workspace"),
+        };
+        let (name, ws) = found.with_context(|| format!("no workspace named {name:?}"))?;
+        Ok((name, ws))
+    }
+
+    /// Hand DuckDB a workspace's current token if it changed. `Ok(true)` if applied.
+    pub async fn sync_token(&self, name: &str) -> Result<bool> {
+        let (name, ws) = self.workspace(Some(name))?;
+        let token = ws.auth.bearer().await?;
+        let mut applied = ws.applied.lock().await;
+        let (engine, cfg, name, mut last) = (
+            Arc::clone(&self.engine),
+            ws.cfg.clone(),
+            name.to_owned(),
+            applied.take(),
+        );
+        let (result, last) = tokio::task::spawn_blocking(move || {
+            let r = refresh_once(token, &mut last, |t, first| {
+                engine.apply_token(&name, &cfg, t, first)
+            });
+            (r, last)
+        })
+        .await?;
+        *applied = last;
+        result
+    }
+
+    /// Sign in to one workspace (optionally with an explicit token) and
+    /// attach its catalogs.
+    pub async fn connect(&self, name: &str, token: Option<String>) -> Result<()> {
+        let (name, ws) = self.workspace(Some(name))?;
+        let outcome = async {
+            ws.auth.login(token).await?;
+            self.sync_token(name).await
+        }
+        .await;
+        ws.set_error(outcome.as_ref().err().map(|e| format!("{e:#}")));
+        outcome.map(|_| ())
+    }
+
+    /// Keep each DuckDB secret in step with its SDK token for the process lifetime.
+    pub fn spawn_refresher(self: &Arc<Self>) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(REFRESH_EVERY);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                for (name, ws) in &app.workspaces {
+                    if ws.auth.kind().is_none() {
+                        continue;
+                    }
+                    match app.sync_token(name).await {
+                        Ok(true) => {
+                            tracing::info!("{name}: token rotated; DuckDB secret replaced");
+                            ws.set_error(None);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!("{name}: token refresh failed: {e:#}");
+                            ws.set_error(Some(format!("{e:#}")));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn notebook_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.cfg.server.notebook_dir.join(ipynb::safe_name(name)?))
+    }
+}
+
+// ---- errors ---------------------------------------------------------------
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(StatusCode::BAD_REQUEST, format!("{:#}", e.into()))
+    }
+}
+
+type Api<T = Value> = std::result::Result<Json<T>, ApiError>;
+type S = State<Arc<App>>;
+
+// ---- request guard --------------------------------------------------------
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    // Constant time, so the session token cannot be guessed byte by byte.
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn guard(State(app): S, req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    let loopback = ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|h| host == Some(format!("{h}:{}", app.port).as_str()));
+    if !loopback {
+        // A page on another site resolving its name to 127.0.0.1 lands here.
+        return ApiError(StatusCode::FORBIDDEN, "unexpected Host header".into()).into_response();
+    }
+    if req.uri().path().starts_with("/api/") {
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !same(given.as_bytes(), app.session.as_bytes()) {
+            return ApiError(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong session token".into(),
+            )
+            .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+// ---- embedded UI ----------------------------------------------------------
+
+macro_rules! asset {
+    ($ty:literal, $path:literal) => {
+        ($ty, include_bytes!(concat!("../ui/", $path)).as_slice())
+    };
+}
+
+fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match name {
+        "index.html" => asset!("text/html; charset=utf-8", "index.html"),
+        "style.css" => asset!("text/css", "style.css"),
+        "app.mjs" => asset!("text/javascript", "app.mjs"),
+        "lib.mjs" => asset!("text/javascript", "lib.mjs"),
+        "vega.min.js" => asset!("text/javascript", "vendor/vega.min.js"),
+        "vega-lite.min.js" => asset!("text/javascript", "vendor/vega-lite.min.js"),
+        "vega-embed.min.js" => asset!("text/javascript", "vendor/vega-embed.min.js"),
+        "arrow.min.js" => asset!("text/javascript", "vendor/arrow.min.js"),
+        "codemirror.js" => asset!("text/javascript", "vendor/codemirror.js"),
+        "codemirror-sql.js" => asset!("text/javascript", "vendor/codemirror-sql.js"),
+        "codemirror.css" => asset!("text/css", "vendor/codemirror.css"),
+        _ => return None,
+    })
+}
+
+fn serve(name: &str) -> Response {
+    match asset(name) {
+        Some((ty, body)) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(ty)),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(CSP),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            body,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+// ---- handlers -------------------------------------------------------------
+
+async fn status(State(app): S) -> Json<Value> {
+    let workspaces: Vec<Value> = app
+        .workspaces
+        .iter()
+        .map(|(name, ws)| {
+            json!({
+                "name": name,
+                "host": ws.cfg.host,
+                "catalogs": ws.cfg.catalogs.iter().map(|c| ws.cfg.alias(c)).collect::<Vec<_>>(),
+                "auth_type": ws.auth.kind(),
+                "auth_error": ws.error.lock().ok().and_then(|e| e.clone()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "workspaces": workspaces,
+        "read_only": app.cfg.server.read_only,
+        "max_rows": app.cfg.server.max_rows,
+        "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
+        "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
+        // Extensions carried in the binary; an empty list means DuckDB downloads them.
+        "embedded_extensions": app.engine.embedded_extensions(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ConnectBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    /// Absent: retry the normal sign-in chain.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
+    let (name, _) = app.workspace(b.workspace.as_deref())?;
+    let token = b.token.map(|t| t.trim().to_owned());
+    if token.as_deref() == Some("") {
+        return Err(anyhow!("paste a token first").into());
+    }
+    app.connect(name, token).await?;
+    Ok(status(State(app)).await)
+}
+
+#[derive(Deserialize)]
+struct QueryBody {
+    sql: String,
+    /// `build` and `ask` cells are always read-only.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Lets the browser cancel this query later.
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Rows go back as an Arrow IPC stream; the extras ride in headers.
+async fn query(State(app): S, Json(b): Json<QueryBody>) -> std::result::Result<Response, ApiError> {
+    let read_only = app.cfg.server.read_only || b.mode.as_deref().is_some_and(|m| m != "sql");
+    let engine = Arc::clone(&app.engine);
+    let result =
+        tokio::task::spawn_blocking(move || engine.run(&b.sql, read_only, b.id.as_deref()))
+            .await??;
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM)),
+        (
+            HeaderName::from_static("x-ucnb-truncated"),
+            HeaderValue::from(u16::from(result.truncated)),
+        ),
+        (
+            HeaderName::from_static("x-ucnb-elapsed-ms"),
+            HeaderValue::from(result.elapsed_ms as u64),
+        ),
+    ];
+    Ok((headers, result.to_ipc()?).into_response())
+}
+
+#[derive(Deserialize)]
+struct CancelBody {
+    id: String,
+}
+
+async fn cancel(State(app): S, Json(b): Json<CancelBody>) -> Json<Value> {
+    Json(json!({"cancelled": app.engine.cancel(&b.id)}))
+}
+
+async fn build(Json(spec): Json<BuildSpec>) -> Api {
+    Ok(Json(json!({"sql": sql::build_sql(&spec)?})))
+}
+
+#[derive(Deserialize)]
+struct AskBody {
+    prompt: String,
+    tables: Vec<TableRef>,
+}
+
+async fn ask(State(app): S, Json(b): Json<AskBody>) -> Api {
+    let ai = app
+        .cfg
+        .ai
+        .as_ref()
+        .context("no [ai] endpoint in the config")?;
+    let (_, ws) = app
+        .workspace(ai.workspace.as_deref())
+        .context("Ask needs a workspace")?;
+    let api = ws.auth.api()?;
+    if b.prompt.trim().is_empty() {
+        return Err(anyhow!("type a question first").into());
+    }
+    if b.tables.is_empty() || b.tables.len() > MAX_ASK_TABLES {
+        return Err(anyhow!("choose between 1 and {MAX_ASK_TABLES} tables to ask about").into());
+    }
+    let engine = Arc::clone(&app.engine);
+    let schema = tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut out = String::new();
+        for t in &b.tables {
+            let cols = engine.columns(t)?;
+            if cols.is_empty() {
+                bail!("table {} was not found", t.sql());
+            }
+            let cols: Vec<_> = cols
+                .iter()
+                .map(|c| format!("{} {}", sql::quote_ident(&c[0]), c[1]))
+                .collect();
+            out.push_str(&format!("{} ({})\n", t.sql(), cols.join(", ")));
+        }
+        Ok(out)
+    })
+    .await??;
+    let sql = dbx::ask(&api, &ai.endpoint, b.prompt.trim(), &schema).await?;
+    Ok(Json(json!({"sql": sql})))
+}
+
+#[derive(Deserialize)]
+struct GenieBody {
+    space: String,
+    question: String,
+    /// Continue this conversation instead of starting a new one.
+    #[serde(default)]
+    conversation_id: Option<String>,
+    /// Local table to hold the answer; must be a `genie_...` name.
+    table: String,
+}
+
+/// Ask a Genie space, then copy its result into a local table so that
+/// everything done with it afterwards costs nothing on Databricks.
+async fn genie_ask(State(app): S, Json(b): Json<GenieBody>) -> Api {
+    let space = app
+        .cfg
+        .genie
+        .get(&b.space)
+        .with_context(|| format!("no Genie space named {:?} in the config", b.space))?;
+    let (_, ws) = app.workspace(space.workspace.as_deref())?;
+    let api = ws.auth.api()?;
+    if b.question.trim().is_empty() {
+        return Err(anyhow!("type a question first").into());
+    }
+    if !sql::is_genie_table(&b.table) {
+        return Err(anyhow!("Genie answers are kept in tables named genie_...").into());
+    }
+    let answer = dbx::genie_ask(
+        &api,
+        &space.space_id,
+        b.question.trim(),
+        b.conversation_id.as_deref(),
+    )
+    .await?;
+    let mut out = json!(answer);
+    if answer.attachment_id.is_some() {
+        let result = dbx::genie_result(&api, &app.http, &space.space_id, &answer).await?;
+        let (engine, table) = (Arc::clone(&app.engine), b.table.clone());
+        let rows = result.rows.len();
+        let typed = tokio::task::spawn_blocking(move || {
+            engine.load_rows(&table, &result.columns, &result.rows)
+        })
+        .await??;
+        out["table"] = json!(b.table);
+        out["rows"] = json!(rows);
+        out["truncated"] = json!(result.truncated);
+        out["typed"] = json!(typed);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct Where {
+    catalog: Option<String>,
+    schema: Option<String>,
+    table: Option<String>,
+}
+
+/// One endpoint for the lazy tree: the deepest parameter given decides the level.
+async fn tree(State(app): S, Query(w): Query<Where>) -> Api {
+    let engine = Arc::clone(&app.engine);
+    let rows = tokio::task::spawn_blocking(move || match (w.catalog, w.schema, w.table) {
+        (None, ..) => engine.catalogs(),
+        (Some(c), None, _) => engine.schemas(&c),
+        (Some(c), Some(s), None) => engine.tables(&c, &s),
+        (Some(catalog), Some(schema), Some(table)) => engine.columns(&TableRef {
+            catalog,
+            schema,
+            table,
+        }),
+    })
+    .await??;
+    Ok(Json(json!(rows)))
+}
+
+async fn notebooks(State(app): S) -> Api {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&app.cfg.server.notebook_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if ipynb::safe_name(&name).is_ok() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(Json(json!(names)))
+}
+
+async fn notebook_get(State(app): S, Path(name): Path<String>) -> Api<Notebook> {
+    let text = std::fs::read(app.notebook_path(&name)?)?;
+    Ok(Json(ipynb::from_ipynb(serde_json::from_slice(&text)?)?))
+}
+
+async fn notebook_put(State(app): S, Path(name): Path<String>, Json(nb): Json<Notebook>) -> Api {
+    let path = app.notebook_path(&name)?;
+    // Write beside the target, then rename, so a crash never leaves half a notebook.
+    let tmp = path.with_extension("ipynb.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&ipynb::to_ipynb(&nb))?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(Json(json!({"saved": name})))
+}
+
+async fn ipynb_parse(Json(doc): Json<Value>) -> Api<Notebook> {
+    Ok(Json(ipynb::from_ipynb(doc)?))
+}
+
+async fn ipynb_render(Json(nb): Json<Notebook>) -> Api {
+    Ok(Json(ipynb::to_ipynb(&nb)))
+}
+
+#[derive(Deserialize)]
+struct DbxOpen {
+    #[serde(default)]
+    workspace: Option<String>,
+    path: String,
+}
+
+async fn dbx_open(State(app): S, Json(b): Json<DbxOpen>) -> Api<Notebook> {
+    let api = app.workspace(b.workspace.as_deref())?.1.auth.api()?;
+    Ok(Json(ipynb::from_ipynb(
+        dbx::export_notebook(&api, &b.path).await?,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct DbxSave {
+    #[serde(default)]
+    workspace: Option<String>,
+    path: String,
+    notebook: Notebook,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn dbx_save(State(app): S, Json(b): Json<DbxSave>) -> Api {
+    let api = app.workspace(b.workspace.as_deref())?.1.auth.api()?;
+    dbx::import_notebook(&api, &b.path, &ipynb::to_ipynb(&b.notebook), b.overwrite).await?;
+    Ok(Json(json!({"saved": b.path})))
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(|| async { serve("index.html") }))
+        .route(
+            "/assets/{name}",
+            get(|Path(name): Path<String>| async move { serve(&name) }),
+        )
+        .route("/api/status", get(status))
+        .route("/api/auth/connect", post(auth_connect))
+        .route("/api/query", post(query))
+        .route("/api/cancel", post(cancel))
+        .route("/api/build", post(build))
+        .route("/api/ask", post(ask))
+        .route("/api/genie/ask", post(genie_ask))
+        .route("/api/tree", get(tree))
+        .route("/api/notebooks", get(notebooks))
+        .route("/api/notebooks/{name}", get(notebook_get).put(notebook_put))
+        .route("/api/ipynb/parse", post(ipynb_parse))
+        .route("/api/ipynb/render", post(ipynb_render))
+        .route("/api/databricks/open", post(dbx_open))
+        .route("/api/databricks/save", post(dbx_save))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
+        .with_state(app)
+}

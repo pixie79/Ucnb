@@ -1,0 +1,751 @@
+import {
+  AGGS, MARKS, autoChart, buildRequest, chartSpec, cleanChart, fqName, fromArrow,
+  isNumericType, quoteIdent, sameTable,
+} from '/assets/lib.mjs';
+
+const DRAG = 'application/x-ucnb';
+const MAX_GRID_ROWS = 500;
+const RUN = '▶ Run';
+const STOP = '■ Stop';
+const OPS = [
+  ['eq', 'is'], ['ne', 'is not'], ['gt', '>'], ['ge', '≥'], ['lt', '<'], ['le', '≤'],
+  ['contains', 'contains'], ['is_null', 'is empty'], ['not_null', 'is not empty'],
+];
+const BUILD_AGGS = [
+  ['sum', 'Sum'], ['avg', 'Average'], ['min', 'Min'], ['max', 'Max'],
+  ['count', 'Count'], ['count_distinct', 'Count distinct'],
+];
+
+// ---- session --------------------------------------------------------------
+// The token arrives in the URL fragment, which browsers never send to a server.
+let session = new URLSearchParams(location.hash.slice(1)).get('token');
+try {
+  if (session) sessionStorage.setItem('ucnb', session);
+  else session = sessionStorage.getItem('ucnb');
+} catch { /* storage blocked: the token still works until reload */ }
+if (location.hash) history.replaceState(null, '', location.pathname);
+
+async function request(method, path, body) {
+  const headers = { Authorization: `Bearer ${session}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.ok) return res;
+  if (res.status === 401) throw new Error('This tab has no session token. Open the link ucnb printed in the terminal.');
+  const data = await res.json().catch(() => null);
+  throw new Error(data?.error || `${res.status} ${res.statusText}`);
+}
+const api = async (method, path, body) => (await request(method, path, body)).json();
+
+/** Run SQL; rows arrive as an Arrow stream, so types are exact. */
+async function query(body) {
+  const res = await request('POST', '/api/query', body);
+  const table = Arrow.tableFromIPC(new Uint8Array(await res.arrayBuffer()));
+  return {
+    ...fromArrow(table, Arrow),
+    truncated: res.headers.get('x-ucnb-truncated') === '1',
+    elapsed_ms: Number(res.headers.get('x-ucnb-elapsed-ms')),
+  };
+}
+
+// ---- tiny DOM helpers -----------------------------------------------------
+// Everything goes through textContent/properties: no HTML strings, ever.
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k in el) el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  return put(el, ...kids);
+}
+/** Append children, skipping the null/false left by `cond && element`. */
+const put = (el, ...kids) => { el.append(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false)); return el; };
+const $ = (id) => document.getElementById(id);
+const select = (options, value, onchange, label) =>
+  h('select', { 'aria-label': label, onchange: (e) => onchange(e.target.value) },
+    options.map(([v, text]) => h('option', { value: v, selected: v === value }, text ?? v)));
+
+let toastTimer;
+function toast(msg, bad = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = bad ? 'bad' : '';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.textContent = ''; }, bad ? 8000 : 3000);
+}
+const fail = (e) => toast(e.message || String(e), true);
+
+function dialog(title, fill) {
+  const body = $('dlg-body');
+  const close = () => $('dlg').close();
+  body.replaceChildren(h('h3', {}, title));
+  fill(body, close);
+  put(body, h('div', { class: 'row' }, h('button', { type: 'button', onclick: close }, 'Close')));
+  $('dlg').showModal();
+}
+
+// ---- state ----------------------------------------------------------------
+const state = { status: null, raw: null, cells: [], active: null, dirty: false };
+let nextId = 1;
+const colCache = new Map();
+
+const newCell = (kind, mode) => ({
+  id: nextId++, kind, source: '', ucnb: mode ? { mode } : {}, raw: null,
+  result: null, error: null, running: false, view: null,
+});
+const modeOf = (cell) => cell.ucnb.mode || 'sql';
+const markDirty = () => { state.dirty = true; };
+
+function columnsOf(table) {
+  const key = fqName(table);
+  if (!colCache.has(key)) {
+    const q = new URLSearchParams(table);
+    colCache.set(key, api('GET', `/api/tree?${q}`).catch((e) => { colCache.delete(key); throw e; }));
+  }
+  return colCache.get(key);
+}
+
+// ---- notebook <-> server --------------------------------------------------
+const toDto = () => ({
+  raw: state.raw,
+  cells: state.cells.map(({ kind, source, ucnb, raw }) => ({ kind, source, ucnb, raw })),
+});
+
+function loadNotebook(dto, name) {
+  state.raw = dto.raw ?? null;
+  state.cells = dto.cells.map((c) => ({ ...newCell(c.kind), source: c.source, ucnb: c.ucnb || {}, raw: c.raw ?? null }));
+  state.active = null;
+  state.dirty = false;
+  if (name) $('nb-name').value = name;
+  renderAll();
+}
+
+function notebookName() {
+  let name = $('nb-name').value.trim() || 'untitled';
+  if (!name.endsWith('.ipynb')) name += '.ipynb';
+  $('nb-name').value = name;
+  return name;
+}
+
+// ---- cells ----------------------------------------------------------------
+function renderAll() {
+  $('cells').replaceChildren(...state.cells.map(renderCell));
+}
+
+function setActive(cell) {
+  if (state.active === cell) return;
+  state.active?.el?.classList.remove('active');
+  state.active = cell;
+  cell.el.classList.add('active');
+}
+
+/** Rebuild a cell's controls. Not called while typing, so focus is kept. */
+function rerender(cell) {
+  const old = cell.el;
+  old.replaceWith(renderCell(cell));
+}
+
+function move(cell, by) {
+  const i = state.cells.indexOf(cell);
+  const j = i + by;
+  if (j < 0 || j >= state.cells.length) return;
+  state.cells.splice(i, 1);
+  state.cells.splice(j, 0, cell);
+  markDirty();
+  renderAll();
+}
+
+function remove(cell) {
+  state.cells = state.cells.filter((c) => c !== cell);
+  if (state.active === cell) state.active = null;
+  markDirty();
+  renderAll();
+}
+
+function setMode(cell, mode) {
+  cell.ucnb.mode = mode;
+  cell.error = null;
+  markDirty();
+  rerender(cell);
+}
+
+function renderCell(cell) {
+  const mode = modeOf(cell);
+  const label = { sql: 'Query', markdown: 'Text', other: 'Code kept from another tool (not run here)' }[cell.kind];
+  const bar = h('div', { class: 'bar' }, h('b', {}, label));
+  if (cell.kind === 'sql') {
+    put(bar, 
+      h('span', { class: 'tabs', role: 'group', 'aria-label': 'How to write this query' },
+        [['build', 'Build'], ['ask', 'Ask'], ...(state.status?.genie?.length || mode === 'genie' ? [['genie', 'Genie']] : []), ['sql', 'SQL']].map(([m, text]) =>
+          h('button', { 'aria-pressed': String(mode === m), onclick: () => setMode(cell, m) }, text))),
+      (cell.runBtn = h('button', { class: 'primary', onclick: () => run(cell) }, cell.running ? STOP : RUN)),
+    );
+  }
+  put(bar, 
+    h('span', { class: 'grow' }),
+    h('button', { class: 'small', 'aria-label': 'Move cell up', onclick: () => move(cell, -1) }, '↑'),
+    h('button', { class: 'small', 'aria-label': 'Move cell down', onclick: () => move(cell, 1) }, '↓'),
+    h('button', { class: 'small', 'aria-label': 'Delete cell', onclick: () => remove(cell) }, '✕'),
+  );
+
+  const body = h('div', { class: 'body' });
+  cell.cm = null;
+  if (cell.kind === 'markdown') {
+    put(body, h('textarea', {
+      value: cell.source, 'aria-label': 'Text', placeholder: 'Notes…',
+      oninput: (e) => { cell.source = e.target.value; markDirty(); },
+    }));
+  } else if (cell.kind === 'other') {
+    body.classList.add('other');
+    put(body, h('pre', {}, cell.source));
+  } else if (mode === 'build') {
+    buildBody(cell, body);
+  } else if (mode === 'ask') {
+    askBody(cell, body);
+  } else if (mode === 'genie') {
+    genieBody(cell, body);
+  } else {
+    editor(cell, body);
+  }
+  cell.outEl = h('div');
+  put(body, cell.outEl);
+
+  const el = h('article', { class: `cell${state.active === cell ? ' active' : ''}` }, bar, body);
+  cell.el = el;
+  el.addEventListener('focusin', () => setActive(cell));
+  el.addEventListener('click', () => setActive(cell));
+  el.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes(DRAG)) return;
+    e.preventDefault();
+    el.classList.add('over');
+  });
+  el.addEventListener('dragleave', () => el.classList.remove('over'));
+  el.addEventListener('drop', (e) => {
+    el.classList.remove('over');
+    // The SQL editor inserts dropped text itself, at the drop position.
+    if (e.target.closest?.('.CodeMirror')) return;
+    e.preventDefault();
+    try { addToCell(cell, JSON.parse(e.dataTransfer.getData(DRAG))); } catch (err) { fail(err); }
+  });
+  renderOutput(cell);
+  return el;
+}
+
+function editor(cell, host) {
+  const runIt = () => { if (!cell.running) run(cell); };
+  const cm = CodeMirror(host, {
+    value: cell.source, mode: 'text/x-sql', lineNumbers: true, lineWrapping: true, viewportMargin: Infinity,
+    extraKeys: { 'Ctrl-Enter': runIt, 'Cmd-Enter': runIt },
+  });
+  cm.getInputField().setAttribute('aria-label', 'SQL (Ctrl or Cmd + Enter runs)');
+  cm.on('change', () => { cell.source = cm.getValue(); markDirty(); });
+  cell.cm = cm;
+  requestAnimationFrame(() => cm.refresh());
+}
+
+// ---- Build mode -----------------------------------------------------------
+const buildOf = (cell) =>
+  (cell.ucnb.build ??= { table: null, dimensions: [], measures: [], filters: [], limit: 1000 });
+
+function chip(label, onremove, ...controls) {
+  return h('span', { class: 'chip' }, label, controls,
+    h('button', { class: 'small', 'aria-label': `Remove ${label}`, onclick: onremove }, '✕'));
+}
+
+function buildBody(cell, body) {
+  const b = buildOf(cell);
+  const change = (fn) => { fn(); markDirty(); rerender(cell); };
+
+  put(body, h('div', { class: 'zone' }, h('b', {}, 'Table'),
+    b.table
+      ? chip(fqName(b.table), () => change(() => { cell.ucnb.build = undefined; buildOf(cell); }))
+      : h('span', { class: 'hint' }, 'Drag a table here from the Data panel, or press + next to a table.')));
+  if (!b.table) return;
+
+  const fields = h('div', { class: 'fields' }, h('span', { class: 'hint' }, 'Loading columns…'));
+  put(body, fields);
+  columnsOf(b.table).then((cols) => {
+    fields.replaceChildren(...cols.map(([name, type]) => h('div', {},
+      h('span', { title: `${name} (${type})` }, name),
+      h('button', { class: 'small', 'aria-label': `Group by ${name}`, onclick: () => change(() => { if (!b.dimensions.includes(name)) b.dimensions.push(name); }) }, 'Group'),
+      h('button', { class: 'small', 'aria-label': `Measure ${name}`, onclick: () => change(() => b.measures.push({ agg: isNumericType(type) ? 'sum' : 'count', column: name })) }, 'Measure'),
+      h('button', { class: 'small', 'aria-label': `Filter on ${name}`, onclick: () => change(() => b.filters.push({ column: name, op: 'eq', value: '' })) }, 'Filter'),
+    )));
+  }).catch((e) => fields.replaceChildren(h('span', { class: 'error' }, e.message)));
+
+  put(body, 
+    h('div', { class: 'zone' }, h('b', {}, 'Group by'),
+      b.dimensions.map((d) => chip(d, () => change(() => { b.dimensions = b.dimensions.filter((x) => x !== d); })))),
+    h('div', { class: 'zone' }, h('b', {}, 'Measures'),
+      b.measures.map((m, i) => chip(m.column ?? 'rows', () => change(() => b.measures.splice(i, 1)),
+        m.column && select(BUILD_AGGS, m.agg, (v) => { m.agg = v; markDirty(); }, `Summary for ${m.column}`))),
+      h('button', { class: 'small', onclick: () => change(() => b.measures.push({ agg: 'count' })) }, '+ Count rows')),
+    h('div', { class: 'zone' }, h('b', {}, 'Filters'),
+      b.filters.map((f, i) => {
+        const value = h('input', {
+          value: f.value ?? '', 'aria-label': `Value for ${f.column}`, placeholder: 'value',
+          hidden: f.op === 'is_null' || f.op === 'not_null',
+          oninput: (e) => { f.value = e.target.value; markDirty(); },
+        });
+        return chip(f.column, () => change(() => b.filters.splice(i, 1)),
+          select(OPS, f.op, (v) => { f.op = v; value.hidden = v === 'is_null' || v === 'not_null'; markDirty(); }, `Condition for ${f.column}`),
+          value);
+      })),
+    h('label', {}, 'Show up to ', h('input', {
+      type: 'number', min: 1, max: 100000, value: b.limit ?? 1000, style: 'width:90px',
+      oninput: (e) => { b.limit = Number.parseInt(e.target.value, 10) || undefined; markDirty(); },
+    }), ' rows'),
+  );
+}
+
+async function buildSql(cell) {
+  const b = buildOf(cell);
+  if (!b.table) throw new Error('Add a table first.');
+  const cols = await columnsOf(b.table);
+  const numeric = new Set(cols.filter(([, type]) => isNumericType(type)).map(([name]) => name));
+  return (await api('POST', '/api/build', buildRequest(b, (c) => numeric.has(c)))).sql;
+}
+
+// ---- Ask mode -------------------------------------------------------------
+function askBody(cell, body) {
+  const tables = (cell.ucnb.tables ??= []);
+  const canAsk = !!state.status?.ai;
+  const write = h('button', { disabled: !canAsk, onclick: async () => {
+    write.disabled = true;
+    write.textContent = 'Writing…';
+    try {
+      const { sql } = await api('POST', '/api/ask', { prompt: cell.ucnb.prompt || '', tables });
+      cell.source = sql;
+      cell.error = null;
+      markDirty();
+    } catch (e) { cell.error = e.message; }
+    rerender(cell);
+  } }, 'Write SQL');
+
+  put(body, 
+    h('div', { class: 'zone' }, h('b', {}, 'Tables to ask about'),
+      tables.map((t, i) => chip(fqName(t), () => { tables.splice(i, 1); markDirty(); rerender(cell); })),
+      !tables.length && h('span', { class: 'hint' }, 'Drag one or more tables here.')),
+    h('textarea', {
+      value: cell.ucnb.prompt || '', 'aria-label': 'Your question',
+      placeholder: 'Ask a question, e.g. "total stake by sport for last week"',
+      oninput: (e) => { cell.ucnb.prompt = e.target.value; markDirty(); },
+    }),
+    h('div', { class: 'meta' }, write,
+      canAsk
+        ? 'Only table and column names are sent to the model, never your data.'
+        : 'Ask needs a workspace connection and an [ai] endpoint in the config file.'),
+  );
+  if (cell.source) {
+    put(body, h('div', { class: 'meta' }, 'Check the SQL below, then press Run. It can only read data.'));
+    editor(cell, body);
+  }
+}
+
+// ---- Genie mode -----------------------------------------------------------
+function genieBody(cell, body) {
+  const spaces = state.status?.genie || [];
+  const g = (cell.ucnb.genie ??= {
+    space: spaces[0] || '', question: '',
+    table: `genie_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+  });
+  if (!spaces.includes(g.space)) g.space = spaces[0] || g.space;
+  if (!spaces.length) {
+    put(body, h('p', { class: 'hint' }, 'Genie needs a [genie.<name>] block in the config file.'));
+    return;
+  }
+  const ask = h('button', { class: 'primary', onclick: async () => {
+    ask.disabled = true;
+    ask.textContent = 'Asking Genie… (this part runs on Databricks)';
+    try {
+      const a = await api('POST', '/api/genie/ask', { space: g.space, question: g.question, table: g.table, conversation_id: g.conversation_id });
+      g.conversation_id = a.conversation_id;
+      g.fetched_at = a.table ? new Date().toISOString() : undefined;
+      g.note = [a.text, a.description, a.truncated && 'Genie cut this result short; ask for less or add a filter.',
+        a.typed === false && 'Some values did not fit their column types, so every column is text.']
+        .filter(Boolean).join(' ').slice(0, 3900) || undefined;
+      cell.source = a.sql || '';
+      cell.error = null;
+      cell.result = null;
+      markDirty();
+      rerender(cell);
+      if (a.table) run(cell);
+    } catch (e) {
+      cell.error = e.message;
+      rerender(cell);
+    }
+  } }, g.fetched_at ? 'Ask again' : 'Ask Genie');
+
+  put(body, 
+    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = undefined; markDirty(); }, 'Genie space')),
+    h('textarea', {
+      value: g.question, 'aria-label': 'Your question for Genie',
+      placeholder: g.conversation_id ? 'Ask a follow-up, e.g. "now split that by month"' : 'Ask Genie a question about your data',
+      oninput: (e) => { g.question = e.target.value; markDirty(); },
+    }),
+    h('div', { class: 'meta' }, ask,
+      g.conversation_id && h('button', { onclick: () => { g.conversation_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
+      'Each question runs once on Databricks. After that the answer is on this computer and free to explore.'),
+    g.note && h('p', {}, g.note),
+    g.fetched_at && h('div', { class: 'meta' },
+      `As of ${new Date(g.fetched_at).toLocaleString()}. A snapshot, kept in memory until ucnb closes.`));
+}
+
+function genieSql(cell) {
+  const g = cell.ucnb.genie;
+  if (!g?.fetched_at) throw new Error('Ask Genie first.');
+  return `SELECT * FROM memory.main.${quoteIdent(g.table)}`;
+}
+
+// ---- adding things from the Data panel -----------------------------------
+function addToCell(cell, item) {
+  if (!cell || cell.kind !== 'sql') throw new Error('Select a query cell first.');
+  const table = { catalog: item.catalog, schema: item.schema, table: item.table };
+  const mode = modeOf(cell);
+  if (mode === 'sql') {
+    cell.cm.replaceSelection(item.column ? quoteIdent(item.column) : fqName(table));
+    cell.cm.focus();
+    return;
+  }
+  if (mode === 'ask') {
+    const tables = (cell.ucnb.tables ??= []);
+    if (!tables.some((t) => sameTable(t, table))) tables.push(table);
+  } else {
+    let b = buildOf(cell);
+    if (!sameTable(b.table, table)) {
+      if (b.table && item.column) throw new Error('That column is from another table. A Build cell uses one table.');
+      cell.ucnb.build = undefined;
+      b = buildOf(cell);
+      b.table = table;
+    }
+    if (item.column) {
+      if (isNumericType(item.type || '')) b.measures.push({ agg: 'sum', column: item.column });
+      else if (!b.dimensions.includes(item.column)) b.dimensions.push(item.column);
+    }
+  }
+  markDirty();
+  rerender(cell);
+}
+
+// ---- running and results --------------------------------------------------
+async function run(cell) {
+  if (cell.kind !== 'sql') return;
+  if (cell.running) {
+    // The button is "Stop" while a query runs.
+    api('POST', '/api/cancel', { id: cell.queryId }).catch(fail);
+    return;
+  }
+  const mode = modeOf(cell);
+  cell.running = true;
+  cell.error = null;
+  cell.queryId = crypto.randomUUID();
+  cell.runBtn.textContent = STOP;
+  renderOutput(cell);
+  try {
+    if (mode === 'build') cell.source = await buildSql(cell);
+    const text = mode === 'genie' ? genieSql(cell) : cell.source;
+    if (!text.trim()) throw new Error(mode === 'ask' ? 'Press "Write SQL" first.' : 'Nothing to run.');
+    cell.result = await query({ sql: text, mode, id: cell.queryId });
+  } catch (e) {
+    cell.error = mode === 'genie' && /does not exist/i.test(e.message)
+      ? 'The saved answer is gone because ucnb was restarted. Press "Ask again" to fetch it.'
+      : e.message;
+    cell.result = null;
+  }
+  cell.running = false;
+  cell.runBtn.textContent = RUN;
+  renderOutput(cell);
+}
+
+function renderOutput(cell) {
+  const out = h('div');
+  if (cell.running) put(out, h('div', { class: 'meta', role: 'status' }, 'Running…'));
+  if (cell.error) put(out, h('pre', { class: 'error', role: 'alert' }, cell.error));
+  if (cell.kind === 'sql' && modeOf(cell) === 'build' && cell.source) {
+    put(out, h('details', {}, h('summary', {}, 'SQL this builds'),
+      h('pre', {}, cell.source),
+      h('button', { class: 'small', onclick: () => setMode(cell, 'sql') }, 'Edit as SQL')));
+  }
+  if (cell.kind === 'sql' && modeOf(cell) === 'genie' && cell.source) {
+    put(out, h('details', {}, h('summary', {}, 'SQL Genie wrote'),
+      h('pre', {}, cell.source),
+      h('p', { class: 'hint' }, 'This is Databricks SQL. Running it here is free and always current, but only works if DuckDB understands it and can read the tables.'),
+      h('button', { class: 'small', onclick: () => setMode(cell, 'sql') }, 'Run this SQL locally')));
+  }
+  if (cell.result) put(out, resultView(cell));
+  cell.outEl.replaceWith(out);
+  cell.outEl = out;
+}
+
+function resultView(cell) {
+  const { columns, rows, truncated, elapsed_ms: ms } = cell.result;
+  const view = (cell.view ??= cleanChart(cell.ucnb.chart, columns) ? 'chart' : 'table');
+  const tab = (v, text) => h('button', {
+    'aria-pressed': String(view === v),
+    onclick: () => { cell.view = v; renderOutput(cell); },
+  }, text);
+  const box = h('div', { class: 'result' },
+    h('div', { class: 'meta' },
+      h('span', { class: 'tabs' }, tab('table', 'Table'), tab('chart', 'Chart')),
+      `${rows.length.toLocaleString()} row${rows.length === 1 ? '' : 's'} · ${ms} ms`,
+      truncated && h('b', {}, `Stopped at the ${state.status?.max_rows?.toLocaleString() ?? ''} row limit. Add filters or a LIMIT.`)));
+  put(box, view === 'chart' ? chartView(cell) : gridView(columns, rows));
+  return box;
+}
+
+function gridView(columns, rows) {
+  const shown = rows.slice(0, MAX_GRID_ROWS);
+  const grid = h('div', { class: 'grid', tabindex: 0 },
+    h('table', {},
+      h('thead', {}, h('tr', {}, columns.map((c) => h('th', { scope: 'col' }, c.name, h('small', {}, c.type))))),
+      h('tbody', {}, shown.map((r) => h('tr', {}, r.map((v, i) =>
+        h('td', { class: v === null ? 'null' : columns[i].kind === 'number' ? 'num' : '' }, v === null ? 'null' : String(v))))))));
+  if (rows.length <= shown.length) return grid;
+  return h('div', {}, grid, h('div', { class: 'meta' }, `Showing the first ${MAX_GRID_ROWS} rows. The chart uses more.`));
+}
+
+function chartView(cell) {
+  const { columns, rows } = cell.result;
+  let cfg = cleanChart(cell.ucnb.chart, columns) || autoChart(columns);
+  if (!cfg) return h('div', { class: 'meta' }, 'A chart needs at least one number column and one other column.');
+  const target = h('div', { class: 'chart' });
+  const draw = () => {
+    const spec = chartSpec(cfg, columns, rows);
+    if (!spec) return;
+    vegaEmbed(target, spec, { actions: false, renderer: 'canvas' }).catch((e) => { target.textContent = e.message; });
+  };
+  const set = (key) => (value) => {
+    cfg = cleanChart({ ...cfg, [key]: value || undefined }, columns) || cfg;
+    cell.ucnb.chart = cfg;
+    markDirty();
+    draw();
+  };
+  const names = columns.map((c) => [c.name]);
+  const field = (text, control) => h('label', {}, `${text} `, control);
+  requestAnimationFrame(draw);
+  return h('div', {},
+    h('div', { class: 'chartbar' },
+      field('Type', select(MARKS.map((m) => [m]), cfg.mark, set('mark'), 'Chart type')),
+      field('Across', select(names, cfg.x, set('x'), 'Horizontal axis')),
+      field('Up', select(names, cfg.y, set('y'), 'Vertical axis')),
+      field('Summarise', select(AGGS.map((a) => [a]), cfg.agg || 'none', set('agg'), 'Summary')),
+      field('Colour by', select([['', '(none)'], ...names], cfg.color || '', set('color'), 'Colour'))),
+    target);
+}
+
+// ---- Data panel -----------------------------------------------------------
+function draggable(el, item) {
+  el.draggable = true;
+  el.addEventListener('dragstart', (e) => {
+    e.stopPropagation();
+    e.dataTransfer.setData(DRAG, JSON.stringify(item));
+    e.dataTransfer.setData('text/plain', item.column ? quoteIdent(item.column) : fqName(item));
+    e.dataTransfer.effectAllowed = 'copy';
+  });
+}
+
+const plus = (item, name) => h('button', {
+  class: 'small', 'aria-label': `Add ${name} to the selected cell`,
+  onclick: (e) => { e.preventDefault(); try { addToCell(state.active, item); } catch (err) { fail(err); } },
+}, '+');
+
+function treeNode(ref, name, extra) {
+  const level = ref.table ? 'table' : ref.schema ? 'schema' : 'catalog';
+  const summary = h('summary', {}, h('span', { class: 'name', title: name }, name));
+  if (level === 'table') {
+    put(summary, plus(ref, name));
+    draggable(summary, ref);
+  }
+  const kids = h('div');
+  const node = h('details', {}, summary, kids);
+  let loaded = false;
+  node.addEventListener('toggle', async () => {
+    if (!node.open || loaded) return;
+    loaded = true;
+    kids.replaceChildren(h('span', { class: 'hint' }, 'Loading…'));
+    try {
+      const rows = level === 'table' ? await columnsOf(ref) : await api('GET', `/api/tree?${new URLSearchParams(ref)}`);
+      kids.replaceChildren(...rows.map(([child, type]) => {
+        if (level === 'catalog') return treeNode({ ...ref, schema: child }, child);
+        if (level === 'schema') return treeNode({ ...ref, table: child }, child);
+        const item = { ...ref, column: child, type };
+        const col = h('div', { class: 'col' }, h('span', { class: 'name', title: child }, child),
+          h('span', { class: 'type' }, type), plus(item, child));
+        draggable(col, item);
+        return col;
+      }));
+      if (!rows.length) kids.replaceChildren(h('span', { class: 'hint' }, 'Nothing here.'));
+    } catch (e) {
+      loaded = false;
+      kids.replaceChildren(h('span', { class: 'error' }, e.message));
+    }
+  });
+  return node;
+}
+
+async function loadTree() {
+  try {
+    const cats = await api('GET', '/api/tree');
+    $('tree').replaceChildren(...cats.map(([c]) => treeNode({ catalog: c }, c)));
+  } catch (e) {
+    $('tree').replaceChildren(h('span', { class: 'error' }, e.message));
+  }
+}
+
+// ---- connection -----------------------------------------------------------
+const connected = (w) => !!w.auth_type && !w.auth_error;
+
+function showStatus(s) {
+  const before = state.status;
+  state.status = s;
+  const conn = $('conn');
+  const all = s.workspaces;
+  const up = all.filter(connected);
+  const ok = up.length === all.length;
+  conn.textContent = !all.length ? 'Local DuckDB'
+    : all.length === 1 ? (ok ? `Connected (${all[0].auth_type})` : 'Not connected')
+    : `${up.length} of ${all.length} workspaces connected`;
+  conn.className = ok ? 'ok' : 'bad';
+  for (const b of document.querySelectorAll('.needs-ws')) b.disabled = !all.length;
+  for (const b of document.querySelectorAll('.needs-genie')) b.hidden = !s.genie.length;
+  // Ask cells show whether a model is available, so redraw if that changed.
+  if (before && (!!before.ai !== !!s.ai || before.genie.join() !== s.genie.join())) renderAll();
+}
+
+async function refreshStatus() {
+  try { showStatus(await api('GET', '/api/status')); } catch (e) { fail(e); }
+}
+
+function connectionDialog() {
+  const s = state.status || { workspaces: [] };
+  dialog('Connection', (body, close) => {
+    const line = (k, v) => h('div', {}, h('b', {}, `${k}: `), v);
+    put(body, line('Writes', s.read_only ? 'Off (read-only)' : 'Allowed in SQL cells'));
+    if (!s.workspaces.length) {
+      put(body, line('Mode', 'Local DuckDB only (no workspace in the config)'));
+      return;
+    }
+    const act = async (payload) => {
+      try {
+        showStatus(await api('POST', '/api/auth/connect', payload));
+        toast(`Connected to ${payload.workspace}.`);
+        close();
+        loadTree();
+      } catch (e) { fail(e); refreshStatus(); }
+    };
+    put(body, h('p', { class: 'hint' }, 'Normally you sign in once with "databricks auth login" and ucnb keeps each token fresh. You can also paste a token; it is held in memory only and is not refreshed.'));
+    for (const w of s.workspaces) {
+      const token = h('input', { type: 'password', autocomplete: 'off', placeholder: `Token for ${w.name}`, 'aria-label': `Databricks token for ${w.name}` });
+      put(body, h('fieldset', {},
+        h('legend', {}, `${w.name} ${connected(w) ? '✓' : '✕'}`),
+        line('Workspace', w.host),
+        line('Catalogs', w.catalogs.join(', ')),
+        w.auth_type && line('Signed in with', w.auth_type),
+        w.auth_error && h('pre', { class: 'error' }, w.auth_error),
+        h('div', { class: 'row' }, token,
+          h('button', { type: 'button', class: 'primary', onclick: () => act({ workspace: w.name, token: token.value }) }, 'Use token'),
+          h('button', { type: 'button', onclick: () => act({ workspace: w.name }) }, 'Retry sign-in'))));
+    }
+  });
+}
+
+// ---- toolbar --------------------------------------------------------------
+const okToDiscard = () => !state.dirty || confirm('Discard unsaved changes?');
+
+function pathDialog(title, action, extra) {
+  dialog(title, (body, close) => {
+    const names = state.status.workspaces.map((w) => [w.name]);
+    let workspace = names[0][0];
+    const path = h('input', { type: 'text', placeholder: '/Users/you@example.com/notebook', 'aria-label': 'Workspace path' });
+    const go = h('button', { type: 'button', class: 'primary', onclick: async () => {
+      go.disabled = true;
+      try { await action(path.value.trim(), workspace); close(); } catch (e) { fail(e); }
+      go.disabled = false;
+    } }, title);
+    put(body, 
+      names.length > 1 && h('label', { class: 'row' }, 'Workspace ', select(names, workspace, (v) => { workspace = v; }, 'Workspace')),
+      h('div', { class: 'row' }, path), extra?.(), h('div', { class: 'row' }, go));
+  });
+}
+
+$('btn-new').onclick = () => { if (okToDiscard()) loadNotebook({ cells: [] }, 'untitled.ipynb'); };
+
+$('btn-open').onclick = async () => {
+  try {
+    const names = await api('GET', '/api/notebooks');
+    dialog('Open notebook', (body, close) => {
+      put(body, names.length
+        ? h('ul', {}, names.map((n) => h('li', {}, h('button', { type: 'button', onclick: async () => {
+            if (!okToDiscard()) return;
+            try { loadNotebook(await api('GET', `/api/notebooks/${encodeURIComponent(n)}`), n); close(); } catch (e) { fail(e); }
+          } }, n))))
+        : h('p', { class: 'hint' }, 'No .ipynb files in the notebook folder yet.'));
+    });
+  } catch (e) { fail(e); }
+};
+
+$('btn-save').onclick = async () => {
+  try {
+    const name = notebookName();
+    await api('PUT', `/api/notebooks/${encodeURIComponent(name)}`, toDto());
+    state.dirty = false;
+    toast(`Saved ${name}`);
+  } catch (e) { fail(e); }
+};
+
+$('btn-import').onclick = () => { if (okToDiscard()) $('file').click(); };
+$('file').onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    loadNotebook(await api('POST', '/api/ipynb/parse', JSON.parse(await file.text())), file.name);
+  } catch (err) { fail(err); }
+};
+
+$('btn-export').onclick = async () => {
+  try {
+    const doc = await api('POST', '/api/ipynb/render', toDto());
+    const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 1)], { type: 'application/x-ipynb+json' }));
+    h('a', { href: url, download: notebookName() }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) { fail(e); }
+};
+
+$('btn-dbx-open').onclick = () => {
+  if (!okToDiscard()) return;
+  pathDialog('Open from Databricks', async (path, workspace) => {
+    loadNotebook(await api('POST', '/api/databricks/open', { workspace, path }), `${path.split('/').pop() || 'notebook'}.ipynb`);
+  });
+};
+
+$('btn-dbx-save').onclick = () => {
+  const overwrite = h('input', { type: 'checkbox' });
+  pathDialog('Save to Databricks', async (path, workspace) => {
+    await api('POST', '/api/databricks/save', { workspace, path, notebook: toDto(), overwrite: overwrite.checked });
+    toast(`Saved to ${path} in ${workspace}`);
+  }, () => h('label', {}, overwrite, ' Replace the notebook if it already exists'));
+};
+
+$('conn').onclick = connectionDialog;
+
+for (const btn of document.querySelectorAll('[data-add]')) {
+  btn.onclick = () => {
+    const kind = btn.dataset.add;
+    const cell = kind === 'markdown' ? newCell('markdown') : newCell('sql', kind);
+    state.cells.push(cell);
+    markDirty();
+    $('cells').append(renderCell(cell));
+    setActive(cell);
+    cell.el.scrollIntoView({ block: 'nearest' });
+    (cell.cm ?? cell.el.querySelector('textarea, button'))?.focus();
+  };
+}
+
+window.addEventListener('beforeunload', (e) => { if (state.dirty) e.preventDefault(); });
+
+await refreshStatus();
+loadTree();
+setInterval(refreshStatus, 60_000);

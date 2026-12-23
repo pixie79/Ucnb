@@ -1,0 +1,3 @@
+[server]
+read_only = false
+notebook_dir = "target"

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ucnb</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/codemirror.css">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <strong class="brand">ucnb</strong>
+  <label class="sr" for="nb-name">Notebook name</label>
+  <input id="nb-name" value="untitled.ipynb" spellcheck="false">
+  <button id="btn-new">New</button>
+  <button id="btn-open">Open</button>
+  <button id="btn-save" class="primary">Save</button>
+  <button id="btn-import">Import file</button>
+  <button id="btn-export">Export file</button>
+  <button id="btn-dbx-open" class="needs-ws">Open from Databricks</button>
+  <button id="btn-dbx-save" class="needs-ws">Save to Databricks</button>
+  <span class="grow"></span>
+  <button id="conn" aria-haspopup="dialog">Connecting…</button>
+  <input id="file" type="file" accept=".ipynb,application/json" hidden>
+</header>
+<div id="toast" role="status" aria-live="polite"></div>
+<main>
+  <nav aria-label="Catalog">
+    <h2>Data</h2>
+    <p class="hint">Drag a table or column into a cell, or press + to add it to the selected cell.</p>
+    <div id="tree"></div>
+  </nav>
+  <section id="nb" aria-label="Notebook">
+    <div id="cells"></div>
+    <div class="add">
+      <span>Add a cell:</span>
+      <button data-add="build">Build (drag and drop)</button>
+      <button data-add="ask">Ask (plain English)</button>
+      <button data-add="genie" class="needs-genie" hidden>Ask Genie</button>
+      <button data-add="sql">SQL</button>
+      <button data-add="markdown">Text</button>
+    </div>
+  </section>
+</main>
+<dialog id="dlg"><form method="dialog" id="dlg-body"></form></dialog>
+<script src="/assets/arrow.min.js"></script>
+<script src="/assets/vega.min.js"></script>
+<script src="/assets/vega-lite.min.js"></script>
+<script src="/assets/vega-embed.min.js"></script>
+<script src="/assets/codemirror.js"></script>
+<script src="/assets/codemirror-sql.js"></script>
+<script type="module" src="/assets/app.mjs"></script>
+</body>
+</html>

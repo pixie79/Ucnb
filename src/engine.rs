@@ -1,0 +1,692 @@
+//! In-process DuckDB: runs cells, enforces read-only mode and the row cap,
+//! cancels running queries, and browses attached catalogs.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use arrow::datatypes::SchemaRef;
+use arrow::ipc::writer::StreamWriter;
+use arrow::record_batch::RecordBatch;
+use duckdb::{Connection, InterruptHandle};
+use serde_json::{Value, json};
+
+use crate::config::Workspace;
+use crate::sql;
+
+/// A query result, still in Arrow form so no type is lost on the way out.
+pub struct QueryResult {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+    pub truncated: bool,
+    pub elapsed_ms: u128,
+}
+
+impl QueryResult {
+    pub fn num_rows(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// The result as an Arrow IPC stream, which the browser reads directly.
+    pub fn to_ipc(&self) -> Result<Vec<u8>> {
+        let mut w = StreamWriter::try_new(Vec::new(), &self.schema)?;
+        for b in &self.batches {
+            w.write(b)?;
+        }
+        Ok(w.into_inner()?)
+    }
+}
+
+type Running = Mutex<HashMap<String, Arc<InterruptHandle>>>;
+
+pub struct Engine {
+    root: Mutex<Connection>,
+    max_rows: usize,
+    /// Queries in flight, by the id the browser gave them.
+    running: Running,
+    /// Job parameters, set as DuckDB variables on every connection.
+    vars: Mutex<Vec<(String, String)>>,
+    /// Extensions carried in the binary; these are never downloaded.
+    embedded: Vec<&'static str>,
+}
+
+/// Forgets a running query when it ends, however it ends.
+struct Registered<'a>(&'a Running, Option<&'a str>);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let (Some(id), Ok(mut map)) = (self.1, self.0.lock()) {
+            map.remove(id);
+        }
+    }
+}
+
+impl Engine {
+    pub fn open(max_rows: usize) -> Result<Self> {
+        let root = Connection::open_in_memory()?;
+        let embedded = crate::extensions::install(&root)?;
+        Ok(Self {
+            root: Mutex::new(root),
+            embedded,
+            max_rows,
+            running: Mutex::default(),
+            vars: Mutex::default(),
+        })
+    }
+
+    /// Make `getvariable('name')` return `value` in every later query.
+    pub fn set_var(&self, name: &str, value: &str) -> Result<()> {
+        let ok = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ok {
+            bail!("parameter name {name:?} must be letters, digits and _");
+        }
+        let mut vars = self
+            .vars
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?;
+        vars.push((name.to_owned(), value.to_owned()));
+        Ok(())
+    }
+
+    /// A fresh connection to the same database, so a long query never
+    /// blocks token refresh or catalog browsing.
+    fn conn(&self) -> Result<Connection> {
+        let conn = self
+            .root
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?
+            .try_clone()?;
+        // Variables belong to a connection, so each new one gets them again.
+        for (name, value) in self
+            .vars
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?
+            .iter()
+        {
+            conn.execute_batch(&format!("SET VARIABLE {name} = {}", sql::quote_lit(value)))?;
+        }
+        Ok(conn)
+    }
+
+    /// Fails unless `stmt` is a single SELECT, judged by DuckDB's own parser.
+    pub fn check_select(&self, conn: &Connection, stmt: &str) -> Result<()> {
+        let parsed: String =
+            conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [stmt], |r| {
+                r.get(0)
+            })?;
+        let parsed: Value = serde_json::from_str(&parsed)?;
+        if parsed["error"] == json!(true) {
+            let why = parsed["error_message"].as_str().unwrap_or("not a SELECT");
+            bail!("read-only mode allows SELECT queries only ({why})");
+        }
+        Ok(())
+    }
+
+    /// Extensions this build carries, so they need no download.
+    pub fn embedded_extensions(&self) -> &[&'static str] {
+        &self.embedded
+    }
+
+    /// Stop the query registered as `id`. `false` if it is not running.
+    pub fn cancel(&self, id: &str) -> bool {
+        let handle = self.running.lock().ok().and_then(|m| m.get(id).cloned());
+        handle.inspect(|h| h.interrupt()).is_some()
+    }
+
+    /// Check and run everything but the last statement; return the last.
+    fn lead_in(&self, conn: &Connection, text: &str, read_only: bool) -> Result<String> {
+        let mut statements = sql::split_statements(text);
+        if read_only {
+            for s in &statements {
+                self.check_select(conn, s)?;
+            }
+        }
+        let last = statements.pop().context("nothing to run")?;
+        for s in &statements {
+            conn.execute_batch(s)?;
+        }
+        Ok(last)
+    }
+
+    /// Run every statement in `text`; return the last one's rows. A query
+    /// given an `id` can be stopped with [`Engine::cancel`].
+    pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
+        let started = Instant::now();
+        let conn = self.conn()?;
+        if let Some(id) = id {
+            let mut map = self
+                .running
+                .lock()
+                .map_err(|_| anyhow!("engine lock poisoned"))?;
+            map.insert(id.to_owned(), conn.interrupt_handle());
+        }
+        let _registered = Registered(&self.running, id);
+        self.run_on(&conn, text, read_only, started)
+            .map_err(|e| match e.to_string() {
+                m if m.to_lowercase().contains("interrupt") => anyhow!("Query cancelled."),
+                _ => e,
+            })
+    }
+
+    fn run_on(
+        &self,
+        conn: &Connection,
+        text: &str,
+        read_only: bool,
+        started: Instant,
+    ) -> Result<QueryResult> {
+        let last = self.lead_in(conn, text, read_only)?;
+        let mut stmt = conn.prepare(&last)?;
+        let stream = stmt.stream_arrow([])?;
+        let schema = stream.get_schema();
+        let (mut batches, mut rows, mut truncated) = (Vec::new(), 0, false);
+        for batch in stream {
+            let batch = batch?;
+            let room = self.max_rows - rows;
+            truncated = batch.num_rows() > room;
+            let batch = batch.slice(0, batch.num_rows().min(room));
+            rows += batch.num_rows();
+            batches.push(batch);
+            if truncated {
+                break;
+            }
+        }
+        Ok(QueryResult {
+            schema,
+            batches,
+            truncated,
+            elapsed_ms: started.elapsed().as_millis(),
+        })
+    }
+
+    /// Run every statement in `text` and write the last one's whole result
+    /// (no row cap) to `path`. The file extension picks the format.
+    /// `Ok(false)`: the last statement returns no rows (say, a CREATE), so
+    /// it was run and no file was written.
+    pub fn export(&self, text: &str, read_only: bool, path: &Path) -> Result<bool> {
+        let format = match path.extension().and_then(|e| e.to_str()) {
+            Some("csv") => "CSV, HEADER",
+            Some("parquet") => "PARQUET",
+            Some("json") => "JSON",
+            _ => bail!("output file must end in .csv, .parquet or .json"),
+        };
+        let target = path.to_str().context("output path is not valid UTF-8")?;
+        let conn = self.conn()?;
+        let last = self.lead_in(&conn, text, read_only)?;
+        if self.check_select(&conn, &last).is_err() {
+            conn.execute_batch(&last)?;
+            return Ok(false);
+        }
+        // The newline keeps a trailing `-- comment` from swallowing the bracket.
+        conn.execute_batch(&format!(
+            "COPY ({last}\n) TO {} (FORMAT {format})",
+            sql::quote_lit(target)
+        ))?;
+        Ok(true)
+    }
+
+    /// Replace local table `table` with `rows` of text, converting each
+    /// column to its DuckDB type. `Ok(false)` means a conversion failed and
+    /// the columns were left as text.
+    pub fn load_rows(
+        &self,
+        table: &str,
+        columns: &[(String, String)],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<bool> {
+        if columns.is_empty() {
+            bail!("the result has no columns");
+        }
+        if let Some(bad) = rows.iter().position(|r| r.len() != columns.len()) {
+            bail!(
+                "row {bad} has {} values for {} columns",
+                rows[bad].len(),
+                columns.len()
+            );
+        }
+        let conn = self.conn()?;
+        let stage = format!("__stage_{table}");
+        let (stage_q, table_q) = (sql::quote_ident(&stage), sql::quote_ident(table));
+        let text_cols: Vec<_> = (0..columns.len())
+            .map(|i| format!("c{i} VARCHAR"))
+            .collect();
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TABLE {stage_q} ({})",
+            text_cols.join(", ")
+        ))?;
+        let outcome = (|| -> Result<bool> {
+            let mut appender = conn.appender(&stage)?;
+            for row in rows {
+                appender.append_row(duckdb::appender_params_from_iter(row))?;
+            }
+            drop(appender);
+            let select = |typed: bool| {
+                let cols: Vec<_> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, ty))| match typed {
+                        true => format!("CAST(c{i} AS {ty}) AS {}", sql::quote_ident(name)),
+                        false => format!("c{i} AS {}", sql::quote_ident(name)),
+                    })
+                    .collect();
+                format!(
+                    "CREATE OR REPLACE TABLE {table_q} AS SELECT {} FROM {stage_q}",
+                    cols.join(", ")
+                )
+            };
+            if conn.execute_batch(&select(true)).is_ok() {
+                return Ok(true);
+            }
+            conn.execute_batch(&select(false))?;
+            Ok(false)
+        })();
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {stage_q}"))?;
+        outcome
+    }
+
+    /// Point DuckDB at one workspace's Unity Catalog with `token`. `first`
+    /// also loads the extensions and attaches the catalogs. Errors never
+    /// contain the token.
+    pub fn apply_token(&self, name: &str, ws: &Workspace, token: &str, first: bool) -> Result<()> {
+        let mut batch = String::new();
+        if first {
+            // httpfs and delta are pulled in by unity_catalog; load them
+            // explicitly only when they are embedded, so nothing is fetched.
+            let base = ["httpfs", "delta"]
+                .into_iter()
+                .filter(|e| self.embedded.contains(e));
+            for ext in base
+                .chain(["unity_catalog"])
+                .chain(ws.extensions.iter().map(String::as_str))
+            {
+                match self.embedded.contains(&ext) {
+                    true => batch.push_str(&format!("LOAD {ext};\n")),
+                    false => batch.push_str(&format!("INSTALL {ext}; LOAD {ext};\n")),
+                }
+            }
+        }
+        batch.push_str(&sql::secret_sql(name, ws, token));
+        if first || ws.reattach_on_refresh {
+            for c in &ws.catalogs {
+                if !first {
+                    batch.push_str(&sql::detach_sql(ws, c));
+                }
+                batch.push_str(&sql::attach_sql(name, ws, c));
+            }
+        }
+        self.conn()?
+            .execute_batch(&batch)
+            .map_err(|e| anyhow!("{}", sql::scrub(&e.to_string(), token)))
+    }
+
+    fn list(&self, query: &str, params: &[&str], width: usize) -> Result<Vec<Vec<String>>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(query)?;
+        let rows = stmt.query_map(duckdb::params_from_iter(params), |r| {
+            (0..width).map(|i| r.get::<_, String>(i)).collect()
+        })?;
+        Ok(rows.collect::<duckdb::Result<_>>()?)
+    }
+
+    pub fn catalogs(&self) -> Result<Vec<Vec<String>>> {
+        self.list(
+            "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY 1",
+            &[],
+            1,
+        )
+    }
+
+    pub fn schemas(&self, catalog: &str) -> Result<Vec<Vec<String>>> {
+        self.list(
+            "SELECT schema_name FROM information_schema.schemata \
+             WHERE catalog_name = ? AND schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY 1",
+            &[catalog],
+            1,
+        )
+    }
+
+    pub fn tables(&self, catalog: &str, schema: &str) -> Result<Vec<Vec<String>>> {
+        self.list(
+            "SELECT table_name, table_type FROM information_schema.tables \
+             WHERE table_catalog = ? AND table_schema = ? ORDER BY 1",
+            &[catalog, schema],
+            2,
+        )
+    }
+
+    pub fn columns(&self, t: &sql::TableRef) -> Result<Vec<Vec<String>>> {
+        self.list(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_catalog = ? AND table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+            &[&t.catalog, &t.schema, &t.table],
+            2,
+        )
+    }
+}
+
+/// Every cell as DuckDB-style text, `None` for NULL. For tests and debugging.
+pub fn text_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<Option<String>>>> {
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    let opts = FormatOptions::default();
+    let mut out = Vec::new();
+    for batch in batches {
+        let cols = batch
+            .columns()
+            .iter()
+            .map(|c| {
+                Ok((
+                    c.logical_nulls(),
+                    ArrayFormatter::try_new(c.as_ref(), &opts)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for i in 0..batch.num_rows() {
+            out.push(
+                cols.iter()
+                    .map(|(nulls, text)| {
+                        // An all-NULL column carries no validity bitmap, so ask logically.
+                        let null = nulls.as_ref().is_some_and(|n| n.is_null(i));
+                        (!null).then(|| text.value(i).to_string())
+                    })
+                    .collect(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(r: &QueryResult) -> Vec<Vec<Option<String>>> {
+        text_rows(&r.batches).unwrap()
+    }
+
+    fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
+        cells.iter().map(|c| c.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn runs_multi_statement_cells_and_keeps_exact_types() {
+        let e = Engine::open(100).unwrap();
+        let r = e
+            .run(
+                "CREATE TABLE t AS SELECT 1 AS i, 'a;b' AS s, DATE '2026-01-02' AS d, \
+                 1.50::DECIMAL(9,2) AS m, 9007199254740993::BIGINT AS big, NULL AS n, true AS b; \
+                 SELECT * FROM t;",
+                false,
+                None,
+            )
+            .unwrap();
+        let types: Vec<_> = r
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().to_string())
+            .collect();
+        assert_eq!(
+            types[..5],
+            ["Int32", "Utf8", "Date32", "Decimal128(9, 2)", "Int64"]
+        );
+        assert_eq!(
+            text(&r),
+            [row(&[
+                Some("1"),
+                Some("a;b"),
+                Some("2026-01-02"),
+                Some("1.50"),
+                Some("9007199254740993"),
+                None,
+                Some("true")
+            ])]
+        );
+        assert!(!r.truncated);
+    }
+
+    #[test]
+    fn ipc_stream_round_trips() {
+        let e = Engine::open(100).unwrap();
+        let r = e
+            .run(
+                "SELECT i, i::DECIMAL(9,2) / 4 AS q FROM range(3) t(i)",
+                true,
+                None,
+            )
+            .unwrap();
+        let read = arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(r.to_ipc().unwrap()),
+            None,
+        )
+        .unwrap();
+        let batches: Vec<_> = read.collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(text_rows(&batches).unwrap(), text(&r));
+        assert_eq!(text(&r)[1], row(&[Some("1"), Some("0.25")]));
+        // An empty result still carries its columns.
+        let empty = e.run("SELECT 1 AS a WHERE false", true, None).unwrap();
+        let read = arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(empty.to_ipc().unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read.schema().field(0).name(), "a");
+    }
+
+    #[test]
+    fn export_writes_whole_results_in_three_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(3).unwrap();
+        e.set_var("top", "20").unwrap();
+        assert!(e.set_var("a b", "1").is_err());
+        let sql = "SELECT i, i * 2 AS d FROM range(getvariable('top')::BIGINT) t(i) -- trailing";
+        for ext in ["csv", "parquet", "json"] {
+            let path = dir.path().join(format!("out.{ext}"));
+            assert!(e.export(sql, true, &path).unwrap());
+            let back = e
+                .run(
+                    &format!("SELECT count(*), max(d) FROM '{}'", path.display()),
+                    true,
+                    None,
+                )
+                .unwrap();
+            // Twenty rows, although the row cap for the browser is three.
+            assert_eq!(text(&back), [row(&[Some("20"), Some("38")])], "{ext}");
+        }
+        assert!(e.export(sql, true, &dir.path().join("out.txt")).is_err());
+        let err = e
+            .export("DROP TABLE x", true, &dir.path().join("x.csv"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("read-only"), "{err}");
+        // A statement with no rows still runs; it just writes nothing.
+        let none = dir.path().join("none.csv");
+        assert!(!e.export("CREATE TABLE made(i INT)", false, &none).unwrap());
+        assert!(!none.exists() && e.run("FROM made", true, None).is_ok());
+    }
+
+    #[test]
+    fn load_rows_types_columns_and_falls_back_to_text() {
+        let e = Engine::open(100).unwrap();
+        let cols = |types: [&str; 3]| -> Vec<(String, String)> {
+            ["sport", "stake", "day"]
+                .iter()
+                .zip(types)
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect()
+        };
+        let rows = vec![
+            row(&[Some("football"), Some("120.50"), Some("2026-12-01")]),
+            row(&[Some("it's"), None, Some("2026-12-02")]),
+        ];
+        assert!(
+            e.load_rows(
+                "genie_a",
+                &cols(["VARCHAR", "DECIMAL(12,2)", "DATE"]),
+                &rows
+            )
+            .unwrap()
+        );
+        let r = e
+            .run(
+                "SELECT sum(stake), max(day), count(*) FROM genie_a",
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            text(&r),
+            [row(&[Some("120.50"), Some("2026-12-02"), Some("2")])]
+        );
+        // Loading again replaces, not appends.
+        assert!(
+            e.load_rows(
+                "genie_a",
+                &cols(["VARCHAR", "DECIMAL(12,2)", "DATE"]),
+                &rows[..1]
+            )
+            .unwrap()
+        );
+        assert_eq!(e.run("FROM genie_a", true, None).unwrap().num_rows(), 1);
+        // A value that does not fit its declared type keeps everything as text.
+        assert!(
+            !e.load_rows("genie_b", &cols(["BIGINT", "VARCHAR", "VARCHAR"]), &rows)
+                .unwrap()
+        );
+        let r = e
+            .run("SELECT sport FROM genie_b ORDER BY 1", true, None)
+            .unwrap();
+        assert_eq!(text(&r), [row(&[Some("football")]), row(&[Some("it's")])]);
+        assert!(
+            e.load_rows(
+                "genie_c",
+                &cols(["VARCHAR", "VARCHAR", "VARCHAR"]),
+                &[row(&[Some("x")])]
+            )
+            .is_err()
+        );
+        let left: Vec<_> = e
+            .tables("memory", "main")
+            .unwrap()
+            .into_iter()
+            .map(|t| t[0].clone())
+            .collect();
+        assert_eq!(
+            left,
+            ["genie_a", "genie_b"],
+            "no staging tables left behind"
+        );
+    }
+
+    #[test]
+    fn row_cap_truncates() {
+        let e = Engine::open(10).unwrap();
+        let r = e.run("SELECT * FROM range(5000)", true, None).unwrap();
+        assert_eq!(r.num_rows(), 10);
+        assert!(r.truncated);
+        let r = e.run("SELECT * FROM range(10)", true, None).unwrap();
+        assert_eq!(r.num_rows(), 10);
+        assert!(!r.truncated);
+    }
+
+    #[test]
+    fn a_running_query_can_be_cancelled() {
+        let e = Arc::new(Engine::open(10).unwrap());
+        assert!(!e.cancel("q1"), "nothing is running yet");
+        let worker = {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || {
+                e.run(
+                    "SELECT count(*) FROM range(100000000000) a, range(1000) b",
+                    true,
+                    Some("q1"),
+                )
+            })
+        };
+        let started = Instant::now();
+        while !e.cancel("q1") {
+            assert!(started.elapsed().as_secs() < 10, "query never registered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Give the statement a moment to be in flight, then make sure it stops.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        e.cancel("q1");
+        let err = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("query should not finish")
+            .to_string();
+        assert_eq!(err, "Query cancelled.");
+        assert!(started.elapsed().as_secs() < 30);
+        assert!(!e.cancel("q1"), "a finished query is forgotten");
+        // The engine is still usable afterwards.
+        assert_eq!(e.run("SELECT 1", true, Some("q1")).unwrap().num_rows(), 1);
+    }
+
+    #[test]
+    fn read_only_blocks_everything_but_select() {
+        let e = Engine::open(10).unwrap();
+        e.run("CREATE TABLE t(i INT)", false, None).unwrap();
+        for ok in [
+            "SELECT 1",
+            "WITH a AS (SELECT 1 AS x) SELECT * FROM a",
+            "FROM t",
+            "DESCRIBE t",
+            "SHOW TABLES",
+            "SUMMARIZE t",
+            "SELECT 1; SELECT 2",
+        ] {
+            e.run(ok, true, None)
+                .unwrap_or_else(|err| panic!("{ok}: {err}"));
+        }
+        for bad in [
+            "INSERT INTO t VALUES (1)",
+            "DROP TABLE t",
+            "COPY t TO '/tmp/ucnb-should-not-exist.csv'",
+            "ATTACH ':memory:' AS x",
+            "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a",
+            "SELECT 1; DELETE FROM t",
+            "SET memory_limit='1GB'",
+            "PRAGMA database_list",
+            "CALL pragma_version()",
+            "EXPORT DATABASE '/tmp/ucnb-should-not-exist'",
+            "CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')",
+            "USE memory",
+            "DETACH memory",
+            "INSTALL httpfs",
+            "LOAD httpfs",
+            "UPDATE t SET i = 1",
+            "ALTER TABLE t ADD COLUMN j INT",
+        ] {
+            let err = e.run(bad, true, None).err().expect(bad).to_string();
+            assert!(err.contains("read-only"), "{bad}: {err}");
+        }
+        assert!(!std::path::Path::new("/tmp/ucnb-should-not-exist.csv").exists());
+    }
+
+    #[test]
+    fn browses_catalog() {
+        let e = Engine::open(10).unwrap();
+        e.run(
+            "CREATE SCHEMA s; CREATE TABLE s.t(a INT, b VARCHAR)",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(e.catalogs().unwrap().contains(&vec!["memory".to_owned()]));
+        assert!(e.schemas("memory").unwrap().contains(&vec!["s".to_owned()]));
+        assert_eq!(e.tables("memory", "s").unwrap(), [["t", "BASE TABLE"]]);
+        let t = sql::TableRef {
+            catalog: "memory".into(),
+            schema: "s".into(),
+            table: "t".into(),
+        };
+        assert_eq!(e.columns(&t).unwrap(), [["a", "INTEGER"], ["b", "VARCHAR"]]);
+    }
+}

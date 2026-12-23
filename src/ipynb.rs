@@ -1,0 +1,378 @@
+//! Jupyter `.ipynb` (nbformat 4) in and out.
+//!
+//! SQL cells are stored as code cells starting with `%sql`, which is how
+//! Databricks runs SQL in an `.ipynb`. Anything this app does not
+//! understand (other cells, metadata, outputs) is carried through untouched.
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::sql::BuildSpec;
+
+const MAGIC: &str = "%sql";
+const MAX_PROMPT: usize = 4000;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Sql,
+    Markdown,
+    /// Python, Scala, raw... shown read-only and preserved.
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cell {
+    pub kind: Kind,
+    pub source: String,
+    /// This app's own cell settings; see [`Meta`].
+    #[serde(default)]
+    pub ucnb: Value,
+    /// The cell as it was read, for lossless write-back.
+    #[serde(default)]
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notebook {
+    pub cells: Vec<Cell>,
+    /// The notebook as it was read, minus its cells.
+    #[serde(default)]
+    pub raw: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Sql,
+    Build,
+    Ask,
+    Genie,
+}
+
+/// What a Genie cell remembers about its last answer.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenieMeta {
+    space: String,
+    question: String,
+    /// Local table holding the cached answer.
+    table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetched_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mark {
+    Bar,
+    Line,
+    Area,
+    Point,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChartAgg {
+    None,
+    Sum,
+    Mean,
+    Min,
+    Max,
+    Count,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chart {
+    mark: Mark,
+    x: String,
+    y: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agg: Option<ChartAgg>,
+}
+
+/// Cell settings are untrusted when they come from a file, so each field
+/// is parsed into a closed type and anything that does not fit is dropped.
+pub fn sanitize_meta(v: &Value) -> Value {
+    let mut out = Map::new();
+    if let Ok(m) = Mode::deserialize(&v["mode"]) {
+        out.insert("mode".into(), json!(m));
+    }
+    if let Some(p) = v["prompt"].as_str() {
+        out.insert(
+            "prompt".into(),
+            json!(p.chars().take(MAX_PROMPT).collect::<String>()),
+        );
+    }
+    if let Ok(b) = BuildSpec::deserialize(&v["build"]) {
+        out.insert("build".into(), json!(b));
+    }
+    if let Ok(tables) = Vec::<crate::sql::TableRef>::deserialize(&v["tables"]) {
+        out.insert("tables".into(), json!(tables));
+    }
+    if let Ok(g) = GenieMeta::deserialize(&v["genie"])
+        && crate::sql::is_genie_table(&g.table)
+        && [&g.space, &g.question]
+            .into_iter()
+            .chain(&g.conversation_id)
+            .chain(&g.note)
+            .chain(&g.fetched_at)
+            .all(|s| s.len() <= MAX_PROMPT)
+    {
+        out.insert("genie".into(), json!(g));
+    }
+    if let Ok(c) = Chart::deserialize(&v["chart"]) {
+        out.insert("chart".into(), json!(c));
+    }
+    Value::Object(out)
+}
+
+fn source_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(lines) => lines.iter().filter_map(Value::as_str).collect(),
+        _ => String::new(),
+    }
+}
+
+fn source_lines(s: &str) -> Value {
+    json!(s.split_inclusive('\n').collect::<Vec<_>>())
+}
+
+/// The SQL of a `%sql` cell, or `None` if it is not one.
+fn strip_magic(src: &str) -> Option<&str> {
+    let rest = src.trim_start().strip_prefix(MAGIC)?;
+    match rest.chars().next() {
+        None => Some(""),
+        Some(c) if c.is_whitespace() => Some(
+            rest.trim_start_matches([' ', '\t'])
+                .trim_start_matches(['\r', '\n']),
+        ),
+        Some(_) => None,
+    }
+}
+
+pub fn from_ipynb(mut doc: Value) -> Result<Notebook> {
+    if doc["nbformat"].as_u64() != Some(4) {
+        bail!("only nbformat 4 notebooks are supported");
+    }
+    let Some(Value::Array(cells)) = doc.as_object_mut().and_then(|d| d.remove("cells")) else {
+        bail!("notebook has no cells array");
+    };
+    let cells = cells
+        .into_iter()
+        .map(|raw| {
+            let src = source_text(&raw["source"]);
+            let (kind, source) = match raw["cell_type"].as_str() {
+                Some("markdown") => (Kind::Markdown, src),
+                Some("code") => match strip_magic(&src) {
+                    Some(sql) => (Kind::Sql, sql.to_owned()),
+                    None => (Kind::Other, src),
+                },
+                _ => (Kind::Other, src),
+            };
+            Cell {
+                kind,
+                source,
+                ucnb: sanitize_meta(&raw["metadata"]["ucnb"]),
+                raw,
+            }
+        })
+        .collect();
+    Ok(Notebook { cells, raw: doc })
+}
+
+pub fn to_ipynb(nb: &Notebook) -> Value {
+    let mut doc = match &nb.raw {
+        Value::Object(_) => nb.raw.clone(),
+        _ => json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {
+                "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                "language_info": {"name": "python"}
+            }
+        }),
+    };
+    doc["cells"] = nb.cells.iter().map(cell_json).collect();
+    doc
+}
+
+fn cell_json(c: &Cell) -> Value {
+    if c.kind == Kind::Other && c.raw.is_object() {
+        return c.raw.clone();
+    }
+    let code = c.kind != Kind::Markdown;
+    let text = match c.kind {
+        Kind::Sql => format!("{MAGIC}\n{}", c.source),
+        _ => c.source.clone(),
+    };
+    let mut cell = if c.raw.is_object() {
+        c.raw.clone()
+    } else {
+        json!({})
+    };
+    let changed = source_text(&cell["source"]) != text;
+    cell["cell_type"] = json!(if code { "code" } else { "markdown" });
+    cell["source"] = source_lines(&text);
+    if !cell["metadata"].is_object() {
+        cell["metadata"] = json!({});
+    }
+    let meta = sanitize_meta(&c.ucnb);
+    if meta.as_object().is_some_and(|m| !m.is_empty()) {
+        cell["metadata"]["ucnb"] = meta;
+    } else if let Some(m) = cell["metadata"].as_object_mut() {
+        m.remove("ucnb");
+    }
+    if code {
+        // Old results would be wrong for edited SQL; unchanged cells keep theirs.
+        if changed || !cell["outputs"].is_array() {
+            cell["outputs"] = json!([]);
+            cell["execution_count"] = Value::Null;
+        }
+    } else if let Some(m) = cell.as_object_mut() {
+        m.remove("outputs");
+        m.remove("execution_count");
+    }
+    cell
+}
+
+/// A notebook file name inside the notebook directory: no path parts.
+pub fn safe_name(name: &str) -> Result<&str> {
+    let ok = name.ends_with(".ipynb")
+        && name.len() > ".ipynb".len()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && !name.contains("..");
+    if !ok {
+        bail!("notebook names must be plain file names ending in .ipynb");
+    }
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Value {
+        json!({
+            "nbformat": 4, "nbformat_minor": 0,
+            "metadata": {"application/vnd.databricks.v1+notebook": {"notebookName": "n", "language": "python"}, "custom": [1, 2]},
+            "cells": [
+                {"cell_type": "markdown", "metadata": {"x": 1}, "source": ["# Title\n", "text"]},
+                {"cell_type": "code", "execution_count": 3, "metadata": {"keep": true, "ucnb": {"mode": "sql", "chart": {"mark": "bar", "x": "a", "y": "b"}}},
+                 "outputs": [{"output_type": "stream", "text": ["old"]}], "source": "%sql\nSELECT 1"},
+                {"cell_type": "code", "execution_count": 4, "metadata": {"db": {"z": 9}},
+                 "outputs": [{"output_type": "stream", "text": ["hi"]}], "source": ["print('hi')\n"]},
+                {"cell_type": "raw", "metadata": {}, "source": "raw text"}
+            ]
+        })
+    }
+
+    #[test]
+    fn unchanged_notebook_round_trips_exactly() {
+        let nb = from_ipynb(sample()).unwrap();
+        let kinds: Vec<_> = nb.cells.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [Kind::Markdown, Kind::Sql, Kind::Other, Kind::Other]);
+        assert_eq!(nb.cells[1].source, "SELECT 1");
+        // Through the browser and back: the DTO must survive JSON too.
+        let nb: Notebook = serde_json::from_value(serde_json::to_value(&nb).unwrap()).unwrap();
+        let mut expected = sample();
+        // Sources are normalised to the list-of-lines form.
+        expected["cells"][1]["source"] = json!(["%sql\n", "SELECT 1"]);
+        assert_eq!(to_ipynb(&nb), expected);
+    }
+
+    #[test]
+    fn edited_sql_drops_stale_outputs_but_keeps_other_metadata() {
+        let mut nb = from_ipynb(sample()).unwrap();
+        nb.cells[1].source = "SELECT 2".into();
+        let out = to_ipynb(&nb);
+        assert_eq!(out["cells"][1]["outputs"], json!([]));
+        assert_eq!(out["cells"][1]["execution_count"], Value::Null);
+        assert_eq!(out["cells"][1]["metadata"]["keep"], json!(true));
+        assert_eq!(out["cells"][2], sample()["cells"][2]);
+        assert_eq!(out["metadata"], sample()["metadata"]);
+    }
+
+    #[test]
+    fn new_notebook_is_valid_nbformat() {
+        let nb = Notebook {
+            cells: vec![Cell {
+                kind: Kind::Sql,
+                source: "SELECT 1\n".into(),
+                ucnb: json!({"mode": "ask", "prompt": "p"}),
+                raw: Value::Null,
+            }],
+            raw: Value::Null,
+        };
+        let out = to_ipynb(&nb);
+        assert_eq!(out["nbformat"], 4);
+        assert_eq!(out["cells"][0]["source"], json!(["%sql\n", "SELECT 1\n"]));
+        assert_eq!(out["cells"][0]["metadata"]["ucnb"]["mode"], "ask");
+        assert_eq!(from_ipynb(out).unwrap().cells[0].source, "SELECT 1\n");
+    }
+
+    #[test]
+    fn magic_detection() {
+        assert_eq!(strip_magic("%sql\nSELECT 1"), Some("SELECT 1"));
+        assert_eq!(strip_magic("%sql SELECT 1"), Some("SELECT 1"));
+        assert_eq!(strip_magic("%sql"), Some(""));
+        assert_eq!(strip_magic("%sqlfoo"), None);
+        assert_eq!(strip_magic("%python\nx"), None);
+    }
+
+    #[test]
+    fn hostile_metadata_is_dropped() {
+        let m = sanitize_meta(&json!({
+            "mode": "<script>",
+            "prompt": "x".repeat(10_000),
+            "chart": {"mark": "bar", "x": "a", "y": "b", "$schema": "evil", "data": {"url": "http://x"}},
+            "build": {"table": {"catalog": "c", "schema": "s", "table": "t"}, "raw_sql": "DROP"},
+            "html": "<img onerror=alert(1)>"
+        }));
+        assert_eq!(m, json!({"prompt": "x".repeat(4000)}));
+        let ok = sanitize_meta(
+            &json!({"mode": "build", "chart": {"mark": "line", "x": "a", "y": "b", "agg": "sum"},
+            "build": {"table": {"catalog": "c", "schema": "s", "table": "t"}}}),
+        );
+        assert_eq!(ok["chart"]["agg"], "sum");
+        assert_eq!(ok["build"]["table"]["table"], "t");
+        let genie = |table: &str| {
+            sanitize_meta(
+                &json!({"mode": "genie", "genie": {"space": "sales", "question": "q", "table": table, "fetched_at": "2026-12-23T09:00:00Z"}}),
+            )
+        };
+        assert_eq!(genie("genie_ab12")["genie"]["table"], "genie_ab12");
+        assert_eq!(genie("genie_ab12")["mode"], "genie");
+        // A notebook cannot point a Genie cell at one of the user's own tables.
+        assert!(genie("orders").get("genie").is_none());
+    }
+
+    #[test]
+    fn rejects_non_v4_and_bad_names() {
+        assert!(from_ipynb(json!({"nbformat": 3, "worksheets": []})).is_err());
+        assert!(from_ipynb(json!({"nbformat": 4})).is_err());
+        assert!(safe_name("a b.ipynb").is_ok());
+        for bad in [
+            "../x.ipynb",
+            "a/b.ipynb",
+            "a\\b.ipynb",
+            ".ipynb",
+            ".hidden.ipynb",
+            "x.txt",
+            "a..ipynb",
+        ] {
+            assert!(safe_name(bad).is_err(), "{bad}");
+        }
+    }
+}

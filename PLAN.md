@@ -1,0 +1,203 @@
+# ucnb build and test plan
+
+`ucnb` (Unity Catalog notebook) is a single Rust binary that gives a
+Jupyter-like notebook over Databricks Unity Catalog, with DuckDB as the
+engine, so reads cost no DBUs.
+
+Working name only. Rename freely.
+
+## 1. Who it is for
+
+| Persona | What they need | How v0.1 serves them |
+|---|---|---|
+| Power data engineer | Free-form SQL, multi-statement cells, keyboard-driven, writes when allowed | **SQL** cell mode with a SQL editor, `Ctrl/Cmd+Enter`, `read_only = false` in config |
+| Data-literate end user, no SQL | Pick a table, drag fields, see a chart | **Build** cell mode: drag columns from the catalog tree into Group by / Measures / Filters |
+| Data-literate end user, prompt style | Ask a question in English | **Ask** cell mode: prompt to SQL via a Databricks model serving endpoint |
+
+All three modes produce plain SQL that is shown in the cell, so an end
+user's cell can be handed to an engineer and edited as SQL. One notebook
+format serves everyone.
+
+## 2. Architecture
+
+```
+browser (embedded UI)  <-- HTTP on 127.0.0.1 + session token -->  ucnb
+                                                                   |
+   +---------------------------------------------------------------+
+   |  axum server                                                  |
+   |    engine      DuckDB (in-process) + unity_catalog extension  |
+   |    auth        community-databricks-core credential chain     |
+   |    refresher   re-applies the DuckDB secret when token rotates|
+   |    ipynb       nbformat 4 read/write, unknown fields kept     |
+   |    workspace   Databricks import/export (format JUPYTER)      |
+   |    ask         serving endpoint chat call, schema only        |
+   +---------------------------------------------------------------+
+```
+
+Decisions:
+
+| Area | Choice | Why |
+|---|---|---|
+| Engine | `duckdb` crate 1.20001 (DuckDB 2.0.1) | Version with UC create/write and Azure/GCS vending fixes |
+| Auth | `community-databricks-core` default chain | Same env vars, `~/.databrickscfg` profiles and Databricks CLI login as the official SDKs; it already caches and refreshes OAuth tokens |
+| Token into DuckDB | `CREATE OR REPLACE SECRET` with the bearer token | The only input the `unity_catalog` secret accepts |
+| Charts | Vega-Lite, vendored into the binary | Chart is data (JSON), works offline, no CDN |
+| Notebook file | `.ipynb`, SQL cells stored as `%sql` | Databricks' default notebook format; cells run in both places |
+| UI | Plain HTML/JS embedded with `include_str!` | No Node build step to produce the binary |
+| Config | TOML, `~/.config/ucnb/config.toml` or `--config` | Per-user UC endpoint, no secrets in the file |
+
+## 3. Security rules (not optional)
+
+1. Bind `127.0.0.1` only. Reject requests whose `Host` is not loopback
+   (DNS rebinding).
+2. Random per-run session token; every `/api/*` call needs it as a bearer
+   header. Compared in constant time.
+3. Databricks tokens live in memory only: never in config, notebooks,
+   logs or persistent DuckDB secrets. DuckDB errors are scrubbed of the
+   token before they are returned or logged.
+4. `read_only = true` by default: every statement must pass DuckDB's own
+   parser as a `SELECT`. Build and Ask cells are always read-only, even
+   when the config allows writes.
+5. Ask sends table and column names and types to the model, never rows.
+6. Imported notebooks are untrusted: markdown is shown as text, chart
+   settings are re-validated field by field, nothing from a file is
+   injected as HTML. A Content-Security-Policy backs this up.
+7. Notebook file names are confined to the configured notebook directory.
+8. Result sets sent to the browser are capped (`max_rows`, default 10,000).
+9. A Genie result is cached in memory only, never written to disk, and is
+   gone when ucnb exits. Presigned result links are fetched without the
+   Databricks token.
+10. Job mode fails closed: a workspace that cannot sign in is an error,
+    not a warning.
+
+Planned with phases 13 and 14, because they open new ways for data to leave:
+
+- Outbound HTTP from SQL goes through an allowlist of hosts.
+- Secrets are resolved into temporary, host-scoped DuckDB secrets and are
+  never shown, logged or saved.
+- Python runs with a scrubbed environment (no Databricks or cloud
+  credentials) and needs explicit consent for notebooks from elsewhere.
+  `uv` isolates packages, not the process: until phase 15 a Python cell
+  can read the user's files and reach the network.
+
+## 4. Build phases
+
+| Phase | Scope | Status in this drop |
+|---|---|---|
+| 0 | Project, config, CLI, logging | Built |
+| 1 | Engine: DuckDB, statement splitter, read-only guard, row cap, Arrow to JSON | Built |
+| 2 | Auth: SDK chain, UI/CLI token override, refresh loop, secret + attach | Built; run through the real extension against stand-in workspaces, **not against a live one** |
+| 3 | Server: session security, query, catalog tree, status | Built |
+| 4 | Notebook: `.ipynb` read/write, local open/save, browser import/export | Built |
+| 5 | Databricks import/export | Built, tested against a mock |
+| 6 | UI: cells, SQL editor, results grid, Vega-Lite chart builder | Built |
+| 7 | Build mode (drag and drop to SQL) | Built |
+| 8 | Ask mode (prompt to SQL) | Built, tested against a mock |
+| 9 | Release: static (`bundled`) builds per OS, signing, CI | Planned |
+| 10 | Arrow IPC to the browser, query cancel, several workspaces with separate sign-ins | Built (v0.2); multi-workspace attach verified against stand-ins |
+| 11 | **Job mode**: `ucnb sql` and `ucnb run notebook.ipynb` with no web server, file output, parameters, exit codes | Built (v0.3) |
+| 12 | **Genie cell**: ask a Genie space, keep its SQL in the cell, cache the result in local DuckDB | Built (v0.3) against a mock; **not run against a real space** |
+| 12a | **Extensions built in**: DuckDB's unity_catalog, delta and httpfs files embedded at build time and loaded offline, so a firewall cannot block them | Built (v0.3); verified by loading the real extensions with no network |
+| 13 | **External sources and secrets**: named sources (HTTPS, S3, SFTP) backed by DuckDB secrets; values from AWS Secrets Manager, Databricks secrets (if callable off-cluster) or the environment; outbound host allowlist | Next |
+| 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |
+| 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), compiled-in Rust UDFs, Genie re-execute without re-asking, DataFusion spike | Later |
+| 16 | Autocomplete, markdown rendering, saved outputs | Later |
+
+## 5. Test plan
+
+### 5.1 Automated (run here, no workspace needed)
+
+| Layer | What is checked |
+|---|---|
+| Unit: config | Defaults, full file, bad values rejected, host normalised |
+| Unit: SQL splitter | Quotes, comments, dollar quoting, trailing semicolons |
+| Unit: read-only guard | SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE pass; INSERT, UPDATE, DROP, COPY, ATTACH, SET, CALL, INSTALL, CREATE SECRET, CTE-then-INSERT fail |
+| Unit: builder | Identifier quoting, literal escaping, aggregates, filters, injection attempts |
+| Unit: secret SQL | Quote escaping, token scrubbed from errors |
+| Unit: ipynb | Round trip keeps unknown cells, metadata and outputs; `%sql` handling; chart settings validated |
+| Unit: ask | SQL extracted from fenced and plain model replies |
+| Unit: file names | Path traversal rejected |
+| Unit: engine | Exact Arrow types, IPC round trip, row cap, a running query is cancelled and the engine stays usable |
+| Integration: HTTP | No token = 401; wrong Host = 403; Arrow query responses, row cap, read-only, cancel, catalog endpoints; notebook save/open |
+| Integration: two workspaces | Each mock workspace only ever sees its own token; a missing workspace choice is refused; Ask goes to the configured one |
+| Integration: Databricks mock | Export/import call shape, Ask call shape, bearer token present |
+| Unit: refresh | A changed token is applied exactly once; a failed apply is retried |
+| Job mode | `ucnb sql` prints a table and writes CSV/Parquet/JSON; `ucnb run` executes cells in order, stops at the first failure with a non-zero exit, honours read-only and parameters |
+| Genie (mock) | Ask, poll to completion, follow-up in the same conversation, inline and external-link results, typed local table, failure and timeout surfaced, token never sent to an external link |
+| Extensions | Embedded files unpack into DuckDB's layout, wrong versions are refused, a damaged file is repaired |
+| Real extension, stand-in workspaces (`e2e-uc`) | Offline load; two workspaces attach with their own tokens; browse both; one query spans both; row reads request storage credentials from the right workspace; a rotated token is picked up; no workspace sees another's token |
+| UI: logic | Chart-spec generation and Arrow decoding (decimals, dates, 64-bit integers) under `node --test` |
+| UI: browser | Headless Chrome: SQL cell from the keyboard, drag a table and column into a Build cell, chart, stop a long query, exact decimal/date/bigint display, save and reopen, hostile notebook renders no markup |
+
+### 5.1a What the stand-in tests already settled
+
+Found by running the real `unity_catalog` extension (DuckDB 2.0.0 build)
+against mock workspaces. Each would otherwise have surfaced on your first
+live run.
+
+| Finding | Consequence |
+|---|---|
+| DuckDB refuses to attach a catalog as `main` (also `temp`, `system`, `memory`) | A `prefix` is now required for those names; the config explains this at start-up |
+| A catalog keeps the token it was attached with; replacing the secret alone changes nothing | `reattach_on_refresh` now defaults to `true`, otherwise queries would fail about an hour in |
+| Reading rows calls `temporary-table-credentials` on the owning workspace with that workspace's token | The credential-vending path is wired correctly up to the storage read |
+| Extensions load with no network once embedded, including in a fully static binary (143 MB, DuckDB compiled in) | The firewall requirement is met on Linux x86-64; other platforms are untested |
+
+### 5.2 Live workspace checklist (needs you)
+
+Run in this order; the first two decide a config default.
+
+1. **Attach**: `ucnb` with a real `[workspace]`, catalog tree loads.
+2. **Token rotation**: leave it running past one hour, then query. It
+   re-attaches on rotation by default; confirm a query that is running
+   at that moment survives or fails cleanly.
+   Then do the same with two workspaces configured, and run one query
+   that reads a table from each.
+3. **Auth paths**: Databricks CLI login, `DATABRICKS_TOKEN`, M2M env
+   vars, token pasted in the UI.
+4. **Grants**: a user without `EXTERNAL USE SCHEMA` gets a clear error.
+5. **Governance**: a table with row filters or masks is refused, not
+   silently unfiltered.
+6. **Round trip**: save to Databricks, open there, run the `%sql` cells,
+   edit, re-import. Confirm the `ucnb` cell metadata survives.
+7. **Clouds**: Azure (needs the `azure` extension) and GCS if you use
+   them.
+8. **Size**: a query returning more than `max_rows`; a wide table; a
+   multi-GB scan from a laptop on VPN.
+9. **Genie**: ask a real space; confirm the answer loads, note which
+   result format your workspace returns (inline rows or external links),
+   and check a truncated result is flagged.
+10. **Job mode**: run a notebook with M2M credentials from a scheduler;
+    time start-up with one catalog and with all of them.
+11. **Ask**: with your chosen serving endpoint, ten real questions from
+   an end user; count how many run unedited.
+12. **Network**: behind IP access lists / PrivateLink, and with buckets
+    that carry VPC or IP conditions (expect 403 until your egress is allowed).
+
+### 5.3 Exit criteria for v0.1
+
+- All of 5.1 green in CI.
+- 5.2 items 1 to 6 pass on one workspace.
+- A non-SQL user builds a grouped bar chart from a UC table unaided.
+
+## 6. Known limits in v0.1
+
+- A catalog called `main` always needs a `prefix`, as do same-named
+  catalogs in two workspaces; a prefixed name will not run unchanged on
+  Databricks.
+- Embedded extensions must match the linked DuckDB version exactly, per
+  platform. They add about 52 MB.
+- Workspaces sign in one after another at start-up, so a workspace that
+  is down delays the others by a few seconds.
+- Intervals display in Arrow's raw form.
+- Markdown cells display as plain text.
+- Python/Scala cells from Databricks are shown read-only and preserved.
+- Results are not saved into the notebook (so no data leaves UC control
+  inside a shared file).
+- Results are capped by `max_rows`; the grid draws the first 500 rows.
+  Job-mode file output is not capped.
+- Job mode runs SQL cells only; Python and other cells are skipped and
+  counted in the summary.
+- A Genie answer is a snapshot with an "as of" time. "Ask again" re-asks
+  Genie (one warehouse query). Running Genie's SQL locally is free but only
+  works when DuckDB accepts the Databricks SQL and can read the tables.
+- Genie results delivered as CSV links are not supported yet.
