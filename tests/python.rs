@@ -257,6 +257,42 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
     assert_eq!(s.run("later()").await["text"], "[10]");
     // Naming it in a string fetches nothing and fails nothing.
     assert_eq!(s.run("print('_sqldf')").await["stdout"], "_sqldf\n");
+    // A Python cell that waits behind another sees SQL that ran while it waited.
+    let busy = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let body =
+                json!({"code": "import time\ntime.sleep(1.5)", "session": "nb-1", "consent": true});
+            http.post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let waiting = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let body = json!({"code": "later()", "session": "nb-1", "consent": true});
+            let res = http
+                .post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            res.json::<Value>().await.unwrap()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 55 AS d", "nb-1")).await.0,
+        200
+    );
+    busy.await.unwrap();
+    assert_eq!(waiting.await.unwrap()["text"], "[55]");
     // Another notebook's SQL is not this notebook's _sqldf, and does not discard it either:
     // a new result of this notebook's, made before the other ran, is still the one fetched.
     assert_eq!(

@@ -612,8 +612,6 @@ impl App {
         session: &str,
         consent: bool,
     ) -> Result<python::Reply> {
-        // Set when this notebook has run a SQL cell: Python then has a `_sqldf` to fetch.
-        let sqldf = self.last_sql(session).map(|(rev, _)| rev);
         if !self.cfg.python.enabled {
             bail!(
                 "Python cells are off. Set enabled = true under [python] in the config to use them."
@@ -666,6 +664,9 @@ impl App {
                 *slot = Some(kernel);
             }
             let kernel = slot.as_mut().context("no Python process")?;
+            // Read only now, with the kernel in hand: a SQL cell that ran while this
+            // one waited its turn is the result Python must see as `_sqldf`.
+            let sqldf = self.last_sql(session).map(|(rev, _)| rev);
             kernel.run(code, sqldf).await
         };
         let reply = tokio::select! {
