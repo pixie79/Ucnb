@@ -740,10 +740,6 @@ async fn py_stop(State(app): S, Json(b): Json<PyStopBody>) -> Json<Value> {
 #[derive(Deserialize)]
 struct PySqlBody {
     sql: String,
-    /// Only to be looked at: give back the first `max_rows` rows and say
-    /// whether there were more, instead of refusing. Never for computing.
-    #[serde(default)]
-    preview: bool,
 }
 
 /// One call from the running Python process: checked against its token,
@@ -837,17 +833,29 @@ async fn py_sql(
     headers: axum::http::HeaderMap,
     Json(b): Json<PySqlBody>,
 ) -> std::result::Result<Response, ApiError> {
+    let ipc = python_call(&app, &headers, move |app, call| {
+        let result = app
+            .engine
+            .run_stoppable(&b.sql, true, Some(&call.id), call.stop)?;
+        whole(result, app.cfg.server.max_rows, "this query returns")
+    })
+    .await?;
+    Ok(arrow_reply(ipc))
+}
+
+/// A result that is only going to be looked at (a DataFrame shown in the
+/// grid): the first `max_rows` rows, with a header saying whether there
+/// were more. Separate from `/py/sql`, which never returns part of a result.
+async fn py_preview(
+    State(app): S,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<PySqlBody>,
+) -> std::result::Result<Response, ApiError> {
     let (ipc, truncated) = python_call(&app, &headers, move |app, call| {
         let result = app
             .engine
             .run_stoppable(&b.sql, true, Some(&call.id), call.stop)?;
-        if b.preview {
-            return Ok((result.to_ipc()?, result.truncated));
-        }
-        Ok((
-            whole(result, app.cfg.server.max_rows, "this query returns")?,
-            false,
-        ))
+        Ok((result.to_ipc()?, result.truncated))
     })
     .await?;
     let cut = [(
@@ -1170,6 +1178,7 @@ pub fn python_router(app: Arc<App>) -> Router {
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
         .route("/py/sqldf", post(py_sqldf))
+        .route("/py/preview", post(py_preview))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
         .with_state(app)
@@ -1190,6 +1199,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
         .route("/py/sqldf", post(py_sqldf))
+        .route("/py/preview", post(py_preview))
         .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))

@@ -76,6 +76,8 @@ a new ADR.
     only ever creates a table in local memory (`memory.main`), from a
     file in the kernel's own folder under a name ucnb has checked.
     `/py/sqldf` hands over only the owning notebook's last SQL result.
+    `/py/preview` is for results that are only displayed: it may cut at
+    `max_rows` and says when it has; nothing computes from it.
     Every `/py/*` call goes through `python_call`, so ending Python
     cancels it.
 

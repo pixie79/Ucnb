@@ -122,12 +122,12 @@ def _as_table(value, shown=False):
         if not shown:
             return value.toArrow()
         # Only to look at: ucnb cuts it at max_rows and says whether there was more.
-        global _previewing, _preview_cut
-        _previewing, _preview_cut = True, False
+        # For this thread alone, so a query another thread is computing with is never cut.
+        _preview.on, _preview.cut = True, False
         try:
             return value.toArrow()
         finally:
-            _previewing = False
+            _preview.on = False
     if isinstance(value, pa.Table):
         return value
     if isinstance(value, pa.RecordBatch):
@@ -155,18 +155,23 @@ class _NoSpark:
         return "<spark unavailable: %s>" % self._why
 
 
-_previewing = False
-_preview_cut = False
+class _Preview(threading.local):
+    """Whether this thread is only displaying a result, and whether ucnb cut the last one."""
+
+    on = False
+    cut = False
+
+
+_preview = _Preview()
 
 
 def _spark_sql(query):
     """What `spark` runs its SQL with: ucnb.sql(), or a capped look when only displaying."""
-    global _preview_cut
-    if not _previewing:
+    if not _preview.on:
         return sql(query)
     info = {}
-    table = pa.ipc.open_stream(_call("/sql", {"sql": str(query), "preview": True}, info)).read_all()
-    _preview_cut = info["truncated"]
+    table = pa.ipc.open_stream(_call("/preview", {"sql": str(query)}, info)).read_all()
+    _preview.cut = info["truncated"]
     return table
 
 
@@ -190,11 +195,13 @@ _displayed = None
 def display(value):
     """Like Databricks: show a table as the cell's result. Anything else is printed."""
     global _displayed
+    # Each table's own answer: not left over from the one displayed before it.
+    _preview.cut = False
     table = _as_table(value, shown=True)
     if table is None:
         print(value)
     else:
-        _displayed = (table, _preview_cut)
+        _displayed = (table, _preview.cut)
 
 
 _scope["display"] = display
@@ -237,7 +244,7 @@ def _load_sqldf(rev):
 
 
 def _run(code, sqldf=None):
-    global _displayed, _preview_cut
+    global _displayed
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
     _displayed = None
@@ -249,10 +256,10 @@ def _run(code, sqldf=None):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             exec(compile(tree, "<cell>", "exec"), _scope)
             value = eval(compile(ast.Expression(last.value), "<cell>", "eval"), _scope) if last else None
-        _preview_cut = False
+        _preview.cut = False
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             table = _as_table(value, shown=True)
-        cut = _preview_cut
+        cut = _preview.cut
         if table is None and _displayed is not None:
             # The last display() of the cell, when the cell does not end in a table itself.
             table, cut = _displayed

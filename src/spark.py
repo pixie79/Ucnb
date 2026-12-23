@@ -5,7 +5,7 @@ ucnb stays the only way to data and everything is read-only. There is no
 Spark here: what SQLFrame cannot express as SQL does not work.
 """
 from sqlframe.base.session import _BaseSession
-from sqlframe.base.util import normalize_string
+from sqlframe.base.util import normalize_string, safe_parse_identifier
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
 from sqlframe.duckdb.session import DuckDBSession
@@ -73,35 +73,55 @@ class _Catalog(DuckDBCatalog):
             "SELECT list(column_name) AS names, list(column_type) AS types FROM (DESCRIBE %s)" % table.sql(dialect="duckdb")
         )
         names, types = (described.column(c)[0].as_py() or [] for c in ("names", "types"))
-        return {n: exp.DataType.build(t, dialect="duckdb") for n, t in zip(names, types)}
+
+        def column(raw):
+            # One identifier, whatever is in the name: `a.b` is a column, not `b` of `a`.
+            identifier = safe_parse_identifier(raw, dialect=self.session.execution_dialect)
+            identifier._meta = {"case_sensitive": True}
+            return normalize_string(identifier, from_dialect="execution", to_dialect="output")
+
+        return {column(n): exp.DataType.build(t, dialect="duckdb") for n, t in zip(names, types)}
+
+    def _full(self, table):
+        """`table` under its whole name, `catalog.schema.table`, as DuckDB would resolve it.
+
+        Every table is remembered under that one form, so `t` and
+        `catalog.schema.t` can be mixed freely and are the same table.
+        """
+        table = self.ensure_table(table)
+        parts = [part.name for part in table.parts]
+        if len(parts) >= 3:
+            return table
+        here = self.session._run("SELECT current_database() AS c, current_schema() AS s")
+        catalog, schema = here.column("c")[0].as_py(), here.column("s")[0].as_py()
+        if len(parts) == 2:
+            # `a.t` is a table in catalog `a` if there is such a catalog, else in schema `a` here.
+            # shortcut: assumes that catalog's schema is `main`; give all three parts otherwise.
+            known = "SELECT count(*) AS n FROM duckdb_databases() WHERE database_name = %s"
+            is_catalog = self.session._run(known % exp.Literal.string(parts[0]).sql(dialect="duckdb")).column("n")[0].as_py()
+            catalog, schema = (parts[0], "main") if is_catalog else (catalog, parts[0])
+        return exp.table_(parts[-1], db=schema, catalog=catalog, quoted=True)
+
+    def get_columns_from_schema(self, table):
+        return super().get_columns_from_schema(self._full(table))
 
     def add_table(self, table, column_mapping=None, **kwargs):
-        table = self.ensure_table(table)
-        if column_mapping is not None or not self._schema.find(table):
+        table = self._full(table)
+        if column_mapping is not None:
             return super().add_table(table, column_mapping, **kwargs)
-        # Known already, but it may have been replaced since (ucnb.table(), a SQL cell):
-        # describe it again and overwrite what was remembered.
+        # Described on every lookup, not remembered from the last one: the table may have
+        # been replaced since (ucnb.table(), a SQL cell).
         fresh = {
             normalize_string(name, from_dialect="output", to_dialect="input", is_column=True): normalize_string(
                 kind.sql(dialect=self.session.output_dialect), from_dialect="output", to_dialect="input", is_datatype=True
             )
             for name, kind in self.get_columns(table).items()
         }
-        self._quoted_columns[table] = [
-            column.this.name
-            for column in (exp.to_column(name, dialect=self.session.input_dialect) for name in fresh)
-            if column.this.quoted
-        ]
-        # The schema holds every table at one depth of naming (`t` or `catalog.schema.t`),
-        # set by the first one looked up; write this one at that depth.
-        depth = self._schema.depth()
-        if len(table.parts) < depth:
-            # shortcut: known under a fuller name than given here, so left as remembered;
-            # look it up by its full name to refresh it.
-            return
         dialect = self.session.input_dialect
-        known_as = exp.to_table(".".join(p.sql(dialect=dialect) for p in table.parts[-depth:]), dialect=dialect)
-        self._schema.add_table(known_as, fresh, dialect=dialect)
+        self._quoted_columns[table] = [
+            column.this.name for column in (exp.to_column(name, dialect=dialect) for name in fresh) if column.this.quoted
+        ]
+        self._schema.add_table(table, fresh, dialect=dialect)
 
 
 class _Session(DuckDBSession):

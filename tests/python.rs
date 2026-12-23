@@ -622,14 +622,15 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("ucnb.table('totals', df.groupBy('sport').agg(F.sum('stake').alias('total')))\nucnb.sql('SELECT count(*)::INT AS c FROM totals').to_pylist()")
         .await;
     assert_eq!(back["text"], "[{'c': 2}]", "{back}");
-    let write = s
-        .run(
-            "df.write.mode('overwrite').saveAsTable('copy')\nucnb.sql('SELECT count(*) FROM copy')",
-        )
+    // A write through spark creates nothing, whether it is refused or ignored.
+    s.run("df.write.mode('overwrite').saveAsTable('copy')")
         .await;
-    assert!(
-        write["error"].is_string(),
-        "writing through spark must not work: {write}"
+    let made = s
+        .run("ucnb.sql(\"SELECT count(*)::INT AS n FROM information_schema.tables WHERE table_name = 'copy'\").to_pylist()")
+        .await;
+    assert_eq!(
+        made["text"], "[{'n': 0}]",
+        "writing through spark must not work: {made}"
     );
     // More rows than max_rows is refused loudly when collected. When only shown it is cut,
     // and says so: that flag is what stops a job saving a short file.
@@ -675,6 +676,30 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("import pyarrow as pa\nucnb.table('totals', pa.table({'z': [1], 'y': [2]}))\nspark.table('totals').columns")
         .await;
     assert_eq!(replaced["text"], "['z', 'y']", "{replaced}");
+    // Short and full names mix in either order and are the same table; a column whose
+    // name has a dot in it is one column.
+    let q = json!({"sql": "CREATE TABLE odd AS SELECT 3 AS \"a.b\", 4 AS plain", "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+    let names = s
+        .run("[spark.table(n).count() for n in ('memory.main.totals', 'bets', 'memory.main.bets', 'totals', 'main.odd')], spark.table('odd').columns, spark.table('odd').select('`a.b`').collect()[0][0]")
+        .await;
+    assert_eq!(
+        names["text"], "([1, 3, 3, 1, 1], ['a.b', 'plain'], 3)",
+        "{names}"
+    );
+    // A plain table displayed after an oversized spark result is not marked as cut.
+    let after = s
+        .run("display(spark.sql('SELECT * FROM range(1000)'))\ndisplay(pa.table({'n': [1]}))")
+        .await;
+    assert_eq!(after["truncated"], false, "{after}");
+    // Showing one result does not change what another thread computing at the same time gets.
+    let threads = s
+        .run("import threading\nseen = []\ndef compute():\n    try:\n        seen.append(len(spark.sql('SELECT * FROM range(1000)').collect()))\n    except Exception as e:\n        seen.append(str(e)[:40])\nts = [threading.Thread(target=compute) for _ in range(4)]\n[t.start() for t in ts]\ndisplay(spark.sql('SELECT * FROM range(1000)'))\n[t.join() for t in ts]\nprint(sorted(set(map(str, seen))))")
+        .await;
+    assert_eq!(
+        threads["stdout"], "['this query returns more than 50 rows; ag']\n",
+        "{threads}"
+    );
     let batches = s
         .run("sum(b.num_rows for b in df.toArrow(batch_size=2))")
         .await;
