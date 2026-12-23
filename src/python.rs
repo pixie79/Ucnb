@@ -29,9 +29,43 @@ pub struct Reply {
     pub truncated: bool,
 }
 
+/// What uv needs to find its cache, its settings, a proxy and the package
+/// index. Nothing else of ucnb's environment is passed on, so no
+/// Databricks or cloud credential can reach code that runs during setup.
+fn passed_to_uv(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "LANG",
+    ];
+    let upper = name.to_ascii_uppercase();
+    EXACT.contains(&upper.as_str()) || upper.starts_with("UV_") || upper.starts_with("XDG_")
+}
+
 fn uv(args: &[&std::ffi::OsStr]) -> Command {
     let mut cmd = Command::new("uv");
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .env_clear()
+        .kill_on_drop(true);
+    for (name, value) in std::env::vars_os() {
+        if name.to_str().is_some_and(passed_to_uv) {
+            cmd.env(name, value);
+        }
+    }
     cmd
 }
 
@@ -79,6 +113,9 @@ pub async fn prepare(cache: &Path, packages: &[String]) -> Result<PathBuf> {
         "pip".as_ref(),
         "install".as_ref(),
         "--quiet".as_ref(),
+        // Wheels only: installing from source would run a package's own build code.
+        "--only-binary".as_ref(),
+        ":all:".as_ref(),
         "--python".as_ref(),
         python.as_os_str(),
         "pyarrow".as_ref(),
@@ -97,6 +134,8 @@ pub struct Kernel {
     dir: PathBuf,
     /// What the process must present to call back into ucnb.
     pub token: String,
+    /// The notebook (as opened in one browser tab) this process belongs to.
+    pub session: String,
 }
 
 impl Drop for Kernel {
@@ -116,7 +155,7 @@ fn random() -> Result<String> {
 impl Kernel {
     /// Start `python` with nothing from ucnb's environment: no Databricks
     /// or cloud credentials, and a home folder of its own.
-    pub fn start(python: &Path, callback: &str, max_rows: usize) -> Result<Self> {
+    pub fn start(python: &Path, callback: &str, max_rows: usize, session: &str) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("ucnb-py-{}", &random()?[..16]));
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -156,6 +195,7 @@ impl Kernel {
             replies,
             dir,
             token,
+            session: session.to_owned(),
         })
     }
 
@@ -172,5 +212,35 @@ impl Kernel {
             .await?
             .context("Python stopped unexpectedly; see ucnb's terminal for why")?;
         serde_json::from_str(&line).context("Python sent an answer ucnb could not read")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uv_is_given_its_own_settings_and_no_credentials() {
+        for keep in [
+            "PATH",
+            "HOME",
+            "https_proxy",
+            "UV_INDEX_URL",
+            "XDG_CACHE_HOME",
+            "SystemRoot",
+        ] {
+            assert!(passed_to_uv(keep), "{keep}");
+        }
+        for drop in [
+            "DATABRICKS_TOKEN",
+            "DATABRICKS_CLIENT_SECRET",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "GITHUB_TOKEN",
+            "PIP_INDEX_URL",
+        ] {
+            assert!(!passed_to_uv(drop), "{drop}");
+        }
     }
 }

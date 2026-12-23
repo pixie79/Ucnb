@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "1.0"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 1.0 |
 
 ## Reference
 
@@ -77,4 +77,5 @@ Option 1. A filtering proxy is added only if the live checklist shows traffic th
 
 | Version | Date | Notes |
 |---------|------|-------|
-| 0.1 | 2026-12-23 | Initial draft, written from the working implementation. |
+| 0.1 | 2026-12-23 | Initial draft of a proposal; nothing is built yet. |
+| 1.0 | 2026-12-23 | Draft to For Review: built on DuckDB's own allowlist; off by default. |

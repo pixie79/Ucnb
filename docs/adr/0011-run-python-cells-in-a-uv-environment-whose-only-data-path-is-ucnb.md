@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "1.0"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 1.0 |
 
 ## Reference
 
@@ -75,4 +75,5 @@ Option 1, in steps. Built: the uv process, state across cells, the scoped callba
 
 | Version | Date | Notes |
 |---------|------|-------|
-| 0.1 | 2026-12-23 | Initial draft, written from the working implementation. |
+| 0.1 | 2026-12-23 | Initial draft of a proposal; nothing is built yet. |
+| 1.0 | 2026-12-23 | Draft to For Review: the first step is built (uv process, scoped callback, consent); the title and options now describe what was built. |

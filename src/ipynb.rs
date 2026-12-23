@@ -160,6 +160,16 @@ fn source_lines(s: &str) -> Value {
     json!(s.split_inclusive('\n').collect::<Vec<_>>())
 }
 
+/// Whether a bare code cell in this notebook is Python. Databricks records
+/// the notebook's default language; Jupyter the kernel's.
+fn is_python_notebook(doc: &Value) -> bool {
+    let language = doc["metadata"]["application/vnd.databricks.v1+notebook"]["language"]
+        .as_str()
+        .or_else(|| doc["metadata"]["language_info"]["name"].as_str())
+        .or_else(|| doc["metadata"]["kernelspec"]["language"].as_str());
+    language.is_none_or(|l| l.eq_ignore_ascii_case("python"))
+}
+
 /// The body of a cell that starts with `magic` (`%sql`, `%python`), or
 /// `None` if it does not.
 fn strip_magic<'a>(src: &'a str, magic: &str) -> Option<&'a str> {
@@ -181,12 +191,7 @@ pub fn from_ipynb(mut doc: Value) -> Result<Notebook> {
     let Some(Value::Array(cells)) = doc.as_object_mut().and_then(|d| d.remove("cells")) else {
         bail!("notebook has no cells array");
     };
-    // Databricks records the notebook's default language; Jupyter the kernel's.
-    let language = doc["metadata"]["application/vnd.databricks.v1+notebook"]["language"]
-        .as_str()
-        .or_else(|| doc["metadata"]["language_info"]["name"].as_str())
-        .or_else(|| doc["metadata"]["kernelspec"]["language"].as_str());
-    let python_notebook = language.is_none_or(|l| l.eq_ignore_ascii_case("python"));
+    let python_notebook = is_python_notebook(&doc);
     let cells = cells
         .into_iter()
         .map(|raw| {
@@ -227,19 +232,28 @@ pub fn to_ipynb(nb: &Notebook) -> Value {
             }
         }),
     };
-    doc["cells"] = nb.cells.iter().map(cell_json).collect();
+    let python_notebook = is_python_notebook(&doc);
+    doc["cells"] = nb
+        .cells
+        .iter()
+        .map(|c| cell_json(c, python_notebook))
+        .collect();
     doc
 }
 
-fn cell_json(c: &Cell) -> Value {
+fn cell_json(c: &Cell, python_notebook: bool) -> Value {
     if c.kind == Kind::Other && c.raw.is_object() {
         return c.raw.clone();
     }
     let code = c.kind != Kind::Markdown;
     let text = match c.kind {
         Kind::Sql => format!("{MAGIC}\n{}", c.source),
-        // Keep the magic a cell came with: in a SQL notebook it is what makes it Python.
-        Kind::Python if strip_magic(&source_text(&c.raw["source"]), PY_MAGIC).is_some() => {
+        // The magic is what makes a cell Python in a SQL or Scala notebook, so
+        // a new cell there gets one and an existing cell keeps its own.
+        Kind::Python
+            if !python_notebook
+                || strip_magic(&source_text(&c.raw["source"]), PY_MAGIC).is_some() =>
+        {
             format!("{PY_MAGIC}\n{}", c.source)
         }
         _ => c.source.clone(),
@@ -343,6 +357,18 @@ mod tests {
         let out = to_ipynb(&parsed);
         assert_eq!(source_text(&out["cells"][1]["source"]), "%python\ny = 3");
         assert_eq!(source_text(&out["cells"][0]["source"]), "x = 1");
+
+        // A Python cell added here, in a SQL notebook, is saved with the magic and is Python again when reopened.
+        let added = Cell {
+            kind: Kind::Python,
+            source: "z = 1".into(),
+            ucnb: json!({}),
+            raw: Value::Null,
+        };
+        parsed.cells.push(added);
+        let saved = to_ipynb(&parsed);
+        assert_eq!(source_text(&saved["cells"][4]["source"]), "%python\nz = 1");
+        assert_eq!(from_ipynb(saved).unwrap().cells[4].kind, Kind::Python);
     }
 
     #[test]

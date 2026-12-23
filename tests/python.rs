@@ -43,7 +43,10 @@ impl Server {
 
     async fn run(&self, code: &str) -> Value {
         let (status, body) = self
-            .post("/api/py/run", json!({"code": code, "consent": true}))
+            .post(
+                "/api/py/run",
+                json!({"code": code, "session": "nb-1", "consent": true}),
+            )
             .await;
         assert_eq!(status, 200, "{body}");
         body
@@ -54,7 +57,10 @@ impl Server {
 async fn python_is_off_unless_configured_and_needs_consent() {
     let off = Server::start("").await;
     let (status, body) = off
-        .post("/api/py/run", json!({"code": "1", "consent": true}))
+        .post(
+            "/api/py/run",
+            json!({"code": "1", "session": "nb-1", "consent": true}),
+        )
         .await;
     assert_eq!(status, 400);
     assert!(
@@ -67,7 +73,9 @@ async fn python_is_off_unless_configured_and_needs_consent() {
 
     // Switched on, but nobody has said yes: nothing is started.
     let on = Server::start("[python]\nenabled = true").await;
-    let (status, body) = on.post("/api/py/run", json!({"code": "1"})).await;
+    let (status, body) = on
+        .post("/api/py/run", json!({"code": "1", "session": "nb-1"}))
+        .await;
     assert_eq!(status, 400);
     assert!(
         body["error"].as_str().unwrap().contains("not been allowed"),
@@ -173,11 +181,84 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .await;
     assert_eq!(home["text"], "True");
 
+    // Another notebook never reuses this process: it needs its own consent and starts empty.
+    let (status, other) = s
+        .post("/api/py/run", json!({"code": "x", "session": "nb-2"}))
+        .await;
+    assert_eq!(status, 400);
+    assert!(
+        other["error"]
+            .as_str()
+            .unwrap()
+            .contains("not been allowed"),
+        "{other}"
+    );
+    let (_, other) = s
+        .post(
+            "/api/py/run",
+            json!({"code": "x", "session": "nb-2", "consent": true}),
+        )
+        .await;
+    assert!(
+        other["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("NameError")),
+        "{other}"
+    );
+    // Stopping some other notebook's session leaves this one alone.
+    s.post("/api/py/stop", json!({"session": "nb-1"})).await;
+    assert_eq!(
+        s.post(
+            "/api/py/run",
+            json!({"code": "y = 5\ny", "session": "nb-2"})
+        )
+        .await
+        .1["text"],
+        "5"
+    );
+    s.run("x = 20").await;
+
+    // A slow query from Python is cancelled by Stop, not left running.
+    let slow = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let code = "import ucnb\nucnb.sql('SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3')";
+            let body = json!({"code": code, "session": "nb-1", "consent": true});
+            http.post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    s.post("/api/py/stop", json!({"session": "nb-1"})).await;
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), slow)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        cancelled["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Python was stopped")),
+        "{cancelled}"
+    );
+    let quick = std::time::Instant::now();
+    s.run("x = 20").await;
+    assert!(
+        quick.elapsed() < std::time::Duration::from_secs(8),
+        "the engine is free again"
+    );
+
     // Stop ends a cell that would never finish, and the variables go with it.
     let stuck = {
         let (base, http) = (s.base.clone(), s.http.clone());
         tokio::spawn(async move {
-            let body = json!({"code": "while True:\n    pass", "consent": true});
+            let body = json!({"code": "while True:\n    pass", "session": "nb-1", "consent": true});
             http.post(format!("{base}/api/py/run"))
                 .bearer_auth("session")
                 .json(&body)
@@ -190,7 +271,10 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    assert_eq!(s.post("/api/py/stop", json!({})).await.0, 200);
+    assert_eq!(
+        s.post("/api/py/stop", json!({"session": "nb-1"})).await.0,
+        200
+    );
     let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), stuck)
         .await
         .unwrap()

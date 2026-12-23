@@ -505,9 +505,26 @@ async fn query(State(app): S, Json(b): Json<QueryBody>) -> std::result::Result<R
 #[derive(Deserialize)]
 struct PyBody {
     code: String,
+    /// The notebook as opened in this browser tab. A different one never
+    /// reuses a Python process, so it never sees another notebook's variables.
+    session: String,
     /// The user agreed, in this browser tab, to run Python for this notebook.
     #[serde(default)]
     consent: bool,
+}
+
+/// The id DuckDB knows a Python cell's query by, so Stop can cancel it.
+const PY_QUERY: &str = "python-cell";
+
+impl App {
+    /// End the Python process and whatever it was waiting for.
+    fn end_python(&self, slot: &mut Option<python::Kernel>) {
+        *slot = None;
+        if let Ok(mut token) = self.py.token.lock() {
+            *token = None;
+        }
+        self.engine.cancel(PY_QUERY);
+    }
 }
 
 /// Run one Python cell, starting the Python process on first use.
@@ -518,24 +535,38 @@ async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
         )
         .into());
     }
+    // Listening from before any work starts: a Stop during set-up is not lost.
+    let stopped = app.py.stop.notified();
+    tokio::pin!(stopped);
+    stopped.as_mut().enable();
     let mut slot = app.py.kernel.lock().await;
-    if slot.is_none() {
-        // Nothing from a notebook file can start Python: only a person saying yes.
-        if !b.consent {
-            return Err(anyhow!("Python has not been allowed for this notebook yet").into());
-        }
-        let cache = crate::extensions::cache_root().with_file_name("python");
-        let python = python::prepare(&cache, &app.cfg.python.packages).await?;
-        let callback = format!("http://127.0.0.1:{}/py/sql", app.port);
-        let kernel = python::Kernel::start(&python, &callback, app.cfg.server.max_rows)?;
-        *app.py.token.lock().map_err(|_| anyhow!("lock poisoned"))? = Some(kernel.token.clone());
-        *slot = Some(kernel);
+    if slot.as_ref().is_some_and(|k| k.session != b.session) {
+        app.end_python(&mut slot);
     }
-    let kernel = slot.as_mut().context("no Python process")?;
     let started = std::time::Instant::now();
+    let work = async {
+        if slot.is_none() {
+            // Nothing from a notebook file can start Python: only a person saying yes.
+            if !b.consent {
+                bail!("Python has not been allowed for this notebook yet");
+            }
+            let cache = crate::extensions::cache_root().with_file_name("python");
+            let python = python::prepare(&cache, &app.cfg.python.packages).await?;
+            let callback = format!("http://127.0.0.1:{}/py/sql", app.port);
+            let kernel =
+                python::Kernel::start(&python, &callback, app.cfg.server.max_rows, &b.session)?;
+            *app.py.token.lock().map_err(|_| anyhow!("lock poisoned"))? =
+                Some(kernel.token.clone());
+            *slot = Some(kernel);
+        }
+        slot.as_mut()
+            .context("no Python process")?
+            .run(&b.code)
+            .await
+    };
     let reply = tokio::select! {
-        reply = kernel.run(&b.code) => reply,
-        () = app.py.stop.notified() => Err(anyhow!("Python was stopped. Its variables are gone: run the earlier cells again.")),
+        reply = work => reply,
+        () = &mut stopped => Err(anyhow!("Python was stopped. Its variables are gone: run the earlier cells again.")),
     };
     match reply {
         Ok(reply) => {
@@ -544,23 +575,37 @@ async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
             Ok(Json(out))
         }
         Err(e) => {
-            // Stopped or broken: the process is ended and its token with it.
-            *slot = None;
-            if let Ok(mut token) = app.py.token.lock() {
-                *token = None;
-            }
+            // Stopped, refused or broken: no process is left half-alive.
+            app.end_python(&mut slot);
             Err(e.into())
         }
     }
 }
 
+#[derive(Deserialize)]
+struct PyStopBody {
+    /// Only stop this notebook's process; absent means whichever is running.
+    #[serde(default)]
+    session: Option<String>,
+}
+
 /// End the Python process, whether or not a cell is running.
-async fn py_stop(State(app): S) -> Json<Value> {
-    app.py.stop.notify_waiters();
-    if let Ok(mut slot) = app.py.kernel.try_lock() {
-        *slot = None;
-        if let Ok(mut token) = app.py.token.lock() {
-            *token = None;
+async fn py_stop(State(app): S, Json(b): Json<PyStopBody>) -> Json<Value> {
+    match app.py.kernel.try_lock() {
+        // Idle: end it here, unless it belongs to another notebook.
+        Ok(mut slot) => {
+            if b.session.is_none()
+                || slot
+                    .as_ref()
+                    .is_some_and(|k| Some(&k.session) == b.session.as_ref())
+            {
+                app.end_python(&mut slot);
+            }
+        }
+        // A cell is running or being set up: wake it, and it ends the process itself.
+        Err(_) => {
+            app.py.stop.notify_waiters();
+            app.engine.cancel(PY_QUERY);
         }
     }
     Json(json!({"stopped": true}))
@@ -591,7 +636,8 @@ async fn py_sql(
         ));
     }
     let engine = Arc::clone(&app.engine);
-    let result = tokio::task::spawn_blocking(move || engine.run(&b.sql, true, None)).await??;
+    let result =
+        tokio::task::spawn_blocking(move || engine.run(&b.sql, true, Some(PY_QUERY))).await??;
     if result.truncated {
         // A cut-off table would make every sum and count in Python quietly wrong.
         return Err(anyhow!(

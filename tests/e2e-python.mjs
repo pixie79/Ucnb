@@ -68,6 +68,17 @@ try {
   assert.match(await third.getByRole('alert').textContent(), /ZeroDivisionError/);
 
   assert.deepEqual(problems, []);
+
+  // A reloaded page is a new notebook: it asks again and sees none of the old variables.
+  await page.reload();
+  await page.getByRole('button', { name: 'Python', exact: true }).click();
+  await page.keyboard.type('t');
+  await page.keyboard.press('Control+Enter');
+  const fresh = page.locator('.cell').first();
+  await fresh.getByRole('alert').waitFor();
+  assert.match(await fresh.getByRole('alert').textContent(), /NameError/);
+  assert.equal(asked.filter((m) => /not sandboxed/.test(m)).length, 3, 'the reloaded page asked for consent again');
+
   await browser.close();
   console.log('e2e-python ok');
 } finally {

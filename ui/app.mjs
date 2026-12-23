@@ -87,7 +87,8 @@ function dialog(title, fill) {
 }
 
 // ---- state ----------------------------------------------------------------
-const state = { status: null, raw: null, cells: [], active: null, dirty: false };
+// pySession names this notebook's Python process; a page load is a new one.
+const state = { status: null, raw: null, cells: [], active: null, dirty: false, pySession: crypto.randomUUID() };
 let nextId = 1;
 const colCache = new Map();
 
@@ -483,16 +484,21 @@ function allowPython() {
   return state.pythonOk;
 }
 
-/** A new notebook starts with no Python process and no consent. */
+/**
+ * A new notebook starts with no consent and its own Python session. The
+ * server never reuses a process across sessions, so nothing carries over
+ * even after a page reload; the stop here only frees the old one sooner.
+ */
 function resetPython() {
-  if (state.pythonOk) api('POST', '/api/py/stop', {}).catch(() => {});
+  api('POST', '/api/py/stop', { session: state.pySession }).catch(() => {});
+  state.pySession = crypto.randomUUID();
   state.pythonOk = false;
 }
 
 async function runPython(cell) {
   if (cell.running) {
     // Stop ends the Python process: there is no gentler way to interrupt a cell.
-    api('POST', '/api/py/stop', {}).catch(fail);
+    api('POST', '/api/py/stop', { session: state.pySession }).catch(fail);
     return;
   }
   if (!cell.source.trim()) return;
@@ -502,7 +508,7 @@ async function runPython(cell) {
   cell.runBtn.textContent = STOP;
   renderOutput(cell);
   try {
-    const r = await api('POST', '/api/py/run', { code: cell.source, consent: true });
+    const r = await api('POST', '/api/py/run', { code: cell.source, session: state.pySession, consent: true });
     cell.error = r.error;
     cell.printed = [r.stdout, r.text].filter(Boolean).join(r.stdout && !r.stdout.endsWith('\n') ? '\n' : '');
     cell.result = r.arrow ? {
