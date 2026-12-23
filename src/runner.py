@@ -183,7 +183,7 @@ def _make_spark():
     try:
         import ucnb_spark
 
-        return ucnb_spark.session(_spark_sql)
+        return ucnb_spark.session(_spark_sql, MAX_ROWS)
     except Exception as e:  # a SQLFrame this shim does not fit must not take Python cells down with it
         return _NoSpark("could not be set up with the installed SQLFrame (%s: %s)" % (type(e).__name__, e))
 
@@ -282,6 +282,8 @@ def _run(code, sqldf=None):
         reply["error"] = "".join([lines[0]] + [l for l in lines[1:] if "runner.py" not in l]).strip()
     reply["stdout"] = out.getvalue()[:1_000_000]
     _displayed = None  # not held on to between cells
+    if not isinstance(_scope.get("spark"), _NoSpark) and hasattr(getattr(_scope.get("spark"), "_conn", None), "forget"):
+        _scope["spark"]._conn.forget()
     return reply
 
 

@@ -592,7 +592,7 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("from sqlframe.duckdb import functions as F\ndf = spark.table('bets')\n[tuple(r) for r in df.filter(F.col('stake') > 4).groupBy('sport').agg(F.sum('stake').alias('total'), F.count('*').alias('n')).orderBy(F.col('total').desc()).collect()]")
         .await;
     assert_eq!(
-        grouped["text"], "[('football', 15.0, 2), ('tennis', 7.0, 1)]",
+        grouped["text"], "[('football', 15, 2), ('tennis', 7, 1)]",
         "{grouped}"
     );
     assert_eq!(
@@ -716,6 +716,28 @@ async fn spark_code_runs_as_sql_through_ucnb() {
             .await["text"],
         "(3, 3)"
     );
+    // Whole numbers stay exact past 2**53, maps come back as dictionaries, show() never asks
+    // for more than max_rows, and spark.sql sees a table replaced since it was last looked up.
+    let exact = s
+        .run("spark.sql('SELECT sum(v) AS total FROM (VALUES (9007199254740992), (1)) t(v)').collect()[0][0]")
+        .await;
+    assert_eq!(exact["text"], "9007199254740993", "{exact}");
+    let map = s.run("spark.sql(\"SELECT map('key', 7) AS attributes, map(array(1), 2) AS odd\").collect()[0]['attributes']['key']").await;
+    assert_eq!(map["text"], "7", "{map}");
+    let shown = s.run("spark.range(200).show(100)").await;
+    assert!(
+        shown["error"].is_null()
+            && shown["stdout"]
+                .as_str()
+                .is_some_and(|o| o.contains("| 49 |") && !o.contains("| 50 |")),
+        "{shown}"
+    );
+    let star = s
+        .run("spark.table('memory.main.totals').columns\nucnb.table('totals', pa.table({'k': [1], 'm': [2], 'n': [3]}))\nspark.sql('SELECT * FROM memory.main.totals').columns")
+        .await;
+    assert_eq!(star["text"], "['k', 'm', 'n']", "{star}");
+    s.run("ucnb.table('totals', pa.table({'z': [1], 'y': [2]}))")
+        .await;
     // spark.range is a query, so a limit applies before any row exists.
     assert_eq!(
         s.run(

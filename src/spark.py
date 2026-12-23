@@ -26,8 +26,25 @@ class _Result:
         self.description = [(f.name, str(f.type), None, None, None, None, None) for f in table.schema]
 
     def fetchall(self):
-        columns = [c.to_pylist() for c in self._table.columns]
+        columns = [self._values(c) for c in self._table.columns]
         return list(zip(*columns)) if columns else []
+
+    @staticmethod
+    def _values(column):
+        """A column as Python values, the way DuckDB's own Python client gives them."""
+        import pyarrow
+
+        # Maps as dictionaries, so row["attributes"]["key"] works.
+        try:
+            values = column.to_pylist(maps_as_pydicts="lossy")
+        except TypeError:
+            # A map whose keys cannot be dictionary keys (lists, say) stays as pairs.
+            values = column.to_pylist()
+        if pyarrow.types.is_decimal(column.type) and column.type.scale == 0:
+            # A whole number too big for 64 bits (a sum of BIGINTs) arrives as a decimal.
+            # As an int it stays exact; left as a Decimal, SQLFrame would make it a float.
+            values = [None if v is None else int(v) for v in values]
+        return values
 
     def fetch_arrow_table(self):
         return self._table
@@ -54,6 +71,10 @@ class _Connection:
 
     def cursor(self):
         return self
+
+    def forget(self):
+        """Let go of this thread's last result, so it is not kept between cells."""
+        self._mine.last = None
 
     def close(self):
         pass
@@ -161,6 +182,26 @@ class _Session(DuckDBSession):
     def _last_result(self, value):
         pass
 
+    def sql(self, sqlQuery, *args, **kwargs):
+        # SQLFrame expands `*` and checks names against the columns it remembers, so
+        # describe the tables this query names again first: one may have been replaced.
+        try:
+            tree = parse_one(sqlQuery, dialect=self.input_dialect) if isinstance(sqlQuery, str) else sqlQuery
+            local = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+            for table in tree.find_all(exp.Table):
+                if not isinstance(table.this, exp.Identifier):
+                    continue  # a table function, such as range()
+                bare = not table.db and not table.catalog
+                if bare and (table.name.lower() in local or table.name.lower() in {v.lower() for v in self.temp_views}):
+                    continue
+                try:
+                    self.catalog.add_table(exp.table_(table.name, db=table.db or None, catalog=table.catalog or None))
+                except Exception:
+                    pass  # a missing table is for the query itself to report
+        except Exception:
+            pass  # SQL this cannot parse is for SQLFrame to report
+        return super().sql(sqlQuery, *args, **kwargs)
+
     def range(self, start, end=None, step=1, numPartitions=None):
         # As a query, so a limit or filter applies before any rows exist
         # (SQLFrame's own builds every row as a Python list first).
@@ -186,6 +227,13 @@ class _Session(DuckDBSession):
 DuckDBDataFrame.toPandas = lambda self: self.toArrow().to_pandas()
 
 
-def session(run):
+def session(run, max_rows):
     """A `spark` whose every query goes through `run(sql) -> pyarrow.Table`."""
+    show = DuckDBDataFrame.show
+
+    def capped_show(self, n=20, *args, **kwargs):
+        # show() is for looking: never ask for more rows than ucnb hands over.
+        return show(self, min(n, max_rows), *args, **kwargs)
+
+    DuckDBDataFrame.show = capped_show
     return _Session(run)
