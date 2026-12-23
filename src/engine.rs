@@ -39,7 +39,8 @@ impl QueryResult {
     }
 }
 
-type Running = Mutex<HashMap<String, Arc<InterruptHandle>>>;
+/// Per running query: DuckDB's interrupt, and a flag for work done before DuckDB starts.
+type Running = Mutex<HashMap<String, (Arc<InterruptHandle>, Arc<std::sync::atomic::AtomicBool>)>>;
 
 pub struct Engine {
     root: Mutex<Connection>,
@@ -50,6 +51,30 @@ pub struct Engine {
     vars: Mutex<Vec<(String, String)>>,
     /// Extensions carried in the binary; these are never downloaded.
     embedded: Vec<&'static str>,
+    /// Set once the network allowlist is on.
+    enforced: std::sync::atomic::AtomicBool,
+    /// What ucnb itself may fetch from when the allowlist is on.
+    allowed: Mutex<Option<Vec<String>>>,
+    /// Private folder that members of archives are unpacked into.
+    archives: std::path::PathBuf,
+    /// Source credentials for ucnb's own partial downloads, by scope.
+    fetchers: Mutex<Vec<(String, crate::archive::Cred)>>,
+}
+
+/// Unpacked archive members for one query; deleted when the query ends.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Unpacked data does not outlive the process.
+        std::fs::remove_dir_all(&self.archives).ok();
+    }
 }
 
 /// Forgets a running query when it ends, however it ends.
@@ -66,10 +91,30 @@ impl Drop for Registered<'_> {
 impl Engine {
     pub fn open(max_rows: usize) -> Result<Self> {
         let root = Connection::open_in_memory()?;
+        // ucnb only ever makes temporary secrets; nothing is read from or
+        // written to DuckDB's on-disk secret store.
+        root.execute_batch("SET allow_persistent_secrets = false;")?;
         let embedded = crate::extensions::install(&root)?;
+        crate::udf::register(&root)?;
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| anyhow!("no OS randomness: {e}"))?;
+        let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let archives = std::env::temp_dir().join(format!("ucnb-{name}"));
+        std::fs::create_dir_all(&archives)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&archives, std::fs::Permissions::from_mode(0o700))?;
+        }
+        // A real path, so it matches what DuckDB resolves when the allowlist is on.
+        let archives = archives.canonicalize()?;
         Ok(Self {
             root: Mutex::new(root),
             embedded,
+            enforced: std::sync::atomic::AtomicBool::new(false),
+            allowed: Mutex::default(),
+            archives,
+            fetchers: Mutex::default(),
             max_rows,
             running: Mutex::default(),
             vars: Mutex::default(),
@@ -135,8 +180,13 @@ impl Engine {
 
     /// Stop the query registered as `id`. `false` if it is not running.
     pub fn cancel(&self, id: &str) -> bool {
-        let handle = self.running.lock().ok().and_then(|m| m.get(id).cloned());
-        handle.inspect(|h| h.interrupt()).is_some()
+        let entry = self.running.lock().ok().and_then(|m| m.get(id).cloned());
+        entry
+            .inspect(|(handle, stop)| {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                handle.interrupt();
+            })
+            .is_some()
     }
 
     /// Check and run everything but the last statement; return the last.
@@ -156,17 +206,59 @@ impl Engine {
 
     /// Run every statement in `text`; return the last one's rows. A query
     /// given an `id` can be stopped with [`Engine::cancel`].
+    /// Fetch the members of archives that `text` names and point the SQL
+    /// at the local copies.
+    fn with_archives(
+        &self,
+        text: &str,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, Scratch)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // One folder per query and per archive in it: queries never see each other's files.
+        let scratch = Scratch(
+            self.archives.join(
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .to_string(),
+            ),
+        );
+        let mut n = 0;
+        let mut budget = crate::archive::Budget::default();
+        budget.stop = Arc::clone(stop);
+        let text = crate::archive::rewrite(text, |spec| {
+            n += 1;
+            let root = scratch.0.join(n.to_string());
+            let poisoned = |_| anyhow!("engine lock poisoned");
+            let sources = self.fetchers.lock().map_err(poisoned)?.clone();
+            let allowed = self
+                .allowed
+                .lock()
+                .map_err(|_| anyhow!("engine lock poisoned"))?
+                .clone();
+            crate::archive::fetch(spec, &root, &sources, allowed.as_deref(), &mut budget)
+                .with_context(|| format!("archive {}", spec.archive))
+        })?;
+        Ok((text, scratch))
+    }
+
     pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
         let started = Instant::now();
         let conn = self.conn()?;
+        // Registered before any archive is fetched, so Stop works from the first moment.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(id) = id {
             let mut map = self
                 .running
                 .lock()
                 .map_err(|_| anyhow!("engine lock poisoned"))?;
-            map.insert(id.to_owned(), conn.interrupt_handle());
+            map.insert(id.to_owned(), (conn.interrupt_handle(), Arc::clone(&stop)));
         }
         let _registered = Registered(&self.running, id);
+        let prepared = self.with_archives(text, &stop);
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Query cancelled.");
+        }
+        let (text, _scratch) = prepared?;
+        let text = &text;
         self.run_on(&conn, text, read_only, started)
             .map_err(|e| match e.to_string() {
                 m if m.to_lowercase().contains("interrupt") => anyhow!("Query cancelled."),
@@ -216,6 +308,8 @@ impl Engine {
             Some("json") => "JSON",
             _ => bail!("output file must end in .csv, .parquet or .json"),
         };
+        let (text, _scratch) = self.with_archives(text, &Default::default())?;
+        let text = &text;
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;
         let last = self.lead_in(&conn, text, read_only)?;
@@ -293,6 +387,55 @@ impl Engine {
     /// Point DuckDB at one workspace's Unity Catalog with `token`. `first`
     /// also loads the extensions and attaches the catalogs. Errors never
     /// contain the token.
+    /// How to make an extension available: from the binary, or by download
+    /// while that is still allowed.
+    fn load_sql(&self, ext: &str) -> String {
+        let enforced = self.enforced.load(std::sync::atomic::Ordering::Relaxed);
+        match (self.embedded.contains(&ext) || enforced, ext) {
+            (true, _) => format!("LOAD {ext};\n"),
+            // sshfs is a community extension, so it has its own repository.
+            (false, "sshfs") => "INSTALL sshfs FROM community; LOAD sshfs;\n".to_owned(),
+            (false, _) => format!("INSTALL {ext}; LOAD {ext};\n"),
+        }
+    }
+
+    /// From here on SQL can reach only `dirs` (hosts, buckets, folders) and
+    /// `files`, and cannot install extensions. DuckDB does not let this be
+    /// undone, so everything that will be needed is loaded first.
+    pub fn enforce(&self, extensions: &[String], dirs: &[String], files: &[String]) -> Result<()> {
+        let list = |items: &[String]| {
+            items
+                .iter()
+                .map(|i| sql::quote_lit(i))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut dirs = dirs.to_vec();
+        dirs.push(format!(
+            "{}{}",
+            self.archives.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        let dirs = &dirs[..];
+        let mut batch: String = extensions.iter().map(|e| self.load_sql(e)).collect();
+        batch.push_str(&format!(
+            "SET allowed_directories = [{}];\nSET allowed_paths = [{}];\nSET enable_external_access = false;\n",
+            list(dirs),
+            list(files)
+        ));
+        self.conn()?
+            .execute_batch(&batch)
+            .context("could not switch on the network allowlist")?;
+        // ucnb's own downloads obey the same list, minus its private folder.
+        *self
+            .allowed
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))? = Some(dirs[..dirs.len() - 1].to_vec());
+        self.enforced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn apply_token(&self, name: &str, ws: &Workspace, token: &str, first: bool) -> Result<()> {
         let mut batch = String::new();
         if first {
@@ -305,10 +448,7 @@ impl Engine {
                 .chain(["unity_catalog"])
                 .chain(ws.extensions.iter().map(String::as_str))
             {
-                match self.embedded.contains(&ext) {
-                    true => batch.push_str(&format!("LOAD {ext};\n")),
-                    false => batch.push_str(&format!("INSTALL {ext}; LOAD {ext};\n")),
-                }
+                batch.push_str(&self.load_sql(ext));
             }
         }
         batch.push_str(&sql::secret_sql(name, ws, token));
@@ -323,6 +463,31 @@ impl Engine {
         self.conn()?
             .execute_batch(&batch)
             .map_err(|e| anyhow!("{}", sql::scrub(&e.to_string(), token)))
+    }
+
+    /// Give DuckDB an external source's credential. Errors never contain it.
+    pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
+        let load = self.load_sql(prepared.extension);
+        // Held across the DuckDB update, so the two copies of a credential
+        // change together and a failed update changes neither.
+        let mut all = self
+            .fetchers
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))?;
+        self.conn()?
+            .execute_batch(&format!("{load}{}", prepared.sql))
+            .map_err(|e| {
+                let scrubbed = prepared
+                    .sensitive
+                    .iter()
+                    .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
+                anyhow!("{scrubbed}")
+            })?;
+        all.retain(|(scope, _)| *scope != prepared.scope);
+        if let Some(cred) = &prepared.fetch {
+            all.push((prepared.scope.clone(), cred.clone()));
+        }
+        Ok(())
     }
 
     fn list(&self, query: &str, params: &[&str], width: usize) -> Result<Vec<Vec<String>>> {
@@ -411,6 +576,38 @@ mod tests {
 
     fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
         cells.iter().map(|c| c.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn each_archive_query_gets_its_own_folder_and_cleans_up() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        w.start_file("a.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"x\n1\n").unwrap();
+        w.finish().unwrap();
+        let e = Engine::open(100).unwrap();
+        let p = path.display();
+        let listing = e
+            .run(&format!("SELECT name FROM 'zip://{p}'"), true, None)
+            .unwrap();
+        assert_eq!(text(&listing), [row(&[Some("a.csv")])]);
+        // The listing file of the query before is not there to be matched.
+        let all = e
+            .run(
+                &format!("SELECT count(*) FROM read_csv('zip://{p}/**.csv', filename = true)"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(text(&all), [row(&[Some("1")])]);
+        assert_eq!(
+            std::fs::read_dir(&e.archives).unwrap().count(),
+            0,
+            "nothing is left behind"
+        );
     }
 
     #[test]
@@ -581,6 +778,33 @@ mod tests {
             ["genie_a", "genie_b"],
             "no staging tables left behind"
         );
+    }
+
+    #[test]
+    fn rust_functions_work_from_sql_on_every_connection() {
+        let e = Engine::open(100).unwrap();
+        // Read-only mode, on a cloned connection, over a column with a NULL.
+        let r = e
+            .run(
+                "SELECT price, odds_to_decimal(price) AS d FROM (VALUES ('5/2'), ('-200'), ('rubbish'), (NULL)) v(price)",
+                true,
+                None,
+            )
+            .unwrap();
+        let got: Vec<_> = text(&r).into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(
+            got,
+            [Some("3.5".to_owned()), Some("1.5".to_owned()), None, None]
+        );
+        // A whole column at once, across DuckDB's batches.
+        let r = e
+            .run(
+                "SELECT count(*), sum(odds_to_decimal(i || '/1')) FROM range(5000) t(i)",
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(text(&r), [row(&[Some("5000"), Some("12502500.0")])]);
     }
 
     #[test]

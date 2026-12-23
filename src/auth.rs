@@ -5,11 +5,17 @@
 
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, anyhow};
-use community_databricks_core::auth::{CredentialsProvider, DefaultCredentials};
+use anyhow::{Context, Result, anyhow, bail};
+use community_databricks_core::auth::{
+    BrowserLogin, CredentialsProvider, DEFAULT_REDIRECT_URI, DefaultCredentials, OAuthEndpoints,
+};
 use community_databricks_core::{ApiClient, Config as DbxConfig};
 
 use crate::config::Workspace;
+
+/// Where the browser comes back to: the port in [`DEFAULT_REDIRECT_URI`],
+/// which is the redirect Databricks' `databricks-cli` client allows.
+pub const REDIRECT_PORT: u16 = 8020;
 
 struct Active {
     kind: String,
@@ -33,8 +39,65 @@ impl Auth {
     }
 
     /// Authenticate. `token` (from `--token` or the UI) wins over the chain.
-    /// Returns the auth type that worked, e.g. `databricks-cli`.
+    /// Returns the auth type that worked, e.g. `databricks-cli`. A session
+    /// already in place is only replaced once the new one works.
     pub async fn login(&self, token: Option<String>) -> Result<String> {
+        self.activate(token).await
+    }
+
+    fn browser_config(&self) -> DbxConfig {
+        let mut cfg = DbxConfig::with_host(&self.ws.host);
+        cfg.client_id = self.ws.oauth_client_id.clone();
+        cfg
+    }
+
+    /// Start a browser sign-in (the SDK's `external-browser` flow): where
+    /// to send the browser, and what to expect back.
+    pub async fn browser_start(&self) -> Result<BrowserLogin> {
+        debug_assert!(DEFAULT_REDIRECT_URI.ends_with(&format!(":{REDIRECT_PORT}")));
+        // Never redirected: a redirect from the token endpoint would resend
+        // the code or the refresh token to another address.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        let cfg = self.browser_config();
+        let ends = OAuthEndpoints::discover(&cfg, &http)
+            .await
+            .context("this workspace did not say where to sign in")?;
+        // The SDK checks where the browser is sent; tokens must not travel in clear text either.
+        let web = reqwest::Url::parse(&ends.token_endpoint).is_ok_and(|u| {
+            let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+            u.scheme() == "https" || (u.scheme() == "http" && local)
+        });
+        if !web {
+            bail!("the workspace's sign-in addresses are not https");
+        }
+        Ok(BrowserLogin::start(&cfg, &http).await?)
+    }
+
+    /// Finish a browser sign-in with the code the browser came back with.
+    /// The SDK keeps the tokens in memory and refreshes them.
+    pub async fn browser_finish(&self, login: BrowserLogin, code: &str) -> Result<()> {
+        let creds = login.finish(code).await?;
+        let mut cfg = self.browser_config();
+        // Said outright, so a DATABRICKS_AUTH_TYPE in the environment cannot veto it.
+        cfg.auth_type = Some("external-browser".into());
+        let cfg = cfg.resolve().await?;
+        let api =
+            ApiClient::from_resolved(cfg, DefaultCredentials::new(vec![Box::new(creds.clone())]))?;
+        *self
+            .active
+            .write()
+            .map_err(|_| anyhow!("auth lock poisoned"))? = Some(Active {
+            kind: "external-browser".to_owned(),
+            provider: Arc::new(creds),
+            api,
+        });
+        Ok(())
+    }
+
+    async fn activate(&self, token: Option<String>) -> Result<String> {
         let mut cfg = DbxConfig::with_host(&self.ws.host);
         cfg.profile = self.ws.profile.clone();
         if let Some(t) = token {

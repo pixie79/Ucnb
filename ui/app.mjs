@@ -356,15 +356,20 @@ function genieBody(cell, body) {
     put(body, h('p', { class: 'hint' }, 'Genie needs a [genie.<name>] block in the config file.'));
     return;
   }
+  // One Genie request per cell at a time: a slow refresh must not land on top of a newer answer.
   const ask = h('button', { class: 'primary', onclick: async () => {
+    if (cell.genieBusy) return;
+    cell.genieBusy = true;
     ask.disabled = true;
     ask.textContent = 'Asking Genie… (this part runs on Databricks)';
     try {
       const a = await api('POST', '/api/genie/ask', { space: g.space, question: g.question, table: g.table, conversation_id: g.conversation_id });
+      cell.genieBusy = false;
       g.conversation_id = a.conversation_id;
+      g.message_id = a.attachment_id ? a.message_id : undefined;
+      g.attachment_id = a.attachment_id || undefined;
       g.fetched_at = a.table ? new Date().toISOString() : undefined;
-      g.note = [a.text, a.description, a.truncated && 'Genie cut this result short; ask for less or add a filter.',
-        a.typed === false && 'Some values did not fit their column types, so every column is text.']
+      g.note = [a.text, a.description, a.truncated && RESULT_FLAGS[0], a.typed === false && RESULT_FLAGS[2]]
         .filter(Boolean).join(' ').slice(0, 3900) || undefined;
       cell.source = a.sql || '';
       cell.error = null;
@@ -373,21 +378,55 @@ function genieBody(cell, body) {
       rerender(cell);
       if (a.table) run(cell);
     } catch (e) {
+      cell.genieBusy = false;
       cell.error = e.message;
       rerender(cell);
     }
   } }, g.fetched_at ? 'Ask again' : 'Ask Genie');
 
+  // Same SQL, fresh rows: runs on Databricks again without re-asking Genie.
+  const refresh = g.attachment_id && h('button', { onclick: async () => {
+    if (cell.genieBusy) return;
+    cell.genieBusy = true;
+    refresh.disabled = true;
+    refresh.textContent = 'Refreshing… (runs on Databricks)';
+    try {
+      const r = await api('POST', '/api/genie/refresh', {
+        space: g.space, table: g.table, conversation_id: g.conversation_id,
+        message_id: g.message_id, attachment_id: g.attachment_id,
+      });
+      cell.genieBusy = false;
+      g.fetched_at = new Date().toISOString();
+      // Kept in the note: running the cell clears `cell.error`.
+      // The flags describe the rows now held, so they are rebuilt from this refresh.
+      const note = RESULT_FLAGS.reduce((text, flag) => text.replace(flag, ''), g.note || '').trim();
+      g.note = [note, r.truncated && RESULT_FLAGS[1], r.typed === false && RESULT_FLAGS[2]].filter(Boolean).join(' ') || undefined;
+      cell.error = null;
+      markDirty();
+      rerender(cell);
+      run(cell);
+    } catch (e) {
+      cell.genieBusy = false;
+      cell.error = e.message;
+      rerender(cell);
+    }
+  } }, 'Refresh data');
+  if (cell.genieBusy) for (const b of [ask, refresh]) if (b) b.disabled = true;
+
   put(body, 
-    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = undefined; markDirty(); }, 'Genie space')),
+    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => {
+      // Not while a request is out: its answer belongs to the space it was sent to.
+      if (!cell.genieBusy) { g.space = v; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); }
+      rerender(cell);
+    }, 'Genie space')),
     h('textarea', {
       value: g.question, 'aria-label': 'Your question for Genie',
       placeholder: g.conversation_id ? 'Ask a follow-up, e.g. "now split that by month"' : 'Ask Genie a question about your data',
       oninput: (e) => { g.question = e.target.value; markDirty(); },
     }),
-    h('div', { class: 'meta' }, ask,
-      g.conversation_id && h('button', { onclick: () => { g.conversation_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
-      'Each question runs once on Databricks. After that the answer is on this computer and free to explore.'),
+    h('div', { class: 'meta' }, ask, refresh,
+      g.conversation_id && h('button', { onclick: () => { if (cell.genieBusy) return; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); } }, 'Start a new conversation'),
+      'Asking and refreshing each run once on Databricks. After that the answer is on this computer and free to explore.'),
     g.note && h('p', {}, g.note),
     g.fetched_at && h('div', { class: 'meta' },
       `As of ${new Date(g.fetched_at).toLocaleString()}. A snapshot, kept in memory until ucnb closes.`));
@@ -596,6 +635,62 @@ async function loadTree() {
 
 // ---- connection -----------------------------------------------------------
 const connected = (w) => !!w.auth_type && !w.auth_error;
+const quoteLit = (text) => `'${String(text).replaceAll("'", "''")}'`;
+
+/** Put text at the cursor of the selected SQL cell. */
+function insertText(text) {
+  const cell = state.active;
+  if (!cell?.cm || modeOf(cell) !== 'sql') throw new Error('Select an SQL cell first.');
+  cell.cm.replaceSelection(text);
+  cell.cm.focus();
+}
+
+const RESULT_FLAGS = [
+  'Genie cut this result short; ask for less or add a filter.',
+  'Databricks cut this result short; the local copy is incomplete.',
+  'Some values did not fit their column types, so every column is text.',
+];
+
+/** Sign in to a workspace on Databricks' own page, in a new tab. */
+async function browserSignIn(workspace, done) {
+  // Opened before the request so the browser treats it as the user's click.
+  const tab = window.open('about:blank', '_blank');
+  try {
+    const { url } = await api('POST', '/api/auth/browser', { workspace });
+    if (tab) { tab.opener = null; tab.location = url; } else { throw new Error('Allow pop-ups for this page, then try again.'); }
+    toast('Finish signing in on the Databricks tab.');
+    for (let i = 0; i < 150; i += 1) {
+      await new Promise((r) => { setTimeout(r, 2000); });
+      const s = await api('GET', '/api/status');
+      const w = s.workspaces.find((x) => x.name === workspace);
+      // This attempt's own outcome, whatever an earlier session left behind.
+      if (w && w.sign_in !== 'pending') {
+        showStatus(s);
+        if (w.sign_in !== 'done') throw new Error(w.auth_error || 'The sign-in was not completed.');
+        if (w.auth_error) throw new Error(w.auth_error);
+        toast(`Connected to ${workspace}.`);
+        done();
+        loadTree();
+        return;
+      }
+    }
+    throw new Error('The sign-in was not finished in time.');
+  } catch (e) { tab?.close(); fail(e); refreshStatus(); }
+}
+
+/** External sources and built-in functions, listed under the catalog tree. */
+function renderExtras(s) {
+  const item = (label, title, text) => h('div', { class: 'col' },
+    h('span', { class: 'name', title }, label),
+    h('button', { class: 'small', 'aria-label': `Insert ${label} into the selected SQL cell`,
+      onclick: () => { try { insertText(text); } catch (e) { fail(e); } } }, '+'));
+  $('extras').replaceChildren();
+  put($('extras'),
+    s.sources.length && h('h2', {}, 'Sources'),
+    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`, quoteLit(x.scope))),
+    s.functions.length && h('h2', {}, 'Functions'),
+    s.functions.map(([name, help]) => item(name, help, `${name}(`)));
+}
 
 function showStatus(s) {
   const before = state.status;
@@ -603,10 +698,12 @@ function showStatus(s) {
   const conn = $('conn');
   const all = s.workspaces;
   const up = all.filter(connected);
-  const ok = up.length === all.length;
+  const ok = up.length === all.length && s.sources.every((x) => x.ready);
+  renderExtras(s);
   conn.textContent = !all.length ? 'Local DuckDB'
     : all.length === 1 ? (ok ? `Connected (${all[0].auth_type})` : 'Not connected')
     : `${up.length} of ${all.length} workspaces connected`;
+  if (up.length === all.length && !ok) conn.textContent += ' · a source is not ready';
   conn.className = ok ? 'ok' : 'bad';
   for (const b of document.querySelectorAll('.needs-ws')) b.disabled = !all.length;
   for (const b of document.querySelectorAll('.needs-genie')) b.hidden = !s.genie.length;
@@ -623,6 +720,20 @@ function connectionDialog() {
   dialog('Connection', (body, close) => {
     const line = (k, v) => h('div', {}, h('b', {}, `${k}: `), v);
     put(body, line('Writes', s.read_only ? 'Off (read-only)' : 'Allowed in SQL cells'));
+    if (s.network.mode === 'enforce') put(body, line('SQL can reach only', s.network.allowed.join(', ') || 'nothing'));
+    for (const src of s.sources) {
+      put(body, h('fieldset', {},
+        h('legend', {}, `Source: ${src.name} ${src.ready ? '✓' : '✕'}`),
+        line('Reads', `${src.kind} under ${src.scope}`),
+        src.error && h('pre', { class: 'error' }, src.error),
+        h('div', { class: 'row' }, h('button', { type: 'button', onclick: async () => {
+          try {
+            showStatus(await api('POST', '/api/sources/connect', { name: src.name }));
+            toast(`${src.name} is ready.`);
+            close();
+          } catch (e) { fail(e); refreshStatus(); }
+        } }, 'Look up its credential again'))));
+    }
     if (!s.workspaces.length) {
       put(body, line('Mode', 'Local DuckDB only (no workspace in the config)'));
       return;
@@ -646,7 +757,8 @@ function connectionDialog() {
         w.auth_error && h('pre', { class: 'error' }, w.auth_error),
         h('div', { class: 'row' }, token,
           h('button', { type: 'button', class: 'primary', onclick: () => act({ workspace: w.name, token: token.value }) }, 'Use token'),
-          h('button', { type: 'button', onclick: () => act({ workspace: w.name }) }, 'Retry sign-in'))));
+          h('button', { type: 'button', onclick: () => act({ workspace: w.name }) }, 'Retry sign-in')),
+        h('div', { class: 'row' }, h('button', { type: 'button', class: 'primary', onclick: () => browserSignIn(w.name, close) }, 'Sign in with browser'))));
     }
   });
 }

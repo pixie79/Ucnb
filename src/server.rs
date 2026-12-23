@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,15 +16,23 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{Auth, refresh_once};
-use crate::config::{Config, Workspace};
+use crate::auth::{Auth, REDIRECT_PORT, refresh_once};
+use crate::config::{Config, Source, Workspace};
 use crate::dbx;
 use crate::engine::Engine;
 use crate::ipynb::{self, Notebook};
+use crate::sources;
 use crate::sql::{self, BuildSpec, TableRef};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const MAX_ASK_TABLES: usize = 20;
+const SIGN_IN_NONE: u8 = 0;
+const SIGN_IN_PENDING: u8 = 1;
+const SIGN_IN_DONE: u8 = 2;
+const SIGN_IN_FAILED: u8 = 3;
+const SIGN_IN_NAMES: [&str; 4] = ["none", "pending", "done", "failed"];
+const SOURCE_FAILED: &str =
+    "its credential could not be read or was refused; the reason is in ucnb's log";
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-eval'; \
 style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; \
@@ -36,6 +45,8 @@ pub struct Ws {
     /// The token DuckDB currently holds for this workspace.
     applied: tokio::sync::Mutex<Option<String>>,
     error: Mutex<Option<String>>,
+    /// The latest browser sign-in attempt: one of the `SIGN_IN_*` values.
+    sign_in: std::sync::atomic::AtomicU8,
 }
 
 impl Ws {
@@ -46,8 +57,16 @@ impl Ws {
     }
 }
 
+/// One external source and whether its credential is in place.
+pub struct Src {
+    pub cfg: Source,
+    ready: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
 pub struct App {
     pub cfg: Config,
+    pub sources: BTreeMap<String, Src>,
     pub engine: Arc<Engine>,
     pub workspaces: BTreeMap<String, Ws>,
     /// Secret the browser must present on every API call.
@@ -76,18 +95,59 @@ impl App {
                     auth: Auth::new(ws.clone()),
                     applied: tokio::sync::Mutex::new(None),
                     error: Mutex::new(None),
+                    sign_in: std::sync::atomic::AtomicU8::new(SIGN_IN_NONE),
+                };
+                (name.clone(), state)
+            })
+            .collect();
+        let sources = cfg
+            .sources
+            .iter()
+            .map(|(name, src)| {
+                let state = Src {
+                    cfg: src.clone(),
+                    ready: AtomicBool::new(false),
+                    error: Mutex::new(None),
                 };
                 (name.clone(), state)
             })
             .collect();
         Ok(Arc::new(Self {
             cfg,
+            sources,
             engine,
             workspaces,
             session,
             port,
             http: reqwest::Client::new(),
         }))
+    }
+
+    /// Fetch one source's credential from its store and hand it to DuckDB.
+    pub async fn connect_source(&self, name: &str) -> Result<()> {
+        let src = self
+            .sources
+            .get(name)
+            .with_context(|| format!("no source named {name:?}"))?;
+        let outcome = async {
+            let secret = match &src.cfg.secret {
+                Some(text) => {
+                    let api = |w: &str| self.workspace(Some(w))?.1.auth.api();
+                    Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
+                }
+                None => None,
+            };
+            let prepared = sources::prepare(name, &src.cfg, secret.as_deref())?;
+            let engine = Arc::clone(&self.engine);
+            tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?
+        }
+        .await;
+        src.ready.store(outcome.is_ok(), Ordering::Relaxed);
+        if let Ok(mut slot) = src.error.lock() {
+            // Status says only that it failed: where a credential is kept stays in the log.
+            *slot = outcome.as_ref().err().map(|_| SOURCE_FAILED.to_owned());
+        }
+        outcome
     }
 
     /// The named workspace, or the only one when no name is given.
@@ -290,6 +350,8 @@ async fn status(State(app): S) -> Json<Value> {
                 "catalogs": ws.cfg.catalogs.iter().map(|c| ws.cfg.alias(c)).collect::<Vec<_>>(),
                 "auth_type": ws.auth.kind(),
                 "auth_error": ws.error.lock().ok().and_then(|e| e.clone()),
+                // How the latest browser sign-in attempt ended, not whether an older session exists.
+                "sign_in": SIGN_IN_NAMES[usize::from(ws.sign_in.load(Ordering::Relaxed).min(3))],
             })
         })
         .collect();
@@ -300,8 +362,19 @@ async fn status(State(app): S) -> Json<Value> {
         "max_rows": app.cfg.server.max_rows,
         "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
+        "network": json!({"mode": app.cfg.network.mode, "allowed": app.cfg.allowed()}),
+        // Never the credential or where it is kept: only what and whether.
+        "sources": app.sources.iter().map(|(name, src)| json!({
+            "name": name,
+            "kind": src.cfg.kind,
+            "scope": src.cfg.scope,
+            "ready": src.ready.load(Ordering::Relaxed),
+            "error": src.error.lock().ok().and_then(|e| e.clone()),
+        })).collect::<Vec<_>>(),
         // Extensions carried in the binary; an empty list means DuckDB downloads them.
         "embedded_extensions": app.engine.embedded_extensions(),
+        // Rust functions compiled in, as [name, help].
+        "functions": crate::udf::FUNCTIONS,
     }))
 }
 
@@ -321,6 +394,66 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
         return Err(anyhow!("paste a token first").into());
     }
     app.connect(name, token).await?;
+    Ok(status(State(app)).await)
+}
+
+/// Start a browser sign-in. The answer is the address to open; the
+/// browser comes back to a one-off listener on the redirect port.
+async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
+    let (name, ws) = app.workspace(b.workspace.as_deref())?;
+    let login = ws.auth.browser_start().await?;
+    // Loopback only, and only while a sign-in is in progress.
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, REDIRECT_PORT))
+        .await
+        .with_context(|| {
+            format!("port {REDIRECT_PORT} is in use: another sign-in is in progress (ucnb or `databricks auth login`)")
+        })?;
+    let url = login.authorize_url().to_owned();
+    ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
+    let (app2, name) = (Arc::clone(&app), name.to_owned());
+    tokio::spawn(async move {
+        let Ok((_, ws)) = app2.workspace(Some(&name)) else {
+            return;
+        };
+        let outcome = async {
+            // The SDK serves the redirect and checks `state`; five minutes to finish.
+            let code =
+                tokio::time::timeout(Duration::from_secs(300), login.wait_for_redirect(&listener))
+                    .await
+                    .map_err(|_| anyhow!("the sign-in was not finished in time"))??;
+            drop(listener);
+            ws.auth.browser_finish(login, &code).await
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                // Signed in even if attaching fails; that error shows in the UI.
+                let attached = app2.sync_token(&name).await;
+                ws.set_error(attached.as_ref().err().map(|e| format!("{e:#}")));
+                ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
+                tracing::info!("{name}: signed in with the browser");
+            }
+            Err(e) => {
+                tracing::info!("{name}: browser sign-in was not completed: {e:#}");
+                ws.set_error(Some(format!("{e:#}")));
+                ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+            }
+        }
+    });
+    Ok(Json(json!({"url": url})))
+}
+
+#[derive(Deserialize)]
+struct SourceBody {
+    name: String,
+}
+
+/// Look a source's credential up again, for example after it was rotated.
+async fn source_connect(State(app): S, Json(b): Json<SourceBody>) -> Api {
+    if let Err(e) = app.connect_source(&b.name).await {
+        tracing::warn!("source {}: not ready: {e:#}", b.name);
+        return Err(anyhow!(SOURCE_FAILED).into());
+    }
     Ok(status(State(app)).await)
 }
 
@@ -464,6 +597,48 @@ async fn genie_ask(State(app): S, Json(b): Json<GenieBody>) -> Api {
 }
 
 #[derive(Deserialize)]
+struct GenieRefresh {
+    space: String,
+    conversation_id: String,
+    message_id: String,
+    attachment_id: String,
+    table: String,
+}
+
+/// Run a Genie cell's SQL again on Databricks and replace the local copy.
+/// Unlike asking again, the SQL is not rewritten.
+async fn genie_refresh(State(app): S, Json(b): Json<GenieRefresh>) -> Api {
+    let space = app
+        .cfg
+        .genie
+        .get(&b.space)
+        .with_context(|| format!("no Genie space named {:?} in the config", b.space))?;
+    let (_, ws) = app.workspace(space.workspace.as_deref())?;
+    let api = ws.auth.api()?;
+    if !sql::is_genie_table(&b.table) {
+        return Err(anyhow!("Genie answers are kept in tables named genie_...").into());
+    }
+    let result = dbx::genie_rerun(
+        &api,
+        &app.http,
+        &space.space_id,
+        &b.conversation_id,
+        &b.message_id,
+        &b.attachment_id,
+    )
+    .await?;
+    let engine = Arc::clone(&app.engine);
+    let (rows, truncated, table) = (result.rows.len(), result.truncated, b.table.clone());
+    let typed = tokio::task::spawn_blocking(move || {
+        engine.load_rows(&table, &result.columns, &result.rows)
+    })
+    .await??;
+    Ok(Json(
+        json!({"table": b.table, "rows": rows, "truncated": truncated, "typed": typed}),
+    ))
+}
+
+#[derive(Deserialize)]
 struct Where {
     catalog: Option<String>,
     schema: Option<String>,
@@ -560,11 +735,14 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/status", get(status))
         .route("/api/auth/connect", post(auth_connect))
+        .route("/api/auth/browser", post(auth_browser))
+        .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))
         .route("/api/build", post(build))
         .route("/api/ask", post(ask))
         .route("/api/genie/ask", post(genie_ask))
+        .route("/api/genie/refresh", post(genie_refresh))
         .route("/api/tree", get(tree))
         .route("/api/notebooks", get(notebooks))
         .route("/api/notebooks/{name}", get(notebook_get).put(notebook_put))

@@ -1,27 +1,38 @@
 [package]
 name = "ucnb"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/pixie79/Ucnb"
+description = "Notebook and job runner over Databricks Unity Catalog on embedded DuckDB"
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
 arrow = { version = "60", default-features = false, features = ["ipc", "prettyprint"] }
+aws-config = "1.15.0"
+aws-sdk-secretsmanager = "1.133.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-community-databricks-core = "0.2.1"
-duckdb = "1.20001.0"
+community-databricks-core = "0.2.2"
+duckdb = { version = "1.20001.0", features = ["vscalar", "vscalar-arrow"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+aws-sigv4 = { version = "1.7.1", default-features = false, features = ["sign-http", "http1"] }
+aws-credential-types = { version = "1.4.0", default-features = false }
 
 [dev-dependencies]
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
 

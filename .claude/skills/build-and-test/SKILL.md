@@ -68,6 +68,24 @@ the `offline-release` skill) and prints "skipped" otherwise.
 UCNB_BIN=target/release/ucnb node tests/e2e-uc.mjs
 ```
 
+`tests/e2e-sources.mjs` reads external sources (a token-protected API and
+a signed S3-compatible store) through the real `httpfs` extension. Same
+build needed.
+
+```zsh
+UCNB_BIN=target/release/ucnb node tests/e2e-sources.mjs
+```
+
+## 5. Dependencies
+
+```zsh
+python3 scripts/check-cooldown.py
+```
+
+```zsh
+cargo deny check
+```
+
 ## Reporting
 
 State which of the four groups ran and passed. Anything touching auth,

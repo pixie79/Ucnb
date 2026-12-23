@@ -61,6 +61,11 @@ struct GenieMeta {
     table: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation_id: Option<String>,
+    /// With `conversation_id`, identifies the SQL to run again on refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +131,11 @@ pub fn sanitize_meta(v: &Value) -> Value {
             .chain(&g.note)
             .chain(&g.fetched_at)
             .all(|s| s.len() <= MAX_PROMPT)
+        // These three go into a URL path when the answer is refreshed.
+        && [&g.conversation_id, &g.message_id, &g.attachment_id]
+            .into_iter()
+            .flatten()
+            .all(|i| crate::dbx::id(&json!(i), "id").is_ok())
     {
         out.insert("genie".into(), json!(g));
     }
@@ -356,6 +366,17 @@ mod tests {
         assert_eq!(genie("genie_ab12")["mode"], "genie");
         // A notebook cannot point a Genie cell at one of the user's own tables.
         assert!(genie("orders").get("genie").is_none());
+        let ids = |attachment: &str| {
+            sanitize_meta(
+                &json!({"genie": {"space": "s", "question": "q", "table": "genie_a",
+                "conversation_id": "c-1", "message_id": "m_1", "attachment_id": attachment}}),
+            )
+        };
+        assert_eq!(ids("01ef-ab")["genie"]["attachment_id"], "01ef-ab");
+        assert!(
+            ids("../../secrets").get("genie").is_none(),
+            "ids end up in a URL path"
+        );
     }
 
     #[test]

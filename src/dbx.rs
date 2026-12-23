@@ -109,7 +109,7 @@ pub struct GenieAnswer {
     /// The SQL Genie wrote (Databricks dialect), if it ran a query.
     pub sql: Option<String>,
     pub description: Option<String>,
-    #[serde(skip)]
+    /// With the two ids above, lets the same SQL be run again later.
     pub attachment_id: Option<String>,
 }
 
@@ -122,7 +122,7 @@ pub struct GenieResult {
 }
 
 /// Ids come back from the API and go into URL paths, so keep them plain.
-fn id(v: &Value, what: &str) -> Result<String> {
+pub(crate) fn id(v: &Value, what: &str) -> Result<String> {
     let s = v.as_str().unwrap_or_default();
     if s.is_empty()
         || !s
@@ -299,6 +299,21 @@ async fn fetch_link(
     }
 }
 
+fn attachment_path(
+    space: &str,
+    conversation: &str,
+    message: &str,
+    attachment: &str,
+    tail: &str,
+) -> Result<String> {
+    for part in [conversation, message, attachment] {
+        id(&json!(part), "Genie id")?;
+    }
+    Ok(format!(
+        "/api/2.0/genie/spaces/{space}/conversations/{conversation}/messages/{message}/attachments/{attachment}/{tail}"
+    ))
+}
+
 /// Fetch the rows behind a Genie query attachment, whether they come inline
 /// or as links to files, following every chunk.
 pub async fn genie_result(
@@ -311,12 +326,61 @@ pub async fn genie_result(
         .attachment_id
         .as_deref()
         .context("this answer has no query result")?;
-    let path = format!(
-        "/api/2.0/genie/spaces/{space}/conversations/{}/messages/{}/attachments/{attachment}/query-result",
-        answer.conversation_id, answer.message_id
-    );
+    let path = attachment_path(
+        space,
+        &answer.conversation_id,
+        &answer.message_id,
+        attachment,
+        "query-result",
+    )?;
     let res: Value = api.execute(Method::GET, &path, &[], None).await?;
-    let st = &res["statement_response"];
+    statement_rows(api, http, &res["statement_response"]).await
+}
+
+/// Run an earlier answer's SQL again on Databricks, without asking Genie
+/// to write it again, and fetch the fresh rows.
+pub async fn genie_rerun(
+    api: &ApiClient,
+    http: &reqwest::Client,
+    space: &str,
+    conversation: &str,
+    message: &str,
+    attachment: &str,
+) -> Result<GenieResult> {
+    let run = attachment_path(space, conversation, message, attachment, "execute-query")?;
+    let poll = attachment_path(space, conversation, message, attachment, "query-result")?;
+    let mut res: Value = api.json(Method::POST, &run, &json!({})).await?;
+    let deadline = Instant::now() + GENIE_TIMEOUT;
+    loop {
+        let st = &res["statement_response"];
+        match st["status"]["state"].as_str().unwrap_or("SUCCEEDED") {
+            "PENDING" | "RUNNING" if Instant::now() > deadline => {
+                bail!(
+                    "the query did not finish within {} seconds",
+                    GENIE_TIMEOUT.as_secs()
+                )
+            }
+            "PENDING" | "RUNNING" => {
+                tokio::time::sleep(GENIE_POLL).await;
+                res = api.execute(Method::GET, &poll, &[], None).await?;
+            }
+            "SUCCEEDED" => return statement_rows(api, http, st).await,
+            other => {
+                let why = st["status"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("no reason given");
+                bail!("Databricks could not run the query again ({other}): {why}");
+            }
+        }
+    }
+}
+
+/// The rows of a Statement Execution response, following every chunk.
+async fn statement_rows(
+    api: &ApiClient,
+    http: &reqwest::Client,
+    st: &Value,
+) -> Result<GenieResult> {
     let manifest = &st["manifest"];
     let format = manifest["format"]
         .as_str()

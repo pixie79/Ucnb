@@ -108,6 +108,9 @@ A single `[workspace]` block still works and is named `default`.
 | `workspaces.<name>.reattach_on_refresh` | Default `true`. The extension keeps the token a catalog was attached with, so catalogs are re-attached when the token rotates. |
 | `ai.endpoint`, `ai.workspace` | Model serving endpoint (chat) used by Ask, and the workspace that serves it. |
 | `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
+| `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
+| `network.mode`, `network.allow` | `"enforce"` limits SQL to the configured workspaces and sources plus the hosts, buckets and folders in `allow`. Default `"off"`. See "Limiting what SQL can reach". |
+| `workspaces.<name>.oauth_client_id` | OAuth client for **Sign in with browser**. Default `databricks-cli`. |
 
 A prefixed name such as `prod_main` exists only inside ucnb, so a cell
 that uses it will not run unchanged on Databricks.
@@ -127,13 +130,20 @@ SELECT 'uat', count(*) FROM uat_main.sales.orders
 
 In order of preference:
 
-1. `databricks auth login` once; ucnb picks it up and keeps it fresh.
-2. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
+1. **Sign in with browser** in the Connection dialog: opens Databricks'
+   own sign-in page in a new tab and comes back to ucnb. Nothing to
+   install. The session is kept in memory, renewed while ucnb runs, and
+   gone when it exits. It uses Databricks' `databricks-cli` OAuth client
+   and port 8020 for the redirect; set `oauth_client_id` on the workspace
+   to use your own OAuth app (it must allow `http://localhost:8020`).
+   **Not yet tried against a real workspace.**
+2. `databricks auth login` once; ucnb picks it up and keeps it fresh.
+3. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
    `DATABRICKS_CLIENT_SECRET` for a service principal (use this for jobs).
-3. The **Connection** button in the UI: paste a token (memory only, not
+4. The **Connection** button in the UI: paste a token (memory only, not
    refreshed).
-4. `--token` on the command line (visible in the process list; avoid on
-   shared machines). With several workspaces, add `--workspace <name>`.
+5. `--token` on the command line (visible in the process list; avoid on
+   shared machines). With several workspaces, add `--workspace <name>`; that run then uses only that workspace.
 
 Databricks side: external data access enabled on the metastore, and
 `EXTERNAL USE SCHEMA` plus the usual `USE CATALOG`, `USE SCHEMA` and
@@ -157,6 +167,19 @@ ucnb sql --file daily.sql --out daily.parquet
 ucnb run report.ipynb --out-dir results --param day=2026-12-23
 ```
 
+```zsh
+ucnb genie "What was total stake by sport last week?" --workspace prod
+```
+
+- `genie` asks a configured Genie space one question (one warehouse
+  query). The rows go to the terminal or `--out`; Genie's words and the
+  SQL it ran go to stderr, so the output can be piped. It only signs in:
+  no catalogs are attached, so it starts fast. `--space <name>` picks the
+  space when the workspace has more than one.
+- `--workspace <name>` (or `UCNB_WORKSPACE`; repeat it or separate names
+  with commas) limits the run to those workspaces from the config: only
+  they are signed in to and attached. Without it, every configured
+  workspace is used. It works for the notebook server too.
 - `--out` takes `.csv`, `.parquet` or `.json` and writes the whole result.
 - `run` executes SQL cells in order and stops at the first failure. Text,
   Python and Genie cells are skipped and counted.
@@ -175,7 +198,119 @@ charting, filtering and re-running cost nothing more.
 - **Run this SQL locally** tries Genie's SQL directly in DuckDB: free and
   always current, but only when DuckDB accepts the Databricks SQL and can
   read the tables.
+- **Refresh data** re-runs the same SQL on Databricks without asking
+  Genie again, so the numbers are current and the query cannot change
+  under you. It costs one warehouse query.
 - The local copy lives in memory only and is gone when ucnb exits.
+
+## External sources
+
+Reference data outside Unity Catalog: an S3 bucket, an HTTPS API, an SFTP
+drop. Name it in the config and say where its credential is kept; ucnb
+looks the credential up at start-up and gives it to DuckDB for that
+address only. SQL then just reads the address:
+
+```sql
+SELECT * FROM 's3://ref-bucket/prices/latest.parquet';
+SELECT * FROM read_json('https://api.partner.example/v1/fixtures');
+```
+
+| `secret =` | Looked up with |
+|---|---|
+| `aws-sm:<name or ARN>` or `aws-sm:<name>#<field>` | AWS Secrets Manager, using your normal AWS sign-in (profile, SSO or environment) |
+| `databricks:<workspace>/<scope>/<key>` | Databricks secrets, as the user signed in to that workspace |
+| `env:NAME` | an environment variable |
+
+- `s3`: the secret is JSON with `access_key_id` and `secret_access_key`
+  (and `session_token` if temporary). `endpoint` points at an
+  S3-compatible store.
+- `http`: the secret is a bearer token. `scope` must be `https://`.
+- `sftp`: `username` plus a `key_path`, or a secret holding the password.
+  It needs DuckDB's community `sshfs` extension, which is **not built in
+  and not tested**. FTP is not supported.
+- In job mode a source that cannot be set up stops the run. In the
+  notebook it shows as not ready, with **Look up its credential again**
+  in the connection dialog (use that after a credential is rotated).
+
+## Files inside archives
+
+Put `zip://` or `tar://` in front of an archive's address and the file
+you want after it:
+
+```sql
+SELECT * FROM read_csv('zip://s3://inbound/feeds/day.zip/prices/latest.csv');
+SELECT * FROM read_json('tar://https://api.partner.example/dump.tar.gz/events/*.json');
+SELECT * FROM 'zip:///home/me/downloads/day.zip';
+```
+
+- The last form, with no file named, lists what is inside (`name`, `size`).
+- `*` and `?` match within a folder; `**` crosses folders.
+- **Zip and plain tar are read in parts.** ucnb reads the index and then
+  only the files you asked for; the rest of the archive is not
+  downloaded. In the tests, one small file out of a 6 MB archive cost
+  64 KB (zip) and 128 KB (tar). A `.tar.gz` / `.tgz` has no index, so it
+  is read from the start, stopping early when one named file is found.
+- Archives come from a local path, `https://` or `s3://`. A remote one is
+  fetched with the credential of the `[sources]` entry that covers it;
+  S3 needs `region` set on that source. Not yet: archives on SFTP or in
+  Unity Catalog volumes, and password-protected zips.
+- Files are unpacked into a private temporary folder for that query,
+  deleted when the query ends. Nothing is cached between queries.
+- An archive address that redirects is refused; use the final address.
+  **Stop** takes effect before the next download request or file, and
+  each request times out after two minutes.
+- Guards: a member cannot be written outside that folder, and one query
+  may unpack at most 50 GB and 50,000 files. A `.tar.gz` that expands to
+  more than 50 GB while being read is refused, even if the file you want
+  is small.
+- **S3 partial reads are only tested against a stand-in**, which does not
+  check the request signature the way AWS does.
+
+## Limiting what SQL can reach
+
+Off by default. With
+
+```toml
+[network]
+mode = "enforce"
+allow = ["s3://my-uc-table-bucket/", "/home/me/data/"]
+```
+
+SQL can read only from the workspaces and sources in the config plus the
+`allow` entries, and from then on:
+
+- any other host or bucket is refused before a request is made, including
+  an address built from data;
+- local files cannot be read or written, except folders in `allow`;
+- `COPY ... TO` works only for the file given to `--out` (or the folder
+  given to `--out-dir`);
+- extensions cannot be installed, and none of this can be switched back
+  from SQL.
+
+Things to know:
+
+- Rules are per host or per bucket. DuckDB compares addresses as text, so
+  a rule for one folder of a host could be stepped around; ucnb therefore
+  only accepts whole hosts and buckets.
+- **The storage buckets behind your Unity Catalog tables must be listed in
+  `allow`.** Whether Delta table reads obey the list at all is **not yet
+  verified**: test on a real workspace before relying on it.
+- Ask, Genie, notebook import/export and secret lookups are made by ucnb
+  itself, not by SQL, and only ever go to the configured workspaces and
+  AWS.
+- If the list cannot be switched on, ucnb stops rather than run without it.
+
+## Built-in functions
+
+Rust functions compiled into the binary and callable from SQL. They are
+listed in the Data panel; **+** inserts one into the selected cell.
+
+| Function | Returns |
+|---|---|
+| `odds_to_decimal(text)` | decimal odds from `5/2`, `+250`, `-200`, `evens` or `3.5`; NULL when it cannot be read |
+
+These exist only in ucnb: a query that uses one will not run on
+Databricks. Add one in `src/udf.rs`.
 
 ## Security model
 
@@ -190,7 +325,10 @@ ucnb is a local web server that can run SQL with your credentials, so:
   from it, chart and Genie settings are re-validated);
 - Ask sends table and column names to the model, never rows;
 - Genie result files are fetched from cloud storage without the
-  Databricks token.
+  Databricks token;
+- a source's credential is read from its secret store at run time, kept
+  in memory, limited to that source's address, and never sent to the
+  browser, written to a notebook or shown in an error.
 
 ## Building
 
@@ -246,14 +384,40 @@ UCNB_BIN=target/debug/ucnb node tests/e2e-genie.mjs
 UCNB_BIN=target/release/ucnb node tests/e2e-uc.mjs
 ```
 
+```zsh
+UCNB_BIN=target/release/ucnb node tests/e2e-sources.mjs
+```
+
 `e2e-uc` drives two stand-in workspaces through the real `unity_catalog`
-extension and needs a build with embedded extensions.
+extension, and `e2e-sources` reads a token-protected API and a signed
+S3-compatible store through the real `httpfs` extension. Both need a
+build with embedded extensions.
 
 The UI is plain HTML and JS in `ui/`, compiled into the binary. Vendored
 in `ui/vendor/`: Vega, Vega-Lite, Vega-Embed and Apache Arrow JS
 (BSD-3-Clause / Apache-2.0) and CodeMirror 5 (MIT).
 
+## Dependencies
+
+`Cargo.lock` only names crate versions that have been public for at least
+48 hours, and never a yanked one. CI enforces both, plus advisories and
+licences. After changing a dependency:
+
+```zsh
+python3 scripts/check-cooldown.py
+```
+
+```zsh
+cargo deny check
+```
+
+The rules and the exception process are in `AGENTS.md`.
+
 ## Not yet
 
-External sources and secrets, Python cells, SQL autocomplete, rendered
+Python cells, SQL autocomplete, rendered
 markdown, results saved inside the notebook. See PLAN.md section 4.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

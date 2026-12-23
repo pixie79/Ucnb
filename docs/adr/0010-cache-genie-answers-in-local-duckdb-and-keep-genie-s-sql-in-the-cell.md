@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-A Genie cell asks a Databricks Genie space, then copies the result into a local in-memory table. The cell keeps Genie's SQL, the question and an 'as of' time. Further charting and filtering use the local copy.
+A Genie cell asks a Databricks Genie space, then copies the result into a local in-memory table. The cell keeps Genie's SQL, the question, an 'as of' time and the ids of the answer. Further charting and filtering use the local copy; Refresh data re-runs the same SQL on Databricks without asking Genie again.
 
 ## Context
 
@@ -52,7 +52,7 @@ Option 1, with the snapshot made explicit in the UI and the SQL kept so it can b
 **Description:** Conversation API to ask and poll; result fetched inline or from result links; loaded as a typed local table.
 
 **Consequences:**
-- Pros: one warehouse query per question; follow-ups stay in the conversation; Genie's SQL can be tried locally for a free, current result when the tables allow.
+- Pros: one warehouse query per question; follow-ups stay in the conversation; a refresh re-executes the stored answer, so the SQL cannot change between runs; Genie's SQL can also be tried locally for a free, current result when the tables allow.
 - Cons: the cache is a snapshot outside Unity Catalog control, so it is memory-only and dies with the process; not yet run against a real space.
 
 ### Option 2: Always go back to Databricks

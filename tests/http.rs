@@ -517,6 +517,7 @@ async fn mock_genie() -> (String, Arc<Mutex<Vec<String>>>) {
             .unwrap_or("none");
         seen.lock().unwrap().push(format!("{what} [{auth}]"));
     };
+    let s7 = seen.clone();
     let (s1, s2, s3, s4, s5, s6) = (
         seen.clone(),
         seen.clone(),
@@ -571,6 +572,14 @@ async fn mock_genie() -> (String, Arc<Mutex<Vec<String>>>) {
                     "result": {"external_links": [{"external_link": link}]}}})
             })
         }))
+        .route(
+            "/api/2.0/genie/spaces/sp1/conversations/c1/messages/{m}/attachments/{a}/execute-query",
+            post(move |Path((m, a)): Path<(String, String)>, h: HeaderMap| async move {
+                note(&s7, format!("rerun {m}/{a}"), &h);
+                // The warehouse is still working; the caller must poll.
+                Json(json!({"statement_response": {"status": {"state": "RUNNING"}}}))
+            }),
+        )
         .route("/api/2.0/sql/statements/s1/result/chunks/1", get(move |h: HeaderMap| async move {
             note(&s5, "chunk 1".into(), &h);
             Json(json!({"data_array": [["tennis", null, "2026-12-02"]]}))
@@ -586,6 +595,7 @@ async fn mock_genie() -> (String, Arc<Mutex<Vec<String>>>) {
 #[tokio::test]
 async fn genie_answers_are_cached_as_typed_local_tables() {
     let (host, seen) = mock_genie().await;
+    let log = Arc::clone(&seen);
     let app = app(&format!(
         "[workspace]\nhost = '{host}'\ncatalogs = ['main']\nprefix = 'uc_'\n[genie.sales]\nspace_id = 'sp1'"
     ));
@@ -660,6 +670,39 @@ async fn genie_answers_are_cached_as_typed_local_tables() {
             .filter(|s| !s.starts_with("file"))
             .all(|s| s.ends_with("[Bearer dbx-token]"))
     );
+
+    // Refresh runs the same SQL again on Databricks: no new question, the
+    // local table is replaced, and a query still running is waited for.
+    let refresh = |attachment: &str| {
+        Call::new("POST", "/api/genie/refresh").body(json!({"space": "sales", "table": "genie_t1",
+            "conversation_id": "c1", "message_id": "m1", "attachment_id": attachment}))
+    };
+    let asked_before = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("start") || s.starts_with("follow-up"))
+        .count();
+    let (s, r) = refresh("a1").send(&app).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        (&r["table"], &r["rows"], &r["typed"]),
+        (&json!("genie_t1"), &json!(2), &json!(true))
+    );
+    let now = log.lock().unwrap().clone();
+    assert!(
+        now.contains(&"rerun m1/a1 [Bearer dbx-token]".to_owned()),
+        "{now:?}"
+    );
+    assert_eq!(
+        now.iter()
+            .filter(|s| s.starts_with("start") || s.starts_with("follow-up"))
+            .count(),
+        asked_before
+    );
+    // Ids come from a notebook file and go into a URL path.
+    let (s, _) = refresh("../../../secrets").send(&app).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // Failures and bad input are reported, not swallowed.
     let (s, a) = ask("please fail", "genie_t3", Value::Null).send(&app).await;
