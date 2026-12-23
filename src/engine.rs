@@ -50,6 +50,21 @@ pub struct Engine {
     vars: Mutex<Vec<(String, String)>>,
     /// Extensions carried in the binary; these are never downloaded.
     embedded: Vec<&'static str>,
+    /// Set once the network allowlist is on.
+    enforced: std::sync::atomic::AtomicBool,
+    /// What ucnb itself may fetch from when the allowlist is on.
+    allowed: Mutex<Option<Vec<String>>>,
+    /// Private folder that members of archives are unpacked into.
+    archives: std::path::PathBuf,
+    /// Source credentials for ucnb's own partial downloads, by scope.
+    fetchers: Mutex<Vec<(String, crate::archive::Cred)>>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Unpacked data does not outlive the process.
+        std::fs::remove_dir_all(&self.archives).ok();
+    }
 }
 
 /// Forgets a running query when it ends, however it ends.
@@ -66,11 +81,30 @@ impl Drop for Registered<'_> {
 impl Engine {
     pub fn open(max_rows: usize) -> Result<Self> {
         let root = Connection::open_in_memory()?;
+        // ucnb only ever makes temporary secrets; nothing is read from or
+        // written to DuckDB's on-disk secret store.
+        root.execute_batch("SET allow_persistent_secrets = false;")?;
         let embedded = crate::extensions::install(&root)?;
         crate::udf::register(&root)?;
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| anyhow!("no OS randomness: {e}"))?;
+        let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let archives = std::env::temp_dir().join(format!("ucnb-{name}"));
+        std::fs::create_dir_all(&archives)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&archives, std::fs::Permissions::from_mode(0o700))?;
+        }
+        // A real path, so it matches what DuckDB resolves when the allowlist is on.
+        let archives = archives.canonicalize()?;
         Ok(Self {
             root: Mutex::new(root),
             embedded,
+            enforced: std::sync::atomic::AtomicBool::new(false),
+            allowed: Mutex::default(),
+            archives,
+            fetchers: Mutex::default(),
             max_rows,
             running: Mutex::default(),
             vars: Mutex::default(),
@@ -157,7 +191,24 @@ impl Engine {
 
     /// Run every statement in `text`; return the last one's rows. A query
     /// given an `id` can be stopped with [`Engine::cancel`].
+    /// Fetch the members of archives that `text` names and point the SQL
+    /// at the local copies.
+    fn with_archives(&self, text: &str) -> Result<String> {
+        crate::archive::rewrite(text, |spec| {
+            let poisoned = |_| anyhow!("engine lock poisoned");
+            let sources = self.fetchers.lock().map_err(poisoned)?.clone();
+            let allowed = self
+                .allowed
+                .lock()
+                .map_err(|_| anyhow!("engine lock poisoned"))?
+                .clone();
+            crate::archive::fetch(spec, &self.archives, &sources, allowed.as_deref())
+                .with_context(|| format!("archive {}", spec.archive))
+        })
+    }
+
     pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
+        let text = &self.with_archives(text)?;
         let started = Instant::now();
         let conn = self.conn()?;
         if let Some(id) = id {
@@ -217,6 +268,7 @@ impl Engine {
             Some("json") => "JSON",
             _ => bail!("output file must end in .csv, .parquet or .json"),
         };
+        let text = &self.with_archives(text)?;
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;
         let last = self.lead_in(&conn, text, read_only)?;
@@ -294,6 +346,55 @@ impl Engine {
     /// Point DuckDB at one workspace's Unity Catalog with `token`. `first`
     /// also loads the extensions and attaches the catalogs. Errors never
     /// contain the token.
+    /// How to make an extension available: from the binary, or by download
+    /// while that is still allowed.
+    fn load_sql(&self, ext: &str) -> String {
+        let enforced = self.enforced.load(std::sync::atomic::Ordering::Relaxed);
+        match (self.embedded.contains(&ext) || enforced, ext) {
+            (true, _) => format!("LOAD {ext};\n"),
+            // sshfs is a community extension, so it has its own repository.
+            (false, "sshfs") => "INSTALL sshfs FROM community; LOAD sshfs;\n".to_owned(),
+            (false, _) => format!("INSTALL {ext}; LOAD {ext};\n"),
+        }
+    }
+
+    /// From here on SQL can reach only `dirs` (hosts, buckets, folders) and
+    /// `files`, and cannot install extensions. DuckDB does not let this be
+    /// undone, so everything that will be needed is loaded first.
+    pub fn enforce(&self, extensions: &[String], dirs: &[String], files: &[String]) -> Result<()> {
+        let list = |items: &[String]| {
+            items
+                .iter()
+                .map(|i| sql::quote_lit(i))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut dirs = dirs.to_vec();
+        dirs.push(format!(
+            "{}{}",
+            self.archives.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        let dirs = &dirs[..];
+        let mut batch: String = extensions.iter().map(|e| self.load_sql(e)).collect();
+        batch.push_str(&format!(
+            "SET allowed_directories = [{}];\nSET allowed_paths = [{}];\nSET enable_external_access = false;\n",
+            list(dirs),
+            list(files)
+        ));
+        self.conn()?
+            .execute_batch(&batch)
+            .context("could not switch on the network allowlist")?;
+        // ucnb's own downloads obey the same list, minus its private folder.
+        *self
+            .allowed
+            .lock()
+            .map_err(|_| anyhow!("engine lock poisoned"))? = Some(dirs[..dirs.len() - 1].to_vec());
+        self.enforced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn apply_token(&self, name: &str, ws: &Workspace, token: &str, first: bool) -> Result<()> {
         let mut batch = String::new();
         if first {
@@ -306,10 +407,7 @@ impl Engine {
                 .chain(["unity_catalog"])
                 .chain(ws.extensions.iter().map(String::as_str))
             {
-                match self.embedded.contains(&ext) {
-                    true => batch.push_str(&format!("LOAD {ext};\n")),
-                    false => batch.push_str(&format!("INSTALL {ext}; LOAD {ext};\n")),
-                }
+                batch.push_str(&self.load_sql(ext));
             }
         }
         batch.push_str(&sql::secret_sql(name, ws, token));
@@ -328,13 +426,15 @@ impl Engine {
 
     /// Give DuckDB an external source's credential. Errors never contain it.
     pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
-        let ext = prepared.extension;
-        let load = match (self.embedded.contains(&ext), ext) {
-            (true, _) => format!("LOAD {ext};\n"),
-            // sshfs is a community extension, so it has its own repository.
-            (false, "sshfs") => "INSTALL sshfs FROM community; LOAD sshfs;\n".to_owned(),
-            (false, _) => format!("INSTALL {ext}; LOAD {ext};\n"),
-        };
+        let load = self.load_sql(prepared.extension);
+        if let Some(cred) = &prepared.fetch {
+            let mut all = self
+                .fetchers
+                .lock()
+                .map_err(|_| anyhow!("engine lock poisoned"))?;
+            all.retain(|(scope, _)| *scope != prepared.scope);
+            all.push((prepared.scope.clone(), cred.clone()));
+        }
         self.conn()?
             .execute_batch(&format!("{load}{}", prepared.sql))
             .map_err(|e| {

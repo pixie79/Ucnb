@@ -17,7 +17,9 @@ The rules are in `AGENTS.md` under "Dependencies"; the reasons are in
    python3 scripts/check-cooldown.py
    ```
 
-3. If a version is too new, pin back and check again. Crates that depend
+3. If a version is too new, pin back and check again. `cargo add` writes
+   the newest version into `Cargo.toml` as the minimum; lower it there
+   first or the pin cannot go below it. Crates that depend
    on each other can need more than one round:
 
    ```zsh

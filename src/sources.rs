@@ -154,6 +154,10 @@ pub struct Prepared {
     pub sql: String,
     /// Values that must never appear in an error message or a log.
     pub sensitive: Vec<String>,
+    /// The address prefix the credential is for.
+    pub scope: String,
+    /// The same credential for ucnb's own partial downloads of archives.
+    pub fetch: Option<crate::archive::Cred>,
 }
 
 /// The statement that hands DuckDB a source's credential, limited to the
@@ -161,6 +165,7 @@ pub struct Prepared {
 pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepared> {
     let mut parts: Vec<String> = Vec::new();
     let mut sensitive = Vec::new();
+    let mut fetch = None;
     let needs_secret = || secret.with_context(|| format!("source {name} needs a secret"));
     let extension = match src.kind {
         SourceKind::S3 => {
@@ -172,6 +177,13 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
                 quote_lit(&keys.access_key_id),
                 quote_lit(&keys.secret_access_key)
             ));
+            fetch = Some(crate::archive::Cred::S3 {
+                key: keys.access_key_id.clone(),
+                secret: keys.secret_access_key.clone(),
+                token: keys.session_token.clone(),
+                region: src.region.clone(),
+                endpoint: src.endpoint.clone(),
+            });
             sensitive.push(keys.secret_access_key);
             if let Some(token) = keys.session_token {
                 parts.push(format!("SESSION_TOKEN {}", quote_lit(&token)));
@@ -196,6 +208,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
         SourceKind::Http => {
             let token = needs_secret()?.trim().to_owned();
             parts.push(format!("TYPE http, BEARER_TOKEN {}", quote_lit(&token)));
+            fetch = Some(crate::archive::Cred::Bearer(token.clone()));
             sensitive.push(token);
             "httpfs"
         }
@@ -233,6 +246,8 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             parts.join(", ")
         ),
         sensitive,
+        scope: src.scope.clone(),
+        fetch,
     })
 }
 

@@ -24,7 +24,7 @@ Queries run in an embedded DuckDB on your machine, so reads cost no DBUs.
   automatically.
 
 See [PLAN.md](PLAN.md) for the build phases and test plan,
-[docs/adr](docs/adr/0015-we-are-considering-an-outbound-allowlist-for-hosts-that-sql-can-reach.md) for the design decisions, and
+[docs/adr](docs/adr/README.md) for the design decisions, and
 [AGENTS.md](AGENTS.md) for how to work on the code.
 
 ## Status
@@ -109,6 +109,8 @@ A single `[workspace]` block still works and is named `default`.
 | `ai.endpoint`, `ai.workspace` | Model serving endpoint (chat) used by Ask, and the workspace that serves it. |
 | `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
 | `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
+| `network.mode`, `network.allow` | `"enforce"` limits SQL to the configured workspaces and sources plus the hosts, buckets and folders in `allow`. Default `"off"`. See "Limiting what SQL can reach". |
+| `workspaces.<name>.oauth_client_id` | OAuth client for **Sign in with browser**. Default `databricks-cli`. |
 
 A prefixed name such as `prod_main` exists only inside ucnb, so a cell
 that uses it will not run unchanged on Databricks.
@@ -136,11 +138,11 @@ In order of preference:
    to use your own OAuth app (it must allow `http://localhost:8020`).
    **Not yet tried against a real workspace.**
 2. `databricks auth login` once; ucnb picks it up and keeps it fresh.
-2. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
+3. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
    `DATABRICKS_CLIENT_SECRET` for a service principal (use this for jobs).
-3. The **Connection** button in the UI: paste a token (memory only, not
+4. The **Connection** button in the UI: paste a token (memory only, not
    refreshed).
-4. `--token` on the command line (visible in the process list; avoid on
+5. `--token` on the command line (visible in the process list; avoid on
    shared machines). With several workspaces, add `--workspace <name>`; that run then uses only that workspace.
 
 Databricks side: external data access enabled on the metastore, and
@@ -229,7 +231,70 @@ SELECT * FROM read_json('https://api.partner.example/v1/fixtures');
 - In job mode a source that cannot be set up stops the run. In the
   notebook it shows as not ready, with **Look up its credential again**
   in the connection dialog (use that after a credential is rotated).
-- There is **no limit yet on which hosts SQL can reach**; see "Not yet".
+
+## Files inside archives
+
+Put `zip://` or `tar://` in front of an archive's address and the file
+you want after it:
+
+```sql
+SELECT * FROM read_csv('zip://s3://inbound/feeds/day.zip/prices/latest.csv');
+SELECT * FROM read_json('tar://https://api.partner.example/dump.tar.gz/events/*.json');
+SELECT * FROM 'zip:///home/me/downloads/day.zip';
+```
+
+- The last form, with no file named, lists what is inside (`name`, `size`).
+- `*` and `?` match within a folder; `**` crosses folders.
+- **Zip and plain tar are read in parts.** ucnb reads the index and then
+  only the files you asked for; the rest of the archive is not
+  downloaded. In the tests, one small file out of a 6 MB archive cost
+  64 KB (zip) and 128 KB (tar). A `.tar.gz` / `.tgz` has no index, so it
+  is read from the start, stopping early when one named file is found.
+- Archives come from a local path, `https://` or `s3://`. A remote one is
+  fetched with the credential of the `[sources]` entry that covers it;
+  S3 needs `region` set on that source. Not yet: archives on SFTP or in
+  Unity Catalog volumes, and password-protected zips.
+- Files are unpacked into a private temporary folder that is deleted
+  when ucnb exits. Each query fetches again; nothing is cached between
+  queries.
+- Guards: a member cannot be written outside that folder, and one query
+  may unpack at most 50 GB and 50,000 files.
+- **S3 partial reads are only tested against a stand-in**, which does not
+  check the request signature the way AWS does.
+
+## Limiting what SQL can reach
+
+Off by default. With
+
+```toml
+[network]
+mode = "enforce"
+allow = ["s3://my-uc-table-bucket/", "/home/me/data/"]
+```
+
+SQL can read only from the workspaces and sources in the config plus the
+`allow` entries, and from then on:
+
+- any other host or bucket is refused before a request is made, including
+  an address built from data;
+- local files cannot be read or written, except folders in `allow`;
+- `COPY ... TO` works only for the file given to `--out` (or the folder
+  given to `--out-dir`);
+- extensions cannot be installed, and none of this can be switched back
+  from SQL.
+
+Things to know:
+
+- Rules are per host or per bucket. DuckDB compares addresses as text, so
+  a rule for one folder of a host could be stepped around; ucnb therefore
+  only accepts whole hosts and buckets.
+- **The storage buckets behind your Unity Catalog tables must be listed in
+  `allow`.** Whether Delta table reads obey the list at all is **not yet
+  verified**: test on a real workspace before relying on it.
+- Ask, Genie, notebook import/export and secret lookups are made by ucnb
+  itself, not by SQL, and only ever go to the configured workspaces and
+  AWS.
+- If the list cannot be switched on, ucnb stops rather than run without it.
 
 ## Built-in functions
 
@@ -346,8 +411,7 @@ The rules and the exception process are in `AGENTS.md`.
 
 ## Not yet
 
-An allowlist of hosts SQL may reach (planned in
-[ADR-0015](docs/adr/0015-we-are-considering-an-outbound-allowlist-for-hosts-that-sql-can-reach.md)), Python cells, SQL autocomplete, rendered
+Python cells, SQL autocomplete, rendered
 markdown, results saved inside the notebook. See PLAN.md section 4.
 
 ## Licence

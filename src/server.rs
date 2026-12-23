@@ -350,6 +350,7 @@ async fn status(State(app): S) -> Json<Value> {
         "max_rows": app.cfg.server.max_rows,
         "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
+        "network": json!({"mode": app.cfg.network.mode, "allowed": app.cfg.allowed()}),
         // Never the credential or where it is kept: only what and whether.
         "sources": app.sources.iter().map(|(name, src)| json!({
             "name": name,

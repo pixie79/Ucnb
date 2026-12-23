@@ -103,7 +103,8 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 13d | **`ucnb genie "question"`** on the command line; **`--workspace` / `UCNB_WORKSPACE`** limits any run to named workspaces | Built (v0.4); Genie against a mock only |
 | 13e | **Sign in with browser** from the UI (OAuth authorisation code with PKCE, in-memory session, renewed) | Built (v0.4) against a stand-in; **not against a real workspace**. Candidate to move into the community SDK |
 | 13b | **Dependency rules**: 48-hour cool-down, no yanked crates, advisories, licences; MIT licence | Built (v0.4); the CI job itself has not run yet |
-| 13c | **Outbound host allowlist** | Plan for review: ADR-0015. Not built |
+| 13c | **Network allowlist** (`[network] mode = "enforce"`): SQL limited to configured hosts, buckets and folders using DuckDB's own switch | Built (v0.4), off by default. Verified with the real `httpfs` against stand-ins. **Not verified**: Delta table reads through Unity Catalog |
+| 13f | **Archives**: `zip://` and `tar://` with partial downloads over HTTPS and S3 | Built (v0.4). Verified against stand-ins; **S3 request signing not checked by real AWS** |
 | 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |
 | 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), DataFusion spike | Later |
 | 16 | Autocomplete, markdown rendering, saved outputs | Later |
@@ -131,6 +132,9 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | Genie (mock) | Ask, poll to completion, follow-up in the same conversation, inline and external-link results, typed local table, failure and timeout surfaced, token never sent to an external link |
 | Sources and secrets | Secret references parse strictly; config rejects plain-text secrets, clear-text HTTP and unknown workspaces; each kind becomes a scoped secret; AWS Secrets Manager (signed request) and Databricks secrets against stand-ins; status never returns a credential or its location |
 | Real `httpfs`, stand-in API and S3 (`e2e-sources`) | Bearer token and signed S3 requests reach only their own source; nothing is sent outside a source's scope; a missing secret stops a job; no credential in any output |
+| Network allowlist (`e2e-sources`) | Allowed sources still read; another host, a URL built from data, another bucket, a local file, a local write, an extension download and switching it off are all refused with no request sent; the `--out` file is still written |
+| Archives | Address parsing, globs, zip / tar / tar.gz listing and unpacking, a member that tries to leave its folder, SQL rewriting that ignores comments and names; end to end: one file from a zip over HTTPS and from a tar on S3 downloads a fraction of the archive, with the source's credential |
+| Browser sign-in | PKCE request, wrong `state` refused, code exchange, renewal, no token in status |
 | Rust functions | Odds parsing; callable from SQL, NULL in and out |
 | Dependencies | Cool-down script self-test; lockfile passes cool-down and yanked checks; `cargo deny` |
 | Extensions | Embedded files unpack into DuckDB's layout, wrong versions are refused, a damaged file is repaired |
@@ -206,9 +210,10 @@ Run in this order; the first two decide a config default.
   Job-mode file output is not capped.
 - Job mode runs SQL cells only; Python and other cells are skipped and
   counted in the summary.
+- Archive members are fetched again by every query that names them.
 - External sources are set up once at start-up; a rotated credential
   needs "Look up its credential again" or a restart. There is no limit
-  yet on which hosts SQL can reach (ADR-0015).
+  on which hosts SQL can reach unless `[network] mode = "enforce"` is set.
 - A Genie answer is a snapshot with an "as of" time. "Refresh data"
   re-runs the same SQL on Databricks; "Ask again" re-asks
   Genie (one warehouse query each). Running Genie's SQL locally is free but only

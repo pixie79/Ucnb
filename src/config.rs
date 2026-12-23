@@ -51,6 +51,14 @@ prefix = "prod_"
 # scope = "https://api.partner.example/"
 # secret = "databricks:prod/etl/partner-token"
 
+# Limit what SQL can reach. With "enforce", SQL can only read from the
+# workspaces and sources in this file plus the entries in `allow`, cannot
+# read or write local files outside `allow`, and cannot install extensions.
+# The storage buckets behind your Unity Catalog tables must be listed.
+# [network]
+# mode = "enforce"
+# allow = ["s3://my-uc-table-bucket/", "/home/me/data/"]
+
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
 # space_id = "<genie-space-id>"
@@ -75,6 +83,44 @@ pub struct Config {
     /// Data outside Unity Catalog, by a short name of your choosing.
     #[serde(default)]
     pub sources: BTreeMap<String, Source>,
+    /// Which hosts and folders SQL may reach.
+    #[serde(default)]
+    pub network: Network,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    #[serde(default)]
+    pub mode: NetworkMode,
+    /// Extra places SQL may read: `s3://bucket/`, `https://host/` or an
+    /// absolute folder. Workspaces and sources are allowed automatically.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// SQL can reach any address and any local file.
+    #[default]
+    Off,
+    /// SQL can reach only the allowed hosts, buckets and folders.
+    Enforce,
+}
+
+/// `scheme://host/` of a URL: the finest rule DuckDB applies reliably
+/// (it matches a path as text, so `/ok/../other` passes an `/ok/` rule).
+fn host_level(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next()?;
+    let ok = !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric())
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+    ok.then(|| format!("{scheme}://{host}/"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
@@ -201,6 +247,20 @@ fn is_ident(s: &str) -> bool {
 }
 
 impl Config {
+    /// Every place SQL may reach when the allowlist is enforced.
+    pub fn allowed(&self) -> Vec<String> {
+        let hosts = self.workspaces.values().map(|w| w.host.as_str());
+        let scopes = self.sources.values().map(|s| s.scope.as_str());
+        let mut all: Vec<String> = hosts
+            .chain(scopes)
+            .filter_map(host_level)
+            .chain(self.network.allow.iter().cloned())
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg: Config = toml::from_str(text).context("config file is not valid")?;
         if cfg.server.max_rows == 0 {
@@ -329,6 +389,22 @@ impl Config {
                 bail!("sources.{name} needs a username");
             }
         }
+        for entry in &mut cfg.network.allow {
+            let folder = Path::new(entry.as_str()).is_absolute();
+            let whole_host = host_level(entry)
+                .filter(|h| h.trim_end_matches('/') == entry.trim_end_matches('/'));
+            match (folder, whole_host) {
+                (true, _) => {
+                    if !entry.ends_with(std::path::MAIN_SEPARATOR) {
+                        entry.push(std::path::MAIN_SEPARATOR);
+                    }
+                }
+                (false, Some(h)) => *entry = h,
+                (false, None) => bail!(
+                    "network.allow entry {entry:?} must be a whole host or bucket (s3://bucket/, https://host/) or an absolute folder"
+                ),
+            }
+        }
         if let Some(ai) = &mut cfg.ai {
             if !is_name(&ai.endpoint) {
                 bail!("ai.endpoint must be a serving endpoint name");
@@ -421,6 +497,39 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.ai.unwrap().workspace.as_deref(), Some("uat"));
+    }
+
+    #[test]
+    fn allowlist_is_built_per_host_and_bucket() {
+        let c = Config::parse(
+            "[workspaces.prod]\nhost='https://p.test'\ncatalogs=['sales']\n\
+             [sources.ref]\nkind='s3'\nscope='s3://ref-bucket/prices/2026/'\nsecret='env:K'\n\
+             [sources.api]\nkind='http'\nscope='https://api.x.test/v1/'\nsecret='env:K'\n\
+             [network]\nmode='enforce'\nallow=['s3://tables', 'https://api.x.test/', '/data/in']",
+        )
+        .unwrap();
+        assert_eq!(c.network.mode, NetworkMode::Enforce);
+        assert_eq!(
+            c.allowed(),
+            [
+                "/data/in/",
+                "https://api.x.test/",
+                "https://p.test/",
+                "s3://ref-bucket/",
+                "s3://tables/"
+            ]
+        );
+        assert_eq!(Config::parse("").unwrap().network.mode, NetworkMode::Off);
+        for bad in [
+            "s3://bucket/some/path/",
+            "relative/dir",
+            "https://",
+            "s3://b'x/",
+            "*",
+        ] {
+            let text = format!("[network]\nallow=[\"{bad}\"]");
+            assert!(Config::parse(&text).is_err(), "should reject: {bad}");
+        }
     }
 
     #[test]

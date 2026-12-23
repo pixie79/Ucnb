@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
-use ucnb::config::{self, Config, Genie};
+use ucnb::config::{self, Config, Genie, NetworkMode, SourceKind};
 use ucnb::dbx;
 use ucnb::job;
 use ucnb::server::{self, App};
@@ -195,6 +195,45 @@ async fn main() -> Result<()> {
             Err(e) if job => return Err(e.context(format!("source {name} is not ready"))),
             Err(e) => tracing::warn!("source {name}: not ready: {e:#}"),
         }
+    }
+
+    if app.cfg.network.mode == NetworkMode::Enforce && genie.is_none() {
+        let mut dirs = app.cfg.allowed();
+        let mut files = Vec::new();
+        // A job may write where it was told to, and nowhere else.
+        match &args.command {
+            Some(Command::Sql { out: Some(out), .. }) => files.push(out.display().to_string()),
+            Some(Command::Run {
+                out_dir: Some(dir), ..
+            }) => {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+                dirs.push(format!(
+                    "{}{}",
+                    dir.canonicalize()?.display(),
+                    std::path::MAIN_SEPARATOR
+                ));
+            }
+            _ => {}
+        }
+        let mut extensions: Vec<String> = ["httpfs", "delta", "unity_catalog"]
+            .map(String::from)
+            .into();
+        extensions.extend(
+            app.cfg
+                .workspaces
+                .values()
+                .flat_map(|w| w.extensions.iter().cloned()),
+        );
+        if app.cfg.sources.values().any(|s| s.kind == SourceKind::Sftp) {
+            extensions.push("sshfs".into());
+        }
+        if app.cfg.workspaces.is_empty() {
+            extensions.retain(|e| e == "httpfs" || e == "sshfs");
+        }
+        // Fail closed: never run with the allowlist asked for but not on.
+        app.engine.enforce(&extensions, &dirs, &files)?;
+        tracing::info!("network allowlist on: SQL can reach {}", dirs.join(", "));
     }
 
     let Some(listener) = listener else {

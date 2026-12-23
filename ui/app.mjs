@@ -695,6 +695,7 @@ function connectionDialog() {
   dialog('Connection', (body, close) => {
     const line = (k, v) => h('div', {}, h('b', {}, `${k}: `), v);
     put(body, line('Writes', s.read_only ? 'Off (read-only)' : 'Allowed in SQL cells'));
+    if (s.network.mode === 'enforce') put(body, line('SQL can reach only', s.network.allowed.join(', ') || 'nothing'));
     for (const src of s.sources) {
       put(body, h('fieldset', {},
         h('legend', {}, `Source: ${src.name} ${src.ready ? '✓' : '✕'}`),

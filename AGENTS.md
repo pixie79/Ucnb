@@ -18,6 +18,8 @@ this way.
 | `src/ipynb.rs` | `.ipynb` read/write; validation of cell settings |
 | `src/dbx.rs` | Databricks REST: notebooks, Ask, Genie |
 | `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
+| `src/archive.rs` | `zip://` and `tar://`: partial downloads, safe unpacking, SQL rewriting |
+| `src/oauth.rs` | Browser sign-in (authorisation code with PKCE) |
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
@@ -55,6 +57,14 @@ a new ADR.
    `scope`. Config holds where the credential is kept, never the value;
    `/api/status` returns neither. Errors pass through the source's
    `sensitive` list before they are shown.
+9. With `network.mode = "enforce"`, start-up fails if the allowlist cannot
+   be switched on. Allow rules are whole hosts, buckets or absolute
+   folders only. Anything ucnb fetches itself for SQL (archives) checks
+   the same list in Rust.
+10. A member of an archive is only ever written under the engine's
+    private folder: names go through `archive::safe`, sizes are counted
+    as written, and a credential is only used for an archive inside its
+    source's scope.
 
 ## Dependencies
 
@@ -89,6 +99,11 @@ Checked in CI (`supply-chain` job) and by `scripts/check-cooldown.py`.
 - `element.append(cond && node)` prints "false": always use `put()`.
 - A test that runs ucnb against stand-in servers in the same Node process
   must not use `spawnSync`: it stops the stand-ins answering.
+- After `enable_external_access = false`, an extension that is already
+  loaded can be loaded again, but a first `LOAD` or any `INSTALL` fails:
+  `Engine::enforce` loads everything first.
+- `cargo add` writes the newest version as the minimum, which `--pin`
+  cannot go below: lower the version in `Cargo.toml` by hand first.
 - DuckDB's `allowed_directories` matches a URL as text, so
   `https://host/ok/../other` passes a `https://host/ok/` rule. Only trust
   it per host or per bucket.
