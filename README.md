@@ -407,6 +407,8 @@ display(top.orderBy(F.col("total").desc()))
 - A DataFrame shown as a cell's result or with `display()` is cut to
   `max_rows`. `collect()`, `toPandas()` and `ucnb.table()` refuse a
   result larger than `max_rows` instead of cutting it.
+- Give a temp view a name of its own. One that shares a table's name
+  breaks queries that name that table in full (a SQLFrame limit).
 - It adds the `sqlframe` package to the Python environment, from your
   package index, the first time it is used.
 - The first run builds a Python environment with uv (it needs your

@@ -182,6 +182,16 @@ class _Session(DuckDBSession):
     def _last_result(self, value):
         pass
 
+    @classmethod
+    def _to_row(cls, columns, values):
+        # As PySpark does: a DECIMAL stays a Decimal. SQLFrame's own row builder makes it a
+        # float, which is no way to hand back money.
+        from sqlframe.base.types import Row
+
+        row = Row(*[cls._to_value(value) for value in values])
+        row.__fields__ = columns
+        return row
+
     def sql(self, sqlQuery, *args, **kwargs):
         # SQLFrame expands `*` and checks names against the columns it remembers, so
         # describe the tables this query names again first: one may have been replaced.

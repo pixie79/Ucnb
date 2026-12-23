@@ -722,6 +722,10 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("spark.sql('SELECT sum(v) AS total FROM (VALUES (9007199254740992), (1)) t(v)').collect()[0][0]")
         .await;
     assert_eq!(exact["text"], "9007199254740993", "{exact}");
+    let cents = s
+        .run("spark.sql('SELECT CAST(9007199254740992.01 AS DECIMAL(20, 2)) + 1 AS amount').collect()[0][0]")
+        .await;
+    assert_eq!(cents["text"], "Decimal('9007199254740993.01')", "{cents}");
     let map = s.run("spark.sql(\"SELECT map('key', 7) AS attributes, map(array(1), 2) AS odd\").collect()[0]['attributes']['key']").await;
     assert_eq!(map["text"], "7", "{map}");
     let shown = s.run("spark.range(200).show(100)").await;
