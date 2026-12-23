@@ -66,6 +66,9 @@ prefix = "prod_"
 # [python]
 # enabled = true
 # packages = ["pandas", "numpy"]
+# PySpark-style code (spark.table(...), spark.sql(...), DataFrame calls) run
+# as SQL through ucnb. There is no Spark: it is translated by SQLFrame.
+# spark = true
 
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
@@ -110,6 +113,25 @@ pub struct Python {
     /// `numpy>=2`). pyarrow is always there.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// Give Python cells a PySpark-style `spark` (made with SQLFrame) whose
+    /// DataFrame code runs as SQL through ucnb. Adds the `sqlframe` package.
+    #[serde(default)]
+    pub spark: bool,
+}
+
+/// What `python.spark` installs. The shim uses SQLFrame internals, so the
+/// major version is held; CI builds a fresh environment and would show a break.
+const SQLFRAME: &str = "sqlframe>=4.13,<5";
+
+impl Python {
+    /// Every package the Python environment needs besides pyarrow.
+    pub fn env_packages(&self) -> Vec<String> {
+        let mut all = self.packages.clone();
+        if self.spark {
+            all.push(SQLFRAME.to_owned());
+        }
+        all
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -602,6 +624,13 @@ mod tests {
         )
         .unwrap();
         assert!(c.python.enabled && c.python.packages.len() == 3);
+        assert_eq!(
+            c.python.env_packages().len(),
+            3,
+            "no SQLFrame unless asked for"
+        );
+        let spark = Config::parse("[python]\nenabled=true\nspark=true").unwrap();
+        assert!(spark.python.env_packages()[0].starts_with("sqlframe"));
         for bad in [
             "git+https://x.test/p.git",
             "--index-url=https://x.test",

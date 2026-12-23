@@ -653,10 +653,15 @@ impl App {
                     bail!(NOT_ALLOWED);
                 }
                 let cache = crate::extensions::cache_root().with_file_name("python");
-                let python = python::prepare(&cache, &self.cfg.python.packages).await?;
+                let python = python::prepare(&cache, &self.cfg.python.env_packages()).await?;
                 let callback = format!("http://127.0.0.1:{}/py/sql", self.port);
-                let kernel =
-                    python::Kernel::start(&python, &callback, self.cfg.server.max_rows, session)?;
+                let kernel = python::Kernel::start(
+                    &python,
+                    &callback,
+                    self.cfg.server.max_rows,
+                    session,
+                    self.cfg.python.spark,
+                )?;
                 let mut calls = self.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
                 calls.token = Some(kernel.token.clone());
                 calls.dir = Some((kernel.dir.clone(), session.to_owned()));

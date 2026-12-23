@@ -550,3 +550,92 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         "{fresh}"
     );
 }
+
+/// PySpark-style code, translated by SQLFrame and run as SQL through ucnb.
+#[tokio::test(flavor = "multi_thread")]
+async fn spark_code_runs_as_sql_through_ucnb() {
+    if std::process::Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    // Without the switch, `spark` says how to get it instead of being a NameError.
+    let plain = Server::start("[python]\nenabled = true").await;
+    let off = plain.run("spark.table('x')").await;
+    assert!(
+        off["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("spark = true")),
+        "{off}"
+    );
+
+    let s = Server::start(
+        "[server]\nmax_rows = 50\nread_only = false\n[python]\nenabled = true\nspark = true",
+    )
+    .await;
+    let q = json!({"sql": "CREATE TABLE bets AS SELECT * FROM (VALUES ('football', 10, DATE '2026-12-01'), ('football', 5, DATE '2026-12-02'), ('tennis', 7, DATE '2026-12-02')) v(sport, stake, day)", "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+
+    // DataFrame calls: a table, a filter, a grouping, an ordering.
+    let grouped = s
+        .run("from sqlframe.duckdb import functions as F\ndf = spark.table('bets')\n[tuple(r) for r in df.filter(F.col('stake') > 4).groupBy('sport').agg(F.sum('stake').alias('total'), F.count('*').alias('n')).orderBy(F.col('total').desc()).collect()]")
+        .await;
+    assert_eq!(
+        grouped["text"], "[('football', 15.0, 2), ('tennis', 7.0, 1)]",
+        "{grouped}"
+    );
+    assert_eq!(
+        s.run("df.columns, df.count()").await["text"],
+        "(['sport', 'stake', 'day'], 3)"
+    );
+
+    // Spark SQL is rewritten for DuckDB, and a temp view is usable from it.
+    let sql = s
+        .run("df.filter(\"sport = 'football'\").createOrReplaceTempView('fb')\n[tuple(r) for r in spark.sql(\"SELECT date_format(day, 'yyyy-MM') AS m, collect_list(stake) AS s FROM fb GROUP BY 1\").collect()]")
+        .await;
+    assert_eq!(sql["text"], "[('2026-12', [10, 5])]", "{sql}");
+
+    // A DataFrame as the cell's last line, or passed to display(), is the cell's table.
+    let shown = s.run("df.select('sport', 'stake').orderBy('stake')").await;
+    assert!(
+        shown["arrow"].as_str().is_some_and(|a| a.len() > 100),
+        "{shown}"
+    );
+    let displayed = s.run("display(df.limit(1))\nprint('after')").await;
+    assert!(displayed["arrow"].as_str().is_some(), "{displayed}");
+    assert_eq!(displayed["stdout"], "after\n");
+    assert_eq!(s.run("display('just text')").await["stdout"], "just text\n");
+
+    // The result goes back to SQL cells whole, and there is still no way to write.
+    let back = s
+        .run("ucnb.table('totals', df.groupBy('sport').agg(F.sum('stake').alias('total')))\nucnb.sql('SELECT count(*)::INT AS c FROM totals').to_pylist()")
+        .await;
+    assert_eq!(back["text"], "[{'c': 2}]", "{back}");
+    let write = s
+        .run(
+            "df.write.mode('overwrite').saveAsTable('copy')\nucnb.sql('SELECT count(*) FROM copy')",
+        )
+        .await;
+    assert!(
+        write["error"].is_string(),
+        "writing through spark must not work: {write}"
+    );
+    // More rows than max_rows is refused loudly when collected, and capped when only shown.
+    let big = s
+        .run("spark.sql('SELECT * FROM range(1000)').collect()")
+        .await;
+    assert!(
+        big["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("more than 50 rows")),
+        "{big}"
+    );
+    let capped = s.run("spark.sql('SELECT * FROM range(1000)')").await;
+    assert!(
+        capped["error"].is_null() && capped["arrow"].is_string(),
+        "{capped}"
+    );
+}

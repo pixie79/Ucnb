@@ -20,6 +20,7 @@ this way.
 | `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
 | `src/archive.rs` | `zip://` and `tar://`: partial downloads, safe unpacking, SQL rewriting |
 | `src/python.rs`, `src/runner.py` | Python cells: the uv environment, the Python process and its protocol |
+| `src/spark.py` | The PySpark-style `spark` (SQLFrame): SQL only, and only through `ucnb.sql()` |
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |

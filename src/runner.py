@@ -26,6 +26,7 @@ import pyarrow as pa
 URL = os.environ.pop("UCNB_PY_URL")
 TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
+SPARK = os.environ.pop("UCNB_SPARK", "") == "1"
 # This process's private folder; ucnb picks up tables left here by name.
 DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -106,8 +107,18 @@ _scope = _main.__dict__
 _scope["ucnb"] = _module
 
 
-def _as_table(value):
-    """A table to show in the grid, or None if the value is not tabular."""
+def _as_table(value, shown=False):
+    """`value` as a pyarrow.Table, or None if it is not tabular.
+
+    `shown`: it is only being displayed, so a query need not fetch more
+    rows than the grid will hold.
+    """
+    if isinstance(value, _NoSpark):
+        return None
+    if type(value).__module__.startswith("sqlframe.") and hasattr(value, "toArrow"):
+        # shortcut: a result of exactly MAX_ROWS rows shows no "more rows" note;
+        # count the rows first if that note ever matters.
+        return (value.limit(MAX_ROWS) if shown else value).toArrow()
     if isinstance(value, pa.Table):
         return value
     if isinstance(value, pa.RecordBatch):
@@ -120,6 +131,47 @@ def _as_table(value):
     return None
 
 
+class _NoSpark:
+    """Stands in for `spark` when it is not available; says why when used."""
+
+    def __init__(self, why):
+        self._why = why
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_why":
+            raise AttributeError(name)
+        raise RuntimeError("spark: " + self._why)
+
+    def __repr__(self):
+        return "<spark unavailable: %s>" % self._why
+
+
+def _make_spark():
+    if not SPARK:
+        return _NoSpark("not switched on. Set spark = true under [python] in ucnb's config; it runs PySpark-style code as SQL")
+    try:
+        import ucnb_spark
+
+        return ucnb_spark.session(sql)
+    except Exception as e:  # a SQLFrame this shim does not fit must not take Python cells down with it
+        return _NoSpark("could not be set up with the installed SQLFrame (%s: %s)" % (type(e).__name__, e))
+
+
+_scope["spark"] = _make_spark()
+_displayed = None
+
+
+def display(value):
+    """Like Databricks: show a table as the cell's result. Anything else is printed."""
+    global _displayed
+    table = _as_table(value, shown=True)
+    if table is None:
+        print(value)
+    else:
+        _displayed = table
+
+
+_scope["display"] = display
 _sqldf_rev = None
 
 
@@ -159,8 +211,10 @@ def _load_sqldf(rev):
 
 
 def _run(code, sqldf=None):
+    global _displayed
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
+    _displayed = None
     try:
         _load_sqldf(sqldf)
         tree = ast.parse(code, "<cell>")
@@ -169,7 +223,11 @@ def _run(code, sqldf=None):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             exec(compile(tree, "<cell>", "exec"), _scope)
             value = eval(compile(ast.Expression(last.value), "<cell>", "eval"), _scope) if last else None
-        table = _as_table(value)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            table = _as_table(value, shown=True)
+        if table is None and _displayed is not None:
+            # The last display() of the cell, when the cell does not end in a table itself.
+            table = _displayed
         if table is not None:
             reply["truncated"] = table.num_rows > MAX_ROWS
             table = table.slice(0, MAX_ROWS)
