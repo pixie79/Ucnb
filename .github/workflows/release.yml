@@ -1,6 +1,7 @@
 name: release
-# Builds a single-file ucnb for six platforms, with DuckDB compiled in and
-# its extensions embedded where DuckDB publishes them.
+# Builds a single-file ucnb for four platforms, with DuckDB compiled in and
+# its extensions embedded. Intel macOS and Windows on arm64 are left out:
+# DuckDB publishes no unity_catalog extension for them.
 #   - a tag `vX.Y.Z` that matches Cargo.toml: build, then publish a GitHub release
 #   - a pull request that changes this file, or "Run workflow": build only
 on:
@@ -29,9 +30,7 @@ jobs:
           - { name: linux-x86_64, os: ubuntu-22.04, duckdb: linux_amd64 }
           - { name: linux-arm64, os: ubuntu-22.04-arm, duckdb: linux_arm64 }
           - { name: macos-arm64, os: macos-latest, duckdb: osx_arm64 }
-          - { name: macos-x86_64, os: macos-15-intel, duckdb: osx_amd64 }
           - { name: windows-x86_64, os: windows-latest, duckdb: windows_amd64 }
-          - { name: windows-arm64, os: windows-11-arm, duckdb: windows_arm64 }
     defaults:
       run:
         shell: bash
@@ -56,20 +55,8 @@ jobs:
             exit 1
           fi
       - name: Fetch DuckDB extensions to embed
-        id: extensions
-        run: |
-          # DuckDB does not publish unity_catalog for every platform. Only a
-          # definite "not there" (404) means build without; any other failure
-          # (timeout, server error, damaged file) fails the job.
-          url="http://extensions.duckdb.org/${{ steps.version.outputs.duckdb }}/${{ matrix.duckdb }}/unity_catalog.duckdb_extension.gz"
-          status="$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 "$url")"
-          if [ "$status" = 404 ]; then
-            echo "embedded=no" >> "$GITHUB_OUTPUT"
-            echo "::warning::${{ matrix.name }}: DuckDB publishes no unity_catalog extension for ${{ matrix.duckdb }}; this build is for local DuckDB only"
-          else
-            scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"
-            echo "embedded=yes" >> "$GITHUB_OUTPUT"
-          fi
+        # Every platform built here has all three; a failure fails the job.
+        run: scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"
       - name: Build
         run: cargo build --release --locked --features bundled
       - name: Smoke test
@@ -80,18 +67,16 @@ jobs:
           "$bin" --local sql "SELECT 42 AS answer, odds_to_decimal('5/2') AS odds" | tee out.txt
           grep -q "42" out.txt
           grep -q "3.5" out.txt
-          if [ "${{ steps.extensions.outputs.embedded }}" = yes ]; then
-            # Loaded from the binary: this must work with no download.
-            "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog')" | tee ext.txt
-            grep -q "| 3 " ext.txt
-          fi
+          # Loaded from the binary: this must work with no download.
+          "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog')" | tee ext.txt
+          grep -q "| 3 " ext.txt
       - name: Package
         id: package
         run: |
           name="ucnb-v${{ steps.version.outputs.ucnb }}-${{ matrix.name }}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
-          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: ${{ steps.extensions.outputs.embedded }}" > "$name/BUILD.txt"
+          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: httpfs, delta, unity_catalog" > "$name/BUILD.txt"
           if [ -f target/release/ucnb.exe ]; then
             cp target/release/ucnb.exe "$name/"
             7z a -bso0 "$name.zip" "$name"
@@ -134,4 +119,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "ucnb $GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "Single-file builds with DuckDB compiled in. BUILD.txt in each archive says whether DuckDB's extensions are embedded for that platform. The binaries are not code-signed: on macOS, clear the quarantine flag after downloading; on Windows, SmartScreen will ask before the first run. Check your download against SHA256SUMS."
+            --notes "Single-file builds with DuckDB and its httpfs, delta and unity_catalog extensions built in. The binaries are not code-signed: on macOS, clear the quarantine flag after downloading; on Windows, SmartScreen will ask before the first run. Check your download against SHA256SUMS."
