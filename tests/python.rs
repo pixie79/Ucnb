@@ -676,6 +676,46 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("import pyarrow as pa\nucnb.table('totals', pa.table({'z': [1], 'y': [2]}))\nspark.table('totals').columns")
         .await;
     assert_eq!(replaced["text"], "['z', 'y']", "{replaced}");
+    // Results belong to the thread that asked: overlapping calls each get their own rows.
+    let own = s
+        .run("import threading\ngot = {}\ndef ask(n):\n    for _ in range(20):\n        rows = spark.sql(f'SELECT {n} AS n FROM range({n})').collect()\n        got.setdefault(n, set()).add((len(rows), rows[0][0]))\nts = [threading.Thread(target=ask, args=(n,)) for n in (3, 7, 11, 19)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nsorted((n, sorted(v)) for n, v in got.items())")
+        .await;
+    assert_eq!(
+        own["text"], "[(3, [(3, 3)]), (7, [(7, 7)]), (11, [(11, 11)]), (19, [(19, 19)])]",
+        "{own}"
+    );
+    // The preview route is the kernel's alone, like the others, and cannot write even
+    // where SQL cells may (this server allows writes).
+    let res = s
+        .http
+        .post(format!("{}/py/preview", s.base))
+        .bearer_auth("session")
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "the browser's token is not the kernel's");
+    let sneaky = s
+        .run(
+            "ucnb.sql.__globals__['_call']('/preview', {'sql': 'CREATE TABLE sneaky AS SELECT 1'})",
+        )
+        .await;
+    assert!(
+        sneaky["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("read-only")),
+        "{sneaky}"
+    );
+    let made = s
+        .run("ucnb.sql(\"SELECT count(*)::INT AS n FROM information_schema.tables WHERE table_name = 'sneaky'\").to_pylist()")
+        .await;
+    assert_eq!(made["text"], "[{'n': 0}]", "{made}");
+    // A catalog is found whatever case it is written in, as DuckDB finds it.
+    assert_eq!(
+        s.run("spark.table('MEMORY.bets').count(), spark.table('Memory.Main.bets').count()")
+            .await["text"],
+        "(3, 3)"
+    );
     // Short and full names mix in either order and are the same table; a column whose
     // name has a dot in it is one column.
     let q = json!({"sql": "CREATE TABLE odd AS SELECT 3 AS \"a.b\", 4 AS plain", "mode": "sql"});

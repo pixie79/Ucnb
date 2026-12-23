@@ -4,6 +4,8 @@ DataFrame code is turned into DuckDB SQL and run through ucnb.sql(), so
 ucnb stays the only way to data and everything is read-only. There is no
 Spark here: what SQLFrame cannot express as SQL does not work.
 """
+import threading
+
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.util import normalize_string, safe_parse_identifier
 from sqlframe.duckdb.catalog import DuckDBCatalog
@@ -37,10 +39,18 @@ class _Result:
 
 
 class _Connection:
-    """The few database calls SQLFrame makes, each answered by ucnb.sql()."""
+    """The few database calls SQLFrame makes, each answered by ucnb.sql().
+
+    The last result is kept per thread: SQLFrame runs a query and then reads
+    "the last result", and a cell's threads must not read each other's.
+    """
 
     def __init__(self, run):
-        self._run, self._last = run, None
+        self._run, self._mine = run, threading.local()
+
+    @property
+    def _last(self):
+        return getattr(self._mine, "last", None)
 
     def cursor(self):
         return self
@@ -49,8 +59,8 @@ class _Connection:
         pass
 
     def execute(self, sql, *args):
-        self._last = _Result(self._run(sql))
-        return self._last
+        self._mine.last = _Result(self._run(sql))
+        return self._mine.last
 
     sql = execute
 
@@ -97,9 +107,10 @@ class _Catalog(DuckDBCatalog):
         if len(parts) == 2:
             # `a.t` is a table in catalog `a` if there is such a catalog, else in schema `a` here.
             # shortcut: assumes that catalog's schema is `main`; give all three parts otherwise.
-            known = "SELECT count(*) AS n FROM duckdb_databases() WHERE database_name = %s"
-            is_catalog = self.session._run(known % exp.Literal.string(parts[0]).sql(dialect="duckdb")).column("n")[0].as_py()
-            catalog, schema = (parts[0], "main") if is_catalog else (catalog, parts[0])
+            # Names are matched as DuckDB matches them, whatever their case.
+            known = "SELECT list(database_name) AS found FROM duckdb_databases() WHERE lower(database_name) = lower(%s)"
+            found = self.session._run(known % exp.Literal.string(parts[0]).sql(dialect="duckdb")).column("found")[0].as_py()
+            catalog, schema = (found[0], "main") if found else (catalog, parts[0])
         return exp.table_(parts[-1], db=schema, catalog=catalog, quoted=True)
 
     def get_columns_from_schema(self, table):
@@ -133,7 +144,15 @@ class _Session(DuckDBSession):
             self._run = run
             self._dialect = None
             _BaseSession.__init__(self, _Connection(run))
-            self._last_result = None
+
+    # Per thread, like the connection's: see `_Connection`.
+    @property
+    def _last_result(self):
+        return self._conn._last
+
+    @_last_result.setter
+    def _last_result(self, value):
+        pass
 
     def _to_sql(self, sql, **kwargs):
         if self._dialect is None:
