@@ -187,13 +187,14 @@ class _Session(DuckDBSession):
         # describe the tables this query names again first: one may have been replaced.
         try:
             tree = parse_one(sqlQuery, dialect=self.input_dialect) if isinstance(sqlQuery, str) else sqlQuery
-            local = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
             for table in tree.find_all(exp.Table):
                 if not isinstance(table.this, exp.Identifier):
                     continue  # a table function, such as range()
                 bare = not table.db and not table.catalog
-                if bare and (table.name.lower() in local or table.name.lower() in {v.lower() for v in self.temp_views}):
+                if bare and table.name.lower() in {v.lower() for v in self.temp_views}:
                     continue
+                # A name that is a CTE here is described too if a table of that name exists:
+                # harmless, and it avoids working out which scope each name is seen from.
                 try:
                     self.catalog.add_table(exp.table_(table.name, db=table.db or None, catalog=table.catalog or None))
                 except Exception:

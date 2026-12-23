@@ -736,6 +736,11 @@ async fn spark_code_runs_as_sql_through_ucnb() {
         .run("spark.table('memory.main.totals').columns\nucnb.table('totals', pa.table({'k': [1], 'm': [2], 'n': [3]}))\nspark.sql('SELECT * FROM memory.main.totals').columns")
         .await;
     assert_eq!(star["text"], "['k', 'm', 'n']", "{star}");
+    // The same when a subquery has a CTE of that name, and the CTE's own columns still win inside it.
+    let scoped = s
+        .run("ucnb.table('totals', pa.table({'p': [5]}))\nspark.sql('SELECT * FROM totals CROSS JOIN (WITH totals AS (SELECT 9 AS inner_only) SELECT inner_only FROM totals) i').collect()[0].asDict()")
+        .await;
+    assert_eq!(scoped["text"], "{'p': 5, 'inner_only': 9}", "{scoped}");
     s.run("ucnb.table('totals', pa.table({'z': [1], 'y': [2]}))")
         .await;
     // spark.range is a query, so a limit applies before any row exists.
