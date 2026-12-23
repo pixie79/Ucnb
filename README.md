@@ -182,8 +182,9 @@ ucnb genie "What was total stake by sport last week?" --workspace prod
   they are signed in to and attached. Without it, every configured
   workspace is used. It works for the notebook server too.
 - `--out` takes `.csv`, `.parquet` or `.json` and writes the whole result.
-- `run` executes SQL cells in order and stops at the first failure. Text,
-  Python and Genie cells are skipped and counted.
+- `run` executes SQL cells in order and stops at the first failure. Text
+  and Genie cells are skipped and counted, and so are Python cells unless
+  you add `--python` (see "Python cells").
 - `--param name=value` is read in SQL as `getvariable('name')`.
 - `--write` allows statements that change data (Build and Ask cells stay
   read-only).
@@ -329,6 +330,29 @@ total
   table, so a sum in Python is never quietly wrong.
 - If the last line of a cell is a table (pyarrow, pandas or polars), it
   is shown in the grid and can be charted. Anything else is printed.
+- **SQL and Python cells mix, both ways**, as in Databricks:
+  - `_sqldf` is the result of the last SQL cell you ran in this
+    notebook, as a `pyarrow.Table`. It is the result you saw, not a
+    second run of the query. If that result was cut at `max_rows`,
+    using `_sqldf` is an error that says so, rather than a short table.
+    In a job with `--out-dir` it is read from the SQL cell's Parquet
+    file, so it has that file's types (a sum of integers arrives as a
+    float, as Parquet has no 128-bit integer).
+  - `ucnb.table("name", data)` makes a pyarrow, pandas or polars table
+    readable by later SQL cells as `name`, like
+    `createOrReplaceTempView`. It is a local table inside ucnb: it
+    replaces one of the same name, is gone when ucnb stops, and nothing
+    is written to Unity Catalog.
+
+  ```python
+  import pyarrow as pa
+  top = _sqldf.slice(0, 10)
+  ucnb.table("top_ten", top)
+  ```
+
+  ```sql
+  SELECT * FROM top_ten
+  ```
 - **Python is not sandboxed.** It runs on your computer as you: it can
   read your files and use the network. So ucnb asks once per notebook
   before running any Python, and only run notebooks you trust.
@@ -339,8 +363,15 @@ total
   because the allowlist does not cover what Python does.
 - **Stop** ends the Python process, so its variables are lost. Opening or
   starting another notebook does the same.
-- Not yet: PySpark code is not translated to SQL, job mode (`ucnb run`)
-  still skips PySpark translation and a sandbox for Python cells, and there is no `display()` or plotting.
+- In job mode, `ucnb run notebook.ipynb --python` runs the Python cells
+  too, in order with the SQL cells and with the same `ucnb.sql()`. The
+  flag is your yes for that notebook: there is no prompt, so only use it
+  on notebooks you trust. A failing Python cell fails the job. What a
+  cell prints goes to the terminal; a table result is printed, or with
+  `--out-dir` saved as `cell-NN.arrow` (capped by `max_rows`; a longer
+  table is an error, so write big results to a file from Python).
+- Not yet: PySpark code is not translated to SQL, there is no sandbox,
+  and there is no `display()` or plotting.
 - The first run builds a Python environment with uv (it needs your
   package index); later starts reuse it.
 

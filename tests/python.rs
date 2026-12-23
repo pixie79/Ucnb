@@ -191,6 +191,170 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .await;
     assert_eq!(pickled["text"], "'Point'", "{pickled}");
 
+    // A table made in Python becomes a local table that SQL can read, and can be replaced.
+    let made = s
+        .run("import pyarrow as pa\nucnb.table('py_made', pa.table({'n': [1, 2, 3]}))\nucnb.table('py_made', pa.table({'n': [10, 20]}))\nucnb.sql('SELECT sum(n)::BIGINT AS s, count(*) AS c FROM py_made').to_pylist()")
+        .await;
+    assert_eq!(made["text"], "[{'s': 30, 'c': 2}]", "{made}");
+    assert_eq!(
+        s.post(
+            "/api/query",
+            json!({"sql": "SELECT * FROM memory.main.py_made"})
+        )
+        .await
+        .0,
+        200,
+        "a SQL cell reads it too"
+    );
+    // The name is a plain identifier, the value a table, and nothing is left behind on disk.
+    for bad in [
+        "ucnb.table('a b', t)",
+        "ucnb.table('../x', t)",
+        "ucnb.table('ok', 42)",
+    ] {
+        let refused = s.run(bad).await;
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("Error")),
+            "{bad}: {refused}"
+        );
+    }
+    let left = s
+        .run("[f for f in os.listdir(os.path.expanduser('~')) if f.endswith('.parquet')]")
+        .await;
+    assert_eq!(left["text"], "[]");
+
+    // _sqldf is what the last SQL cell of this notebook produced: the result itself, not a re-run.
+    let before = s.run("'_sqldf' in globals()").await;
+    assert_eq!(before["text"], "False", "no SQL cell has run yet");
+    let cell = |sql: &str, session: &str| json!({"sql": sql, "mode": "sql", "session": session});
+    assert_eq!(
+        s.post(
+            "/api/query",
+            cell("SELECT n * 2 AS d FROM py_made ORDER BY d", "nb-1")
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        s.run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
+            .await["text"],
+        "[20, 40]"
+    );
+    // The same SQL run again over new data is a new result, even through an old function.
+    s.run("ucnb.table('py_made', pa.table({'n': [5]}))").await;
+    assert_eq!(
+        s.post(
+            "/api/query",
+            cell("SELECT n * 2 AS d FROM py_made ORDER BY d", "nb-1")
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(s.run("later()").await["text"], "[10]");
+    // Naming it in a string fetches nothing and fails nothing.
+    assert_eq!(s.run("print('_sqldf')").await["stdout"], "_sqldf\n");
+    // A Python cell that waits behind another sees SQL that ran while it waited.
+    let busy = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let body =
+                json!({"code": "import time\ntime.sleep(1.5)", "session": "nb-1", "consent": true});
+            http.post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let waiting = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let body = json!({"code": "later()", "session": "nb-1", "consent": true});
+            let res = http
+                .post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            res.json::<Value>().await.unwrap()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 55 AS d", "nb-1")).await.0,
+        200
+    );
+    busy.await.unwrap();
+    assert_eq!(waiting.await.unwrap()["text"], "[55]");
+    // Another notebook's SQL is not this notebook's _sqldf, and does not discard it either:
+    // a new result of this notebook's, made before the other ran, is still the one fetched.
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 77 AS d", "nb-1")).await.0,
+        200
+    );
+    assert_eq!(
+        s.post("/api/query", cell("SELECT 99 AS d", "nb-2")).await.0,
+        200
+    );
+    assert_eq!(s.run("later()").await["text"], "[77]");
+    // Two threads giving the same table name do not trip over each other's file.
+    let both = s.run("import threading\nts = [threading.Thread(target=ucnb.table, args=('twice', pa.table({'n': [i] * 1000}))) for i in range(4)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nucnb.sql('SELECT count(*)::INT AS c, count(DISTINCT n)::INT AS k FROM twice').to_pylist()").await;
+    assert_eq!(both["text"], "[{'c': 1000, 'k': 1}]", "{both}");
+    // Only the newest few notebooks' results are kept. One that has been dropped is
+    // said to be gone, not quietly served from Python's old copy.
+    for other in 0..8 {
+        let q = cell("SELECT 1", &format!("other-{other}"));
+        assert_eq!(s.post("/api/query", q).await.0, 200);
+    }
+    let gone = s.run("_sqldf.num_rows").await;
+    assert!(
+        gone["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no longer kept")),
+        "{gone}"
+    );
+    // A result cut at max_rows is refused when used, with the reason, and other cells still run.
+    assert_eq!(
+        s.post("/api/query", cell("SELECT * FROM range(1000)", "nb-1"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(s.run("1 + 1").await["text"], "2");
+    let cut = s.run("_sqldf.num_rows").await;
+    assert!(
+        cut["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("_sqldf: the last SQL cell returned more than 50 rows")),
+        "{cut}"
+    );
+    // A Genie answer's table cannot be replaced from Python, whatever the case.
+    let genie = s.run("ucnb.table('GENIE_abc', pa.table({'n': [1]}))").await;
+    assert!(
+        genie["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot be used as a table name")),
+        "{genie}"
+    );
+    for path in ["/py/table", "/py/sqldf"] {
+        let res = s
+            .http
+            .post(format!("{}{path}", s.base))
+            .bearer_auth("session")
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "{path}");
+    }
+
     // Another notebook never reuses this process: it needs its own consent and starts empty.
     let (status, other) = s
         .post("/api/py/run", json!({"code": "x", "session": "nb-2"}))

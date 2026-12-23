@@ -1,11 +1,12 @@
 """ucnb's Python cell runner. Started by ucnb; talks JSON lines on stdin/stdout.
 
-Request:  {"code": "..."}
+Request:  {"code": "...", "sqldf": revision of the last SQL cell's result | null}
 Reply:    {"stdout": str, "error": str|null, "text": str|null,
            "arrow": base64 Arrow IPC stream|null, "truncated": bool}
 
 The only way to data is ucnb.sql(), which calls back into ucnb over
-loopback with a token that is valid for this process only.
+loopback with a token that is valid for this process only. ucnb.table()
+hands a table back, as a local table that later SQL cells can read.
 """
 import ast
 import base64
@@ -13,7 +14,9 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
+import threading
 import traceback
 import types
 import urllib.request
@@ -23,6 +26,8 @@ import pyarrow as pa
 URL = os.environ.pop("UCNB_PY_URL")
 TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
+# This process's private folder; ucnb picks up tables left here by name.
+DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Replies go out on a private copy of stdout; anything else that writes to
 # file descriptor 1 (a C library, a child process) lands on stderr instead
@@ -34,18 +39,17 @@ _requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
 
 
-def sql(query):
-    """Run SQL in ucnb (read-only) and return a pyarrow.Table."""
+def _call(path, body):
     request = urllib.request.Request(
-        URL,
-        data=json.dumps({"sql": str(query)}).encode(),
+        URL.rsplit("/", 1)[0] + path,
+        data=json.dumps(body).encode(),
         headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
     )
     # No proxy: this is a call to ucnb on this machine.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request) as response:
-            return pa.ipc.open_stream(response.read()).read_all()
+            return response.read()
     except urllib.error.HTTPError as e:
         try:
             message = json.loads(e.read()).get("error") or str(e)
@@ -54,9 +58,46 @@ def sql(query):
         raise RuntimeError(message) from None
 
 
+def sql(query):
+    """Run SQL in ucnb (read-only) and return a pyarrow.Table."""
+    return pa.ipc.open_stream(_call("/sql", {"sql": str(query)})).read_all()
+
+
+def table(name, data):
+    """Make `data` (a pyarrow, pandas or polars table) readable by SQL cells as `name`.
+
+    Like createOrReplaceTempView: the table is local to ucnb, replaces one
+    of the same name, and is gone when ucnb stops. Nothing is written to
+    Unity Catalog.
+    """
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+        raise ValueError("a table name is letters, digits and _ only, and does not start with a digit")
+    converted = _as_table(data)
+    if converted is None:
+        raise TypeError("ucnb.table() takes a pyarrow, pandas or polars table, not " + type(data).__name__)
+    import pyarrow.parquet
+
+    path = os.path.join(DIR, name + ".parquet")
+    # One at a time: two threads giving the same name would share this file.
+    with _table_lock:
+        pyarrow.parquet.write_table(converted, path)
+        try:
+            _call("/table", {"name": name})
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+
+_table_lock = threading.Lock()
+
+
 _module = types.ModuleType("ucnb")
 _module.sql = sql
-_module.__doc__ = "ucnb.sql(query) runs SQL in ucnb and returns a pyarrow.Table."
+_module.table = table
+_module.__doc__ = (
+    "ucnb.sql(query) runs SQL in ucnb and returns a pyarrow.Table. "
+    "ucnb.table(name, data) makes a table that SQL cells can read."
+)
 sys.modules["ucnb"] = _module
 # Cells run as the real __main__ module, so what they define can be pickled.
 _main = types.ModuleType("__main__")
@@ -79,10 +120,49 @@ def _as_table(value):
     return None
 
 
-def _run(code):
+_sqldf_rev = None
+
+
+class _NoSqldf:
+    """Stands in for `_sqldf` when there is no result to give; says why when used."""
+
+    def __init__(self, why):
+        self._why = why
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_why":
+            raise AttributeError(name)
+        raise RuntimeError("_sqldf: " + self._why)
+
+    def __repr__(self):
+        return "<_sqldf unavailable: %s>" % self._why
+
+
+def _load_sqldf(rev):
+    """Like Databricks: `_sqldf` is the result of the last SQL cell that ran.
+
+    `rev` changes each time a SQL cell runs, so this is the result the user
+    saw, fetched once and never a re-run of the query.
+    """
+    global _sqldf_rev
+    if rev == _sqldf_rev:
+        return
+    _sqldf_rev = rev
+    if rev is None:
+        # ucnb keeps only the newest few notebooks' results; an old table must not pass for current.
+        _scope["_sqldf"] = _NoSqldf("this notebook's last SQL result is no longer kept; run the SQL cell again")
+        return
+    try:
+        _scope["_sqldf"] = pa.ipc.open_stream(_call("/sqldf", {})).read_all()
+    except RuntimeError as e:
+        _scope["_sqldf"] = _NoSqldf(str(e))
+
+
+def _run(code, sqldf=None):
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
     try:
+        _load_sqldf(sqldf)
         tree = ast.parse(code, "<cell>")
         # Like a notebook: the value of a final expression is the cell's result.
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
@@ -108,5 +188,6 @@ def _run(code):
 
 
 for line in _requests:
-    _reply.write(json.dumps(_run(json.loads(line)["code"])) + "\n")
+    _request = json.loads(line)
+    _reply.write(json.dumps(_run(_request["code"], _request.get("sqldf"))) + "\n")
     _reply.flush()

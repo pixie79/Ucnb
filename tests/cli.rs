@@ -94,3 +94,124 @@ fn run_executes_a_notebook_and_writes_results() {
     let missing = ucnb(&["run", "/nonexistent/x.ipynb"]);
     assert_eq!(missing.status.code(), Some(1));
 }
+
+/// Python cells in a job, with a real Python from `uv`. Skipped where `uv` is not installed; CI installs it.
+#[test]
+fn run_executes_python_cells_only_with_the_flag_and_the_config() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let nb = dir.path().join("nb.ipynb");
+    let cell = |source: &str| serde_json::json!({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null, "source": source});
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        cell("%sql\nCREATE TABLE sales AS SELECT * FROM (VALUES ('north', 10), ('south', 7)) v(region, amount)"),
+        cell("import ucnb\nt = ucnb.sql('SELECT * FROM sales ORDER BY region')\ntotal = sum(t.column('amount').to_pylist())\nprint('total', total)"),
+        cell("t"),
+    ]});
+    std::fs::write(&nb, doc.to_string()).unwrap();
+    let nb = nb.to_str().unwrap();
+    let on = dir.path().join("on.toml");
+    std::fs::write(&on, "[python]\nenabled = true\n").unwrap();
+    let on = on.to_str().unwrap();
+
+    // Without the flag Python is skipped; the flag without the config is refused.
+    let skipped = ucnb(&["--write", "--config", on, "run", nb]);
+    assert!(skipped.status.success(), "{}", text(&skipped.stderr));
+    assert!(
+        text(&skipped.stderr).contains("ran 1 cells, skipped 2"),
+        "{}",
+        text(&skipped.stderr)
+    );
+    let refused = ucnb(&["--write", "run", nb, "--python"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stderr).contains("[python]"),
+        "{}",
+        text(&refused.stderr)
+    );
+
+    // With both, Python sees what the SQL cell made, through ucnb.sql().
+    let ran = ucnb(&["--write", "--config", on, "run", nb, "--python"]);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let out = text(&ran.stdout);
+    assert!(
+        out.contains("total 17") && out.contains("| north  | 10     |") && out.contains("2 rows"),
+        "{out}"
+    );
+    assert!(text(&ran.stderr).contains("ran 3 cells, skipped 0"));
+
+    // A mixed notebook, both ways: SQL result into Python as _sqldf, a Python table back into SQL.
+    let mixed = dir.path().join("mixed.ipynb");
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        cell("%sql\nSELECT * FROM (VALUES ('north', 10), ('south', 7)) v(region, amount)"),
+        cell("import pyarrow as pa, ucnb\nrows = _sqldf.to_pylist()\nucnb.table('doubled', pa.table({'region': [r['region'] for r in rows], 'amount': [r['amount'] * 2 for r in rows]}))"),
+        cell("%sql\nSELECT region, amount FROM doubled ORDER BY amount DESC"),
+    ]});
+    std::fs::write(&mixed, doc.to_string()).unwrap();
+    let both = ucnb(&["--config", on, "run", mixed.to_str().unwrap(), "--python"]);
+    assert!(both.status.success(), "{}", text(&both.stderr));
+    let out = text(&both.stdout);
+    assert!(
+        out.contains("| north  | 20     |") && out.contains("| south  | 14     |"),
+        "{out}"
+    );
+
+    // The same with results going to files: _sqldf then comes from the SQL cell's file.
+    let files = dir.path().join("files");
+    let saved = ucnb(&[
+        "--config",
+        on,
+        "run",
+        mixed.to_str().unwrap(),
+        "--python",
+        "--out-dir",
+        files.to_str().unwrap(),
+    ]);
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    let check = ucnb(&[
+        "sql",
+        &format!(
+            "SELECT sum(amount) AS total FROM '{}'",
+            files.join("cell-03.parquet").display()
+        ),
+    ]);
+    assert!(
+        text(&check.stdout).contains("34"),
+        "{}",
+        text(&check.stdout)
+    );
+
+    // A thread left in a long query does not keep the finished job alive.
+    let left = dir.path().join("left.ipynb");
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell(
+        "import threading, time, ucnb\nthreading.Thread(target=ucnb.sql, args=('SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3',), daemon=True).start()\ntime.sleep(1)\nprint('done')"
+    )]});
+    std::fs::write(&left, doc.to_string()).unwrap();
+    let began = std::time::Instant::now();
+    let quick = ucnb(&["--config", on, "run", left.to_str().unwrap(), "--python"]);
+    assert!(
+        quick.status.success() && text(&quick.stdout).contains("done"),
+        "{}",
+        text(&quick.stderr)
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(30),
+        "the job waited for an abandoned query: {:?}",
+        began.elapsed()
+    );
+
+    // A Python error fails the job with the cell's number.
+    let bad = dir.path().join("bad.ipynb");
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell("1 / 0")]});
+    std::fs::write(&bad, doc.to_string()).unwrap();
+    let failed = ucnb(&["--config", on, "run", bad.to_str().unwrap(), "--python"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        text(&failed.stderr).contains("cell 1 failed")
+            && text(&failed.stderr).contains("ZeroDivisionError"),
+        "{}",
+        text(&failed.stderr)
+    );
+}

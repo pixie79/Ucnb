@@ -81,6 +81,10 @@ enum Command {
         /// Save each cell's result as cell-NN.parquet in this folder
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Also run the notebook's Python cells. They are not sandboxed:
+        /// only for notebooks you trust. Needs [python] enabled in the config
+        #[arg(long)]
+        python: bool,
     },
 }
 
@@ -163,7 +167,17 @@ async fn main() -> Result<()> {
             Some(l)
         }
     };
-    let port = match &listener {
+    // A job that runs Python listens too, on a free port, for `ucnb.sql()` and nothing else.
+    let python_listener = match &args.command {
+        Some(Command::Run { python: true, .. }) => {
+            if !cfg.python.enabled {
+                bail!("--python needs enabled = true under [python] in the config");
+            }
+            Some(tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?)
+        }
+        _ => None,
+    };
+    let port = match listener.as_ref().or(python_listener.as_ref()) {
         Some(l) => l.local_addr()?.port(),
         None => 0,
     };
@@ -258,7 +272,20 @@ async fn main() -> Result<()> {
         if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
             return ask_genie(&app, &name, &g, question, out.clone()).await;
         }
-        return tokio::task::spawn_blocking(move || run_job(&app, command, read_only)).await?;
+        let python = python_listener.is_some();
+        if let Some(l) = python_listener {
+            let router = server::python_router(Arc::clone(&app));
+            tokio::spawn(async move { axum::serve(l, router).await });
+            // Python can run long past a token's life; keep the sign-in fresh as the UI does.
+            app.spawn_refresher();
+        }
+        let job = Arc::clone(&app);
+        let done = tokio::task::spawn_blocking(move || run_job(&job, command, read_only)).await;
+        if python {
+            // Whatever a cell left running (a thread still in ucnb.sql()) ends with the job.
+            app.stop_python().await;
+        }
+        return done?;
     };
     app.spawn_refresher();
 
@@ -348,6 +375,23 @@ async fn ask_genie(
     .await?
 }
 
+/// Python cells in a job: the same process and callbacks as the notebook UI.
+struct JobPython<'a> {
+    app: &'a App,
+    runtime: tokio::runtime::Handle,
+}
+
+impl job::PythonCells for JobPython<'_> {
+    fn sql_ran(&mut self, result: Option<ucnb::python::SqlResult>) {
+        self.app.remember_sql("job", result);
+    }
+
+    fn run(&mut self, code: &str) -> Result<ucnb::python::Reply> {
+        self.runtime
+            .block_on(self.app.run_python(code, "job", true))
+    }
+}
+
 fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     match command {
@@ -361,16 +405,31 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
         Command::Genie { .. } => unreachable!("handled before run_job"),
-        Command::Run { notebook, out_dir } => {
+        Command::Run {
+            notebook,
+            out_dir,
+            python,
+        } => {
+            // `--python` on the command line is the person's yes for this notebook.
+            let mut cells = JobPython {
+                app,
+                runtime: tokio::runtime::Handle::current(),
+            };
             let s = job::run_notebook(
                 &app.engine,
                 &notebook,
                 read_only,
                 out_dir.as_deref(),
+                python.then_some(&mut cells as &mut dyn job::PythonCells),
                 &mut stdout,
             )?;
+            let unasked = if python {
+                ""
+            } else {
+                ", Python without --python"
+            };
             eprintln!(
-                "ran {} cells, skipped {} (text, non-SQL or Genie)",
+                "ran {} cells, skipped {} (text, Genie, other languages{unasked})",
                 s.ran, s.skipped
             );
             Ok(())
