@@ -181,6 +181,16 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .await;
     assert_eq!(home["text"], "True");
 
+    // Text survives the pipe whatever the platform's encoding, and what a cell defines can be pickled.
+    assert_eq!(
+        s.run("'caf\u{e9} \u{2713}'").await["text"],
+        "'caf\u{e9} \u{2713}'"
+    );
+    let pickled = s
+        .run("import pickle\nclass Point:\n    pass\ntype(pickle.loads(pickle.dumps(Point()))).__name__")
+        .await;
+    assert_eq!(pickled["text"], "'Point'", "{pickled}");
+
     // Another notebook never reuses this process: it needs its own consent and starts empty.
     let (status, other) = s
         .post("/api/py/run", json!({"code": "x", "session": "nb-2"}))
@@ -253,6 +263,88 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         quick.elapsed() < std::time::Duration::from_secs(8),
         "the engine is free again"
     );
+
+    // Several queries at once, from a cell's threads, are all cancelled by one Stop.
+    let threads = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let code = "import threading, ucnb\nq = 'SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3'\nts = [threading.Thread(target=ucnb.sql, args=(q,)) for _ in range(3)]\n[t.start() for t in ts]\n[t.join() for t in ts]";
+            let body = json!({"code": code, "session": "nb-1", "consent": true});
+            http.post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    // A Stop from a notebook that does not own Python changes nothing.
+    let (_, ignored) = s.post("/api/py/stop", json!({"session": "nb-2"})).await;
+    assert_eq!(ignored["stopped"], false);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !threads.is_finished(),
+        "another notebook's Stop was ignored"
+    );
+    s.post("/api/py/stop", json!({"session": "nb-1"})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), threads)
+        .await
+        .unwrap()
+        .unwrap();
+    // The three queries are gone: with them running, this one would crawl on two cores.
+    let free = std::time::Instant::now();
+    let (status, light) = s
+        .post(
+            "/api/query",
+            json!({"sql": "SELECT sum(i) FROM range(20000000) t(i)"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{light}");
+    assert!(
+        free.elapsed() < std::time::Duration::from_secs(5),
+        "cancelled queries are not still running: {:?}",
+        free.elapsed()
+    );
+
+    // A notebook stuck in a loop does not hold up another one: the newcomer takes over.
+    let hung = {
+        let (base, http) = (s.base.clone(), s.http.clone());
+        tokio::spawn(async move {
+            let body = json!({"code": "while True:\n    pass", "session": "nb-1", "consent": true});
+            http.post(format!("{base}/api/py/run"))
+                .bearer_auth("session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let taken = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        s.post(
+            "/api/py/run",
+            json!({"code": "6 * 7", "session": "nb-3", "consent": true}),
+        ),
+    )
+    .await
+    .expect("the new notebook did not wait behind the stuck one");
+    assert_eq!(taken.1["text"], "42", "{}", taken.1);
+    let hung = hung.await.unwrap();
+    assert!(
+        hung["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Python was stopped")),
+        "{hung}"
+    );
+    s.run("x = 20").await;
 
     // Stop ends a cell that would never finish, and the variables go with it.
     let stuck = {

@@ -29,7 +29,8 @@ MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
 # of corrupting the protocol.
 _reply = os.fdopen(os.dup(1), "w", encoding="utf-8")
 os.dup2(2, 1)
-_requests = sys.stdin
+# ucnb writes UTF-8 whatever this platform's default encoding is.
+_requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
 
 
@@ -57,7 +58,11 @@ _module = types.ModuleType("ucnb")
 _module.sql = sql
 _module.__doc__ = "ucnb.sql(query) runs SQL in ucnb and returns a pyarrow.Table."
 sys.modules["ucnb"] = _module
-_scope = {"__name__": "__main__", "ucnb": _module}
+# Cells run as the real __main__ module, so what they define can be pickled.
+_main = types.ModuleType("__main__")
+sys.modules["__main__"] = _main
+_scope = _main.__dict__
+_scope["ucnb"] = _module
 
 
 def _as_table(value):
