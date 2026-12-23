@@ -19,6 +19,7 @@ community-databricks-core = "0.2.1"
 duckdb = { version = "1.20001.0", features = ["vscalar", "vscalar-arrow"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
+sha2 = "0.11.3"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

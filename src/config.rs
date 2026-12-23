@@ -156,6 +156,11 @@ pub struct Workspace {
     /// attached with, so a replaced secret alone leaves it on the old one.
     #[serde(default = "yes")]
     pub reattach_on_refresh: bool,
+    /// OAuth client for "Sign in with browser". Default: Databricks' own
+    /// `databricks-cli` client. A custom app must allow the redirect
+    /// `http://localhost:8020`.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
     /// Put in front of each catalog name to form the name it is queried by.
     #[serde(default)]
     pub prefix: String,
@@ -219,6 +224,14 @@ impl Config {
                 ws.host.starts_with("http://127.0.0.1") || ws.host.starts_with("http://localhost");
             if !ws.host.starts_with("https://") && !loopback {
                 bail!("workspaces.{name}.host must start with https://");
+            }
+            if let Some(id) = &ws.oauth_client_id
+                && (id.is_empty()
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            {
+                bail!("workspaces.{name}.oauth_client_id is not a valid client id");
             }
             if ws.catalogs.is_empty() || ws.catalogs.iter().any(|c| c.trim().is_empty()) {
                 bail!("workspaces.{name}.catalogs needs at least one catalog name");

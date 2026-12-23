@@ -360,6 +360,7 @@ mod tests {
             extensions: vec![],
             reattach_on_refresh: false,
             prefix: "uat_".into(),
+            oauth_client_id: None,
         }
     }
 

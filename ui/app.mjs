@@ -628,6 +628,31 @@ function insertText(text) {
   cell.cm.focus();
 }
 
+/** Sign in to a workspace on Databricks' own page, in a new tab. */
+async function browserSignIn(workspace, done) {
+  // Opened before the request so the browser treats it as the user's click.
+  const tab = window.open('about:blank', '_blank');
+  try {
+    const { url } = await api('POST', '/api/auth/browser', { workspace });
+    if (tab) { tab.opener = null; tab.location = url; } else { throw new Error('Allow pop-ups for this page, then try again.'); }
+    toast('Finish signing in on the Databricks tab.');
+    for (let i = 0; i < 150; i += 1) {
+      await new Promise((r) => { setTimeout(r, 2000); });
+      const s = await api('GET', '/api/status');
+      const w = s.workspaces.find((x) => x.name === workspace);
+      if (w?.auth_type === 'browser') {
+        showStatus(s);
+        if (w.auth_error) throw new Error(w.auth_error);
+        toast(`Connected to ${workspace}.`);
+        done();
+        loadTree();
+        return;
+      }
+    }
+    throw new Error('The sign-in was not finished in time.');
+  } catch (e) { tab?.close(); fail(e); refreshStatus(); }
+}
+
 /** External sources and built-in functions, listed under the catalog tree. */
 function renderExtras(s) {
   const item = (label, title, text) => h('div', { class: 'col' },
@@ -706,7 +731,8 @@ function connectionDialog() {
         w.auth_error && h('pre', { class: 'error' }, w.auth_error),
         h('div', { class: 'row' }, token,
           h('button', { type: 'button', class: 'primary', onclick: () => act({ workspace: w.name, token: token.value }) }, 'Use token'),
-          h('button', { type: 'button', onclick: () => act({ workspace: w.name }) }, 'Retry sign-in'))));
+          h('button', { type: 'button', onclick: () => act({ workspace: w.name }) }, 'Retry sign-in')),
+        h('div', { class: 'row' }, h('button', { type: 'button', class: 'primary', onclick: () => browserSignIn(w.name, close) }, 'Sign in with browser'))));
     }
   });
 }

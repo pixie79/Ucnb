@@ -1,0 +1,168 @@
+//! Browser sign-in against a stand-in workspace. One test: the redirect
+//! port is fixed.
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::Form;
+use axum::http::{Request, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use tower::ServiceExt;
+use ucnb::config::Config;
+use ucnb::server::{App, router};
+
+async fn call(app: &Arc<App>, method: &str, path: &str, body: Value) -> Value {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:8642")
+        .header(header::AUTHORIZATION, "Bearer session")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = router(Arc::clone(app)).oneshot(req).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn browser_sign_in_exchanges_the_code_and_renews_the_token() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let forms = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let (seen, base) = (forms.clone(), host.clone());
+    let mock = Router::new()
+        .route(
+            "/oidc/.well-known/oauth-authorization-server",
+            get(move || async move {
+                Json(json!({"authorization_endpoint": format!("{base}/oidc/v1/authorize"), "token_endpoint": format!("{base}/oidc/v1/token")}))
+            }),
+        )
+        .route(
+            "/oidc/v1/token",
+            post(move |Form(f): Form<HashMap<String, String>>| async move {
+                let n = {
+                    let mut all = seen.lock().unwrap();
+                    all.push(f);
+                    all.len()
+                };
+                // Short-lived, so the next use has to renew it.
+                Json(json!({"access_token": format!("access-{n}"), "refresh_token": format!("refresh-{n}"), "expires_in": 1}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let cfg = Config::parse(&format!(
+        "[workspaces.prod]\nhost = '{host}'\ncatalogs = ['sales']\n"
+    ))
+    .unwrap();
+    let app = App::new(cfg, "session".into(), 8642).unwrap();
+
+    let started = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    let url = reqwest::Url::parse(started["url"].as_str().expect("an address to open")).unwrap();
+    assert!(
+        url.as_str()
+            .starts_with(&format!("{host}/oidc/v1/authorize?"))
+    );
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(
+        (q["client_id"].as_str(), q["redirect_uri"].as_str()),
+        ("databricks-cli", "http://localhost:8020")
+    );
+    assert_eq!(q["code_challenge_method"], "S256");
+
+    // A second sign-in cannot start while one is waiting.
+    let busy = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    assert!(
+        busy["error"]
+            .as_str()
+            .unwrap()
+            .contains("another sign-in is in progress"),
+        "{busy}"
+    );
+
+    // Someone else's link (wrong state) is refused and reaches no token endpoint.
+    let http = reqwest::Client::new();
+    let forged = http
+        .get("http://127.0.0.1:8020/?code=stolen&state=guess")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 400);
+    assert!(forms.lock().unwrap().is_empty());
+    assert_eq!(app.workspaces["prod"].auth.kind(), None);
+
+    // The real browser comes back with our state.
+    let back = http
+        .get("http://127.0.0.1:8020/")
+        .query(&[("code", "the-code"), ("state", q["state"].as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back.status(), 200);
+    let page = back.text().await.unwrap();
+    assert!(
+        page.starts_with("Signed in.") && !page.contains("the-code"),
+        "{page}"
+    );
+
+    let auth = &app.workspaces["prod"].auth;
+    assert_eq!(auth.kind().as_deref(), Some("browser"));
+    {
+        let sent = forms.lock().unwrap();
+        assert_eq!(sent[0]["grant_type"], "authorization_code");
+        assert_eq!(sent[0]["code"], "the-code");
+        assert_eq!(sent[0]["redirect_uri"], "http://localhost:8020");
+        // PKCE: the verifier sent to the token endpoint matches the challenge the browser carried.
+        assert_eq!(
+            B64URL.encode(Sha256::digest(sent[0]["code_verifier"].as_bytes())),
+            q["code_challenge"]
+        );
+    }
+
+    // The token is about to run out, so the next use renews it with the refresh token.
+    let bearer = auth.bearer().await.unwrap();
+    {
+        let sent = forms.lock().unwrap();
+        // (Attaching catalogs already renewed once; each renewal uses the newest refresh token.)
+        assert_eq!(
+            (
+                sent[1]["grant_type"].as_str(),
+                sent[1]["refresh_token"].as_str()
+            ),
+            ("refresh_token", "refresh-1")
+        );
+        let last = sent.last().unwrap();
+        assert_eq!(last["refresh_token"], format!("refresh-{}", sent.len() - 1));
+        assert_eq!(bearer, format!("access-{}", sent.len()));
+    }
+
+    // Status names the sign-in and never a token; the listener is gone.
+    let status = call(&app, "GET", "/api/status", Value::Null).await;
+    assert_eq!(status["workspaces"][0]["auth_type"], "browser");
+    assert!(!status.to_string().contains("access-") && !status.to_string().contains("refresh-"));
+    assert!(http.get("http://127.0.0.1:8020/").send().await.is_err());
+
+    // Pasting a token afterwards replaces the browser sign-in.
+    auth.login(Some("pasted".into())).await.unwrap();
+    assert_eq!(auth.bearer().await.unwrap(), "pasted");
+}

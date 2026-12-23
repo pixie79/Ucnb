@@ -101,6 +101,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 13 | **External sources and secrets**: named sources (HTTPS, S3, SFTP) backed by scoped DuckDB secrets; values from AWS Secrets Manager, Databricks secrets or the environment | Built (v0.4). S3 and HTTPS verified through the real `httpfs` against stand-ins; secret stores against stand-ins. **Not verified**: real AWS or Databricks secrets (including whether `secrets/get` answers off-cluster), SFTP |
 | 13a | **Genie re-execute** (refresh data without re-asking), **compiled-in Rust functions** (`odds_to_decimal`) | Built (v0.4); re-execute against a mock only |
 | 13d | **`ucnb genie "question"`** on the command line; **`--workspace` / `UCNB_WORKSPACE`** limits any run to named workspaces | Built (v0.4); Genie against a mock only |
+| 13e | **Sign in with browser** from the UI (OAuth authorisation code with PKCE, in-memory session, renewed) | Built (v0.4) against a stand-in; **not against a real workspace**. Candidate to move into the community SDK |
 | 13b | **Dependency rules**: 48-hour cool-down, no yanked crates, advisories, licences; MIT licence | Built (v0.4); the CI job itself has not run yet |
 | 13c | **Outbound host allowlist** | Plan for review: ADR-0015. Not built |
 | 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |

@@ -128,7 +128,14 @@ SELECT 'uat', count(*) FROM uat_main.sales.orders
 
 In order of preference:
 
-1. `databricks auth login` once; ucnb picks it up and keeps it fresh.
+1. **Sign in with browser** in the Connection dialog: opens Databricks'
+   own sign-in page in a new tab and comes back to ucnb. Nothing to
+   install. The session is kept in memory, renewed while ucnb runs, and
+   gone when it exits. It uses Databricks' `databricks-cli` OAuth client
+   and port 8020 for the redirect; set `oauth_client_id` on the workspace
+   to use your own OAuth app (it must allow `http://localhost:8020`).
+   **Not yet tried against a real workspace.**
+2. `databricks auth login` once; ucnb picks it up and keeps it fresh.
 2. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
    `DATABRICKS_CLIENT_SECRET` for a service principal (use this for jobs).
 3. The **Connection** button in the UI: paste a token (memory only, not
