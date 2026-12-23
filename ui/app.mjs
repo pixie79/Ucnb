@@ -390,7 +390,11 @@ function genieBody(cell, body) {
         message_id: g.message_id, attachment_id: g.attachment_id,
       });
       g.fetched_at = new Date().toISOString();
-      cell.error = r.truncated ? 'Databricks cut this result short; the local copy is incomplete.' : null;
+      // Kept in the note: running the cell clears `cell.error`.
+      const cut = 'Databricks cut this result short; the local copy is incomplete.';
+      const note = (g.note || '').replace(cut, '').trim();
+      g.note = [note, r.truncated && cut].filter(Boolean).join(' ') || undefined;
+      cell.error = null;
       markDirty();
       rerender(cell);
       run(cell);
@@ -401,7 +405,7 @@ function genieBody(cell, body) {
   } }, 'Refresh data');
 
   put(body, 
-    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = undefined; markDirty(); }, 'Genie space')),
+    spaces.length > 1 && h('label', {}, 'Space ', select(spaces.map((x) => [x]), g.space, (v) => { g.space = v; g.conversation_id = g.message_id = g.attachment_id = undefined; markDirty(); rerender(cell); }, 'Genie space')),
     h('textarea', {
       value: g.question, 'aria-label': 'Your question for Genie',
       placeholder: g.conversation_id ? 'Ask a follow-up, e.g. "now split that by month"' : 'Ask Genie a question about your data',
@@ -640,8 +644,10 @@ async function browserSignIn(workspace, done) {
       await new Promise((r) => { setTimeout(r, 2000); });
       const s = await api('GET', '/api/status');
       const w = s.workspaces.find((x) => x.name === workspace);
-      if (w?.auth_type === 'browser') {
+      // This attempt is over when the server says so, whatever an earlier session left behind.
+      if (w && !w.signing_in) {
         showStatus(s);
+        if (w.auth_type !== 'browser') throw new Error('The sign-in was not finished in time.');
         if (w.auth_error) throw new Error(w.auth_error);
         toast(`Connected to ${workspace}.`);
         done();

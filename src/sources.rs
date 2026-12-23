@@ -70,8 +70,9 @@ fn pick(value: String, field: Option<&str>) -> Result<String> {
     let Some(field) = field else {
         return Ok(value);
     };
-    let json: Value =
-        serde_json::from_str(&value).context("the secret is not JSON, so it has no fields")?;
+    // No cause attached: a parse error can quote the secret.
+    let json: Value = serde_json::from_str(&value)
+        .map_err(|_| anyhow!("the secret is not JSON, so it has no fields"))?;
     match &json[field] {
         Value::String(s) => Ok(s.clone()),
         Value::Null => bail!("the secret has no field {field:?}"),
@@ -169,9 +170,10 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
     let needs_secret = || secret.with_context(|| format!("source {name} needs a secret"));
     let extension = match src.kind {
         SourceKind::S3 => {
-            let keys: S3Keys = serde_json::from_str(needs_secret()?).context(
-                "an S3 secret must be JSON with access_key_id and secret_access_key (and optionally session_token)",
-            )?;
+            // No cause attached: a parse error can quote the secret.
+            let keys: S3Keys = serde_json::from_str(needs_secret()?).map_err(|_| {
+                anyhow!("an S3 secret must be JSON with access_key_id and secret_access_key (and optionally session_token)")
+            })?;
             parts.push(format!(
                 "TYPE s3, KEY_ID {}, SECRET {}",
                 quote_lit(&keys.access_key_id),
@@ -355,7 +357,17 @@ mod tests {
             "{}",
             p.sql
         );
-        assert!(prepare("ref", &src, Some("just-a-string")).is_err());
+        for wrong in [
+            "just-a-string",
+            "\"hunter2-the-secret\"",
+            "{\"access_key_id\": \"hunter2-the-secret\"}",
+        ] {
+            let err = format!("{:#}", prepare("ref", &src, Some(wrong)).err().unwrap());
+            assert!(
+                !err.contains("hunter2") && !err.contains("just-a-string"),
+                "{err}"
+            );
+        }
         assert!(prepare("ref", &src, None).is_err());
     }
 

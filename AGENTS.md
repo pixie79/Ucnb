@@ -64,7 +64,9 @@ a new ADR.
 10. A member of an archive is only ever written under the engine's
     private folder: names go through `archive::safe`, sizes are counted
     as written, and a credential is only used for an archive inside its
-    source's scope.
+    source's scope. Scopes always end in `/`. Archive downloads never
+    follow redirects and never accept more bytes than they asked for.
+    Each query unpacks into its own folder, removed when the query ends.
 
 ## Dependencies
 

@@ -11,7 +11,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use sha2::{Digest, Sha256};
 
 /// How ucnb itself may fetch from a source (DuckDB has its own copy).
 #[derive(Clone)]
@@ -193,12 +192,8 @@ impl Unpack<'_> {
 /// Unpack what `spec` asks for from `input` under `root`; returns the
 /// local path (or glob) to read instead.
 pub fn unpack<R: Read + Seek>(spec: &Spec, input: R, root: &Path) -> Result<PathBuf> {
-    let id: String = Sha256::digest(spec.archive.as_bytes())
-        .iter()
-        .take(8)
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let dest = root.join(id);
+    // `root` is one fetch's own folder, so nothing from an earlier query is ever read.
+    let dest = root.to_path_buf();
     std::fs::create_dir_all(&dest)?;
     let mut un = Unpack {
         spec,
@@ -332,6 +327,10 @@ impl Ranged {
             let req = self.http.get(self.url.clone()).header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
             let res = signed(req, &self.url, self.cred.as_ref())?.send().await.context("cannot reach the archive")?;
             let status = res.status();
+            if status.is_redirection() {
+                // Not followed: the new address has not been checked against the allowlist or the source's scope.
+                bail!("the archive's address redirects elsewhere ({status}); use its final address");
+            }
             if !status.is_success() {
                 bail!("the archive could not be read ({status})");
             }
@@ -345,7 +344,17 @@ impl Ranged {
             if status == reqwest::StatusCode::OK && whole.is_none_or(|n| n > CHUNK) {
                 bail!("this server does not allow partial downloads; download the archive and read it from a local path");
             }
-            Ok((status, total.or(whole), res.bytes().await?.to_vec()))
+            // Never trust the server to send only what was asked for.
+            let limit = if status == reqwest::StatusCode::OK { CHUNK } else { end - start + 1 };
+            let mut res = res;
+            let mut body = Vec::new();
+            while let Some(part) = res.chunk().await.context("the download was cut off")? {
+                if (body.len() + part.len()) as u64 > limit {
+                    bail!("the server sent more than was asked for");
+                }
+                body.extend_from_slice(&part);
+            }
+            Ok((status, total.or(whole), body))
         })
     }
 
@@ -355,7 +364,11 @@ impl Ranged {
             .context("archives over the network need the async runtime")?;
         let mut me = Self {
             rt,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(120))
+                .build()?,
             url,
             cred,
             len: 0,

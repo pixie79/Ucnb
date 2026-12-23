@@ -109,6 +109,14 @@ pub enum NetworkMode {
     Enforce,
 }
 
+/// Plain HTTP is only acceptable to this machine. The host is parsed:
+/// `http://localhost.evil.test` is not loopback.
+fn is_loopback_http(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+    })
+}
+
 /// `scheme://host/` of a URL: the finest rule DuckDB applies reliably
 /// (it matches a path as text, so `/ok/../other` passes an `/ok/` rule).
 fn host_level(url: &str) -> Option<String> {
@@ -280,9 +288,7 @@ impl Config {
                 bail!("workspaces.{name}.prefix may only use letters, digits and _");
             }
             ws.host = ws.host.trim().trim_end_matches('/').to_owned();
-            let loopback =
-                ws.host.starts_with("http://127.0.0.1") || ws.host.starts_with("http://localhost");
-            if !ws.host.starts_with("https://") && !loopback {
+            if !ws.host.starts_with("https://") && !is_loopback_http(&ws.host) {
                 bail!("workspaces.{name}.host must start with https://");
             }
             if let Some(id) = &ws.oauth_client_id
@@ -342,12 +348,16 @@ impl Config {
                 None => bail!("set genie.{name}.workspace to the workspace that holds the space"),
             }
         }
-        for (name, src) in &cfg.sources {
+        for (name, src) in &mut cfg.sources {
+            // A scope is matched as a prefix: end it at a boundary, so
+            // `https://host` cannot also cover `https://host.evil.test`.
+            if !src.scope.ends_with('/') {
+                src.scope.push('/');
+            }
             if name.is_empty() || !is_ident(name) {
                 bail!("source name {name:?} may only use letters, digits and _");
             }
-            let loopback = src.scope.starts_with("http://127.0.0.1")
-                || src.scope.starts_with("http://localhost");
+            let loopback = is_loopback_http(&src.scope);
             let scheme_ok = match src.kind {
                 SourceKind::S3 => src.scope.starts_with("s3://"),
                 // A bearer token must not travel in clear text.
@@ -542,6 +552,26 @@ mod tests {
         );
         let c = Config::parse(&ok).unwrap();
         assert_eq!(c.sources.len(), 3);
+        // Scopes end at a boundary, whatever was typed.
+        assert_eq!(c.sources["files"].scope, "sshfs://files.x.test/");
+        let bare =
+            Config::parse("[sources.a]\nkind='http'\nscope='https://api.x.test'\nsecret='env:K'")
+                .unwrap();
+        assert_eq!(bare.sources["a"].scope, "https://api.x.test/");
+        assert!(
+            Config::parse("[sources.a]\nkind='http'\nscope='http://127.0.0.1:9/'\nsecret='env:K'")
+                .is_ok()
+        );
+        for lookalike in [
+            "http://localhost.evil.test/",
+            "http://127.0.0.1.evil.test/",
+            "http://localhost@evil.test/",
+        ] {
+            let src = format!("[sources.a]\nkind='http'\nscope='{lookalike}'\nsecret='env:K'");
+            assert!(Config::parse(&src).is_err(), "{lookalike}");
+            let ws = format!("[workspaces.w]\nhost='{lookalike}'\ncatalogs=['c']");
+            assert!(Config::parse(&ws).is_err(), "{lookalike}");
+        }
         assert_eq!(c.sources["ref"].kind, SourceKind::S3);
         for bad in [
             "[sources.a]\nkind='s3'\nscope='https://b/'\nsecret='env:K'",

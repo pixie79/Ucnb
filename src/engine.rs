@@ -60,6 +60,15 @@ pub struct Engine {
     fetchers: Mutex<Vec<(String, crate::archive::Cred)>>,
 }
 
+/// Unpacked archive members for one query; deleted when the query ends.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // Unpacked data does not outlive the process.
@@ -193,8 +202,20 @@ impl Engine {
     /// given an `id` can be stopped with [`Engine::cancel`].
     /// Fetch the members of archives that `text` names and point the SQL
     /// at the local copies.
-    fn with_archives(&self, text: &str) -> Result<String> {
-        crate::archive::rewrite(text, |spec| {
+    fn with_archives(&self, text: &str) -> Result<(String, Scratch)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // One folder per query and per archive in it: queries never see each other's files.
+        let scratch = Scratch(
+            self.archives.join(
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .to_string(),
+            ),
+        );
+        let mut n = 0;
+        // shortcut: Stop does not interrupt a download in progress (requests time out after 120 s), make it cancellable if archives get slow.
+        let text = crate::archive::rewrite(text, |spec| {
+            n += 1;
+            let root = scratch.0.join(n.to_string());
             let poisoned = |_| anyhow!("engine lock poisoned");
             let sources = self.fetchers.lock().map_err(poisoned)?.clone();
             let allowed = self
@@ -202,13 +223,15 @@ impl Engine {
                 .lock()
                 .map_err(|_| anyhow!("engine lock poisoned"))?
                 .clone();
-            crate::archive::fetch(spec, &self.archives, &sources, allowed.as_deref())
+            crate::archive::fetch(spec, &root, &sources, allowed.as_deref())
                 .with_context(|| format!("archive {}", spec.archive))
-        })
+        })?;
+        Ok((text, scratch))
     }
 
     pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
-        let text = &self.with_archives(text)?;
+        let (text, _scratch) = self.with_archives(text)?;
+        let text = &text;
         let started = Instant::now();
         let conn = self.conn()?;
         if let Some(id) = id {
@@ -268,7 +291,8 @@ impl Engine {
             Some("json") => "JSON",
             _ => bail!("output file must end in .csv, .parquet or .json"),
         };
-        let text = &self.with_archives(text)?;
+        let (text, _scratch) = self.with_archives(text)?;
+        let text = &text;
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;
         let last = self.lead_in(&conn, text, read_only)?;
@@ -532,6 +556,38 @@ mod tests {
 
     fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
         cells.iter().map(|c| c.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn each_archive_query_gets_its_own_folder_and_cleans_up() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        w.start_file("a.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"x\n1\n").unwrap();
+        w.finish().unwrap();
+        let e = Engine::open(100).unwrap();
+        let p = path.display();
+        let listing = e
+            .run(&format!("SELECT name FROM 'zip://{p}'"), true, None)
+            .unwrap();
+        assert_eq!(text(&listing), [row(&[Some("a.csv")])]);
+        // The listing file of the query before is not there to be matched.
+        let all = e
+            .run(
+                &format!("SELECT count(*) FROM read_csv('zip://{p}/**.csv', filename = true)"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(text(&all), [row(&[Some("1")])]);
+        assert_eq!(
+            std::fs::read_dir(&e.archives).unwrap().count(),
+            0,
+            "nothing is left behind"
+        );
     }
 
     #[test]

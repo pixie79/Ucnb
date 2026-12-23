@@ -254,9 +254,11 @@ SELECT * FROM 'zip:///home/me/downloads/day.zip';
   fetched with the credential of the `[sources]` entry that covers it;
   S3 needs `region` set on that source. Not yet: archives on SFTP or in
   Unity Catalog volumes, and password-protected zips.
-- Files are unpacked into a private temporary folder that is deleted
-  when ucnb exits. Each query fetches again; nothing is cached between
-  queries.
+- Files are unpacked into a private temporary folder for that query,
+  deleted when the query ends. Nothing is cached between queries.
+- An archive address that redirects is refused; use the final address.
+  **Stop** does not interrupt a download in progress (each request times
+  out after two minutes).
 - Guards: a member cannot be written outside that folder, and one query
   may unpack at most 50 GB and 50,000 files.
 - **S3 partial reads are only tested against a stand-in**, which does not

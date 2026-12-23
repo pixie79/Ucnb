@@ -115,8 +115,18 @@ async fn main() -> Result<()> {
     }
     if !only.is_empty() {
         cfg.workspaces.retain(|name, _| only.contains(name));
-        // A source whose secret lives in a workspace left out cannot be set up.
+        // Whatever belongs to a workspace left out goes with it.
         let workspaces = &cfg.workspaces;
+        cfg.genie.retain(|_, g| {
+            g.workspace
+                .as_ref()
+                .is_none_or(|w| workspaces.contains_key(w))
+        });
+        cfg.ai = cfg.ai.take().filter(|ai| {
+            ai.workspace
+                .as_ref()
+                .is_none_or(|w| workspaces.contains_key(w))
+        });
         cfg.sources.retain(|name, src| {
             let keep = match src.secret.as_deref().map(SecretRef::parse) {
                 Some(Ok(SecretRef::Databricks { workspace, .. })) => {
