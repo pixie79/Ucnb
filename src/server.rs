@@ -21,6 +21,7 @@ use crate::config::{Config, Source, Workspace};
 use crate::dbx;
 use crate::engine::Engine;
 use crate::ipynb::{self, Notebook};
+use crate::python;
 use crate::sources;
 use crate::sql::{self, BuildSpec, TableRef};
 
@@ -75,6 +76,16 @@ pub struct App {
     pub port: u16,
     /// For downloads from cloud storage: carries no Databricks credentials.
     http: reqwest::Client,
+    py: Py,
+}
+
+/// The Python process behind Python cells: one at a time.
+#[derive(Default)]
+struct Py {
+    kernel: tokio::sync::Mutex<Option<python::Kernel>>,
+    /// The running kernel's callback token, readable while a cell runs.
+    token: Mutex<Option<String>>,
+    stop: tokio::sync::Notify,
 }
 
 pub fn new_session_token() -> Result<String> {
@@ -120,6 +131,7 @@ impl App {
             session,
             port,
             http: reqwest::Client::new(),
+            py: Py::default(),
         }))
     }
 
@@ -362,6 +374,7 @@ async fn status(State(app): S) -> Json<Value> {
         "max_rows": app.cfg.server.max_rows,
         "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
+        "python": app.cfg.python.enabled,
         "network": json!({"mode": app.cfg.network.mode, "allowed": app.cfg.allowed()}),
         // Never the credential or where it is kept: only what and whether.
         "sources": app.sources.iter().map(|(name, src)| json!({
@@ -487,6 +500,111 @@ async fn query(State(app): S, Json(b): Json<QueryBody>) -> std::result::Result<R
         ),
     ];
     Ok((headers, result.to_ipc()?).into_response())
+}
+
+#[derive(Deserialize)]
+struct PyBody {
+    code: String,
+    /// The user agreed, in this browser tab, to run Python for this notebook.
+    #[serde(default)]
+    consent: bool,
+}
+
+/// Run one Python cell, starting the Python process on first use.
+async fn py_run(State(app): S, Json(b): Json<PyBody>) -> Api {
+    if !app.cfg.python.enabled {
+        return Err(anyhow!(
+            "Python cells are off. Set enabled = true under [python] in the config to use them."
+        )
+        .into());
+    }
+    let mut slot = app.py.kernel.lock().await;
+    if slot.is_none() {
+        // Nothing from a notebook file can start Python: only a person saying yes.
+        if !b.consent {
+            return Err(anyhow!("Python has not been allowed for this notebook yet").into());
+        }
+        let cache = crate::extensions::cache_root().with_file_name("python");
+        let python = python::prepare(&cache, &app.cfg.python.packages).await?;
+        let callback = format!("http://127.0.0.1:{}/py/sql", app.port);
+        let kernel = python::Kernel::start(&python, &callback, app.cfg.server.max_rows)?;
+        *app.py.token.lock().map_err(|_| anyhow!("lock poisoned"))? = Some(kernel.token.clone());
+        *slot = Some(kernel);
+    }
+    let kernel = slot.as_mut().context("no Python process")?;
+    let started = std::time::Instant::now();
+    let reply = tokio::select! {
+        reply = kernel.run(&b.code) => reply,
+        () = app.py.stop.notified() => Err(anyhow!("Python was stopped. Its variables are gone: run the earlier cells again.")),
+    };
+    match reply {
+        Ok(reply) => {
+            let mut out = json!(reply);
+            out["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+            Ok(Json(out))
+        }
+        Err(e) => {
+            // Stopped or broken: the process is ended and its token with it.
+            *slot = None;
+            if let Ok(mut token) = app.py.token.lock() {
+                *token = None;
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// End the Python process, whether or not a cell is running.
+async fn py_stop(State(app): S) -> Json<Value> {
+    app.py.stop.notify_waiters();
+    if let Ok(mut slot) = app.py.kernel.try_lock() {
+        *slot = None;
+        if let Ok(mut token) = app.py.token.lock() {
+            *token = None;
+        }
+    }
+    Json(json!({"stopped": true}))
+}
+
+#[derive(Deserialize)]
+struct PySqlBody {
+    sql: String,
+}
+
+/// `ucnb.sql()` from a Python cell. Not under `/api/`: it is authorised by
+/// the running kernel's own token, never the browser's, and is read-only.
+async fn py_sql(
+    State(app): S,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<PySqlBody>,
+) -> std::result::Result<Response, ApiError> {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let expected = app.py.token.lock().ok().and_then(|t| t.clone());
+    if !expected.is_some_and(|t| same(given.as_bytes(), t.as_bytes())) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "not the running Python process".into(),
+        ));
+    }
+    let engine = Arc::clone(&app.engine);
+    let result = tokio::task::spawn_blocking(move || engine.run(&b.sql, true, None)).await??;
+    if result.truncated {
+        // A cut-off table would make every sum and count in Python quietly wrong.
+        return Err(anyhow!(
+            "this query returns more than {} rows; aggregate or filter in SQL, add a LIMIT, or raise max_rows in the config",
+            app.cfg.server.max_rows
+        )
+        .into());
+    }
+    Ok((
+        [(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM))],
+        result.to_ipc()?,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -736,6 +854,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/status", get(status))
         .route("/api/auth/connect", post(auth_connect))
         .route("/api/auth/browser", post(auth_browser))
+        .route("/api/py/run", post(py_run))
+        .route("/api/py/stop", post(py_stop))
+        .route("/py/sql", post(py_sql))
         .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))

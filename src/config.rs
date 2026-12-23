@@ -59,6 +59,14 @@ prefix = "prod_"
 # mode = "enforce"
 # allow = ["s3://my-uc-table-bucket/", "/home/me/data/"]
 
+# Python cells. Off by default: Python runs on this computer with your own
+# access to files and the network (it is not sandboxed). It needs `uv`
+# installed. Data is reached with ucnb.sql("..."), which returns a
+# pyarrow.Table; ucnb's credentials are never given to Python.
+# [python]
+# enabled = true
+# packages = ["pandas", "numpy"]
+
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
 # space_id = "<genie-space-id>"
@@ -86,6 +94,22 @@ pub struct Config {
     /// Which hosts and folders SQL may reach.
     #[serde(default)]
     pub network: Network,
+    /// Python cells.
+    #[serde(default)]
+    pub python: Python,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Python {
+    /// Off unless switched on: a Python cell runs code on this computer
+    /// with the user's own access to files and the network.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Extra packages for Python cells, as pip requirements (`pandas`,
+    /// `numpy>=2`). pyarrow is always there.
+    #[serde(default)]
+    pub packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -405,6 +429,23 @@ impl Config {
                 bail!("sources.{name} needs a username");
             }
         }
+        for p in &cfg.python.packages {
+            // Names and version ranges only: no URLs, paths or options for uv.
+            let plain = !p.is_empty()
+                && p.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.[],<>=!~".contains(c));
+            if !plain {
+                bail!(
+                    "python.packages entry {p:?} must be a package name with an optional version range, e.g. \"pandas>=2\""
+                );
+            }
+        }
+        if cfg.python.enabled && cfg.network.mode == NetworkMode::Enforce {
+            bail!(
+                "python.enabled cannot be used with network.mode = \"enforce\": the allowlist does not cover what Python does"
+            );
+        }
         for entry in &mut cfg.network.allow {
             let folder = Path::new(entry.as_str()).is_absolute();
             let whole_host = host_level(entry)
@@ -551,6 +592,29 @@ mod tests {
             let text = format!("[network]\nallow=[\"{bad}\"]");
             assert!(Config::parse(&text).is_err(), "should reject: {bad}");
         }
+    }
+
+    #[test]
+    fn python_is_off_by_default_and_packages_are_plain_names() {
+        assert!(!Config::parse("").unwrap().python.enabled);
+        let c = Config::parse(
+            "[python]\nenabled=true\npackages=['pandas>=2,<3', 'numpy', 'polars[numpy]']",
+        )
+        .unwrap();
+        assert!(c.python.enabled && c.python.packages.len() == 3);
+        for bad in [
+            "git+https://x.test/p.git",
+            "--index-url=https://x.test",
+            "/tmp/pkg",
+            "pandas; import os",
+            "",
+            "p @ https://x.test/p.whl",
+        ] {
+            let text = format!("[python]\npackages=[\"{bad}\"]");
+            assert!(Config::parse(&text).is_err(), "should reject: {bad}");
+        }
+        // Python is not covered by the network allowlist, so the two cannot be combined.
+        assert!(Config::parse("[python]\nenabled=true\n[network]\nmode='enforce'").is_err());
     }
 
     #[test]

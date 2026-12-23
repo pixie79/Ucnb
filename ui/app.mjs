@@ -114,6 +114,7 @@ const toDto = () => ({
 });
 
 function loadNotebook(dto, name) {
+  resetPython();
   state.raw = dto.raw ?? null;
   state.cells = dto.cells.map((c) => ({ ...newCell(c.kind), source: c.source, ucnb: c.ucnb || {}, raw: c.raw ?? null }));
   state.active = null;
@@ -173,7 +174,8 @@ function setMode(cell, mode) {
 
 function renderCell(cell) {
   const mode = modeOf(cell);
-  const label = { sql: 'Query', markdown: 'Text', other: 'Code kept from another tool (not run here)' }[cell.kind];
+  const pythonOn = cell.kind === 'python' && state.status?.python;
+  const label = { sql: 'Query', markdown: 'Text', python: pythonOn ? 'Python' : 'Python (switched off in the config, not run here)', other: 'Code kept from another tool (not run here)' }[cell.kind];
   const bar = h('div', { class: 'bar' }, h('b', {}, label));
   if (cell.kind === 'sql') {
     put(bar, 
@@ -183,6 +185,7 @@ function renderCell(cell) {
       (cell.runBtn = h('button', { class: 'primary', onclick: () => run(cell) }, cell.running ? STOP : RUN)),
     );
   }
+  if (pythonOn) put(bar, (cell.runBtn = h('button', { class: 'primary', onclick: () => run(cell) }, cell.running ? STOP : RUN)));
   put(bar, 
     h('span', { class: 'grow' }),
     h('button', { class: 'small', 'aria-label': 'Move cell up', onclick: () => move(cell, -1) }, '↑'),
@@ -197,9 +200,11 @@ function renderCell(cell) {
       value: cell.source, 'aria-label': 'Text', placeholder: 'Notes…',
       oninput: (e) => { cell.source = e.target.value; markDirty(); },
     }));
-  } else if (cell.kind === 'other') {
+  } else if (cell.kind === 'other' || (cell.kind === 'python' && !pythonOn)) {
     body.classList.add('other');
     put(body, h('pre', {}, cell.source));
+  } else if (cell.kind === 'python') {
+    editor(cell, body, null, 'Python');
   } else if (mode === 'build') {
     buildBody(cell, body);
   } else if (mode === 'ask') {
@@ -233,13 +238,13 @@ function renderCell(cell) {
   return el;
 }
 
-function editor(cell, host) {
+function editor(cell, host, mode = 'text/x-sql', language = 'SQL') {
   const runIt = () => { if (!cell.running) run(cell); };
   const cm = CodeMirror(host, {
-    value: cell.source, mode: 'text/x-sql', lineNumbers: true, lineWrapping: true, viewportMargin: Infinity,
+    value: cell.source, mode, indentUnit: 4, lineNumbers: true, lineWrapping: true, viewportMargin: Infinity,
     extraKeys: { 'Ctrl-Enter': runIt, 'Cmd-Enter': runIt },
   });
-  cm.getInputField().setAttribute('aria-label', 'SQL (Ctrl or Cmd + Enter runs)');
+  cm.getInputField().setAttribute('aria-label', `${language} (Ctrl or Cmd + Enter runs)`);
   cm.on('change', () => { cell.source = cm.getValue(); markDirty(); });
   cell.cm = cm;
   requestAnimationFrame(() => cm.refresh());
@@ -469,7 +474,53 @@ function addToCell(cell, item) {
 }
 
 // ---- running and results --------------------------------------------------
+/** Python runs on this computer as the user, so a person must say yes once per notebook. */
+function allowPython() {
+  state.pythonOk ||= window.confirm(
+    'Run Python from this notebook on your computer?\n\n'
+    + 'Python cells are not sandboxed: the code can read your files and use the network. '
+    + 'Only continue if you trust where this notebook came from.');
+  return state.pythonOk;
+}
+
+/** A new notebook starts with no Python process and no consent. */
+function resetPython() {
+  if (state.pythonOk) api('POST', '/api/py/stop', {}).catch(() => {});
+  state.pythonOk = false;
+}
+
+async function runPython(cell) {
+  if (cell.running) {
+    // Stop ends the Python process: there is no gentler way to interrupt a cell.
+    api('POST', '/api/py/stop', {}).catch(fail);
+    return;
+  }
+  if (!cell.source.trim()) return;
+  if (!allowPython()) return;
+  cell.running = true;
+  cell.error = null;
+  cell.runBtn.textContent = STOP;
+  renderOutput(cell);
+  try {
+    const r = await api('POST', '/api/py/run', { code: cell.source, consent: true });
+    cell.error = r.error;
+    cell.printed = [r.stdout, r.text].filter(Boolean).join(r.stdout && !r.stdout.endsWith('\n') ? '\n' : '');
+    cell.result = r.arrow ? {
+      ...fromArrow(Arrow.tableFromIPC(Uint8Array.from(atob(r.arrow), (c) => c.charCodeAt(0))), Arrow),
+      truncated: r.truncated, elapsed_ms: r.elapsed_ms,
+    } : null;
+  } catch (e) {
+    cell.error = e.message;
+    cell.printed = '';
+    cell.result = null;
+  }
+  cell.running = false;
+  cell.runBtn.textContent = RUN;
+  renderOutput(cell);
+}
+
 async function run(cell) {
+  if (cell.kind === 'python') return runPython(cell);
   if (cell.kind !== 'sql') return;
   if (cell.running) {
     // The button is "Stop" while a query runs.
@@ -501,6 +552,7 @@ async function run(cell) {
 function renderOutput(cell) {
   const out = h('div');
   if (cell.running) put(out, h('div', { class: 'meta', role: 'status' }, 'Running…'));
+  if (cell.kind === 'python' && cell.printed) put(out, h('pre', { class: 'printed' }, cell.printed));
   if (cell.error) put(out, h('pre', { class: 'error', role: 'alert' }, cell.error));
   if (cell.kind === 'sql' && modeOf(cell) === 'build' && cell.source) {
     put(out, h('details', {}, h('summary', {}, 'SQL this builds'),
@@ -707,6 +759,7 @@ function showStatus(s) {
   conn.className = ok ? 'ok' : 'bad';
   for (const b of document.querySelectorAll('.needs-ws')) b.disabled = !all.length;
   for (const b of document.querySelectorAll('.needs-genie')) b.hidden = !s.genie.length;
+  for (const b of document.querySelectorAll('.needs-python')) b.hidden = !s.python;
   // Ask cells show whether a model is available, so redraw if that changed.
   if (before && (!!before.ai !== !!s.ai || before.genie.join() !== s.genie.join())) renderAll();
 }
@@ -846,7 +899,7 @@ $('conn').onclick = connectionDialog;
 for (const btn of document.querySelectorAll('[data-add]')) {
   btn.onclick = () => {
     const kind = btn.dataset.add;
-    const cell = kind === 'markdown' ? newCell('markdown') : newCell('sql', kind);
+    const cell = kind === 'markdown' || kind === 'python' ? newCell(kind) : newCell('sql', kind);
     state.cells.push(cell);
     markDirty();
     $('cells').append(renderCell(cell));
