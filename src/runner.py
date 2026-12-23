@@ -145,9 +145,13 @@ def _load_sqldf(rev):
     saw, fetched once and never a re-run of the query.
     """
     global _sqldf_rev
-    if rev is None or rev == _sqldf_rev:
+    if rev == _sqldf_rev:
         return
     _sqldf_rev = rev
+    if rev is None:
+        # ucnb keeps only the newest few notebooks' results; an old table must not pass for current.
+        _scope["_sqldf"] = _NoSqldf("this notebook's last SQL result is no longer kept; run the SQL cell again")
+        return
     try:
         _scope["_sqldf"] = pa.ipc.open_stream(_call("/sqldf", {})).read_all()
     except RuntimeError as e:

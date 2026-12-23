@@ -480,13 +480,20 @@ async fn a_query_can_be_cancelled_over_http() {
                 .await
         })
     };
-    // Let the statement get going, then stop it.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let (_, b) = Call::new("POST", "/api/cancel")
-        .body(json!({"id": "q"}))
-        .send(&app)
-        .await;
-    assert_eq!(b["cancelled"], true, "the query should be running");
+    // Stop it once it is running: how long that takes depends on the machine, so ask until it is.
+    let mut cancelled = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, b) = Call::new("POST", "/api/cancel")
+            .body(json!({"id": "q"}))
+            .send(&app)
+            .await;
+        if b["cancelled"] == true {
+            cancelled = true;
+            break;
+        }
+    }
+    assert!(cancelled, "the query should be running");
     let (s, b) = slow.await.unwrap();
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(b["error"], "Query cancelled.");

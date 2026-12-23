@@ -335,6 +335,9 @@ total
     notebook, as a `pyarrow.Table`. It is the result you saw, not a
     second run of the query. If that result was cut at `max_rows`,
     using `_sqldf` is an error that says so, rather than a short table.
+    In a job with `--out-dir` it is read from the SQL cell's Parquet
+    file, so it has that file's types (a sum of integers arrives as a
+    float, as Parquet has no 128-bit integer).
   - `ucnb.table("name", data)` makes a pyarrow, pandas or polars table
     readable by later SQL cells as `name`, like
     `createOrReplaceTempView`. It is a local table inside ucnb: it

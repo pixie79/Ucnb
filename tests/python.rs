@@ -271,6 +271,19 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
     // Two threads giving the same table name do not trip over each other's file.
     let both = s.run("import threading\nts = [threading.Thread(target=ucnb.table, args=('twice', pa.table({'n': [i] * 1000}))) for i in range(4)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nucnb.sql('SELECT count(*)::INT AS c, count(DISTINCT n)::INT AS k FROM twice').to_pylist()").await;
     assert_eq!(both["text"], "[{'c': 1000, 'k': 1}]", "{both}");
+    // Only the newest few notebooks' results are kept. One that has been dropped is
+    // said to be gone, not quietly served from Python's old copy.
+    for other in 0..8 {
+        let q = cell("SELECT 1", &format!("other-{other}"));
+        assert_eq!(s.post("/api/query", q).await.0, 200);
+    }
+    let gone = s.run("_sqldf.num_rows").await;
+    assert!(
+        gone["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no longer kept")),
+        "{gone}"
+    );
     // A result cut at max_rows is refused when used, with the reason, and other cells still run.
     assert_eq!(
         s.post("/api/query", cell("SELECT * FROM range(1000)", "nb-1"))
