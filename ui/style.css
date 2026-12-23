@@ -93,3 +93,5 @@ dialog input[type=text], dialog input[type=password] { flex: 1; min-width: 200px
 dialog ul { list-style: none; padding: 0; margin: 0; max-height: 50vh; overflow: auto; }
 dialog li button { width: 100%; text-align: left; margin: 2px 0; }
 @media (max-width: 800px) { main { grid-template-columns: 1fr; } nav { position: static; max-height: 240px; border-right: 0; border-bottom: 1px solid var(--line); } }
+
+pre.printed { margin: 6px 0; white-space: pre-wrap; }

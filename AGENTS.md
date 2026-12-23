@@ -19,6 +19,7 @@ this way.
 | `src/dbx.rs` | Databricks REST: notebooks, Ask, Genie |
 | `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
 | `src/archive.rs` | `zip://` and `tar://`: partial downloads, safe unpacking, SQL rewriting |
+| `src/python.rs`, `src/runner.py` | Python cells: the uv environment, the Python process and its protocol |
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
@@ -66,6 +67,11 @@ a new ADR.
     source's scope. Scopes always end in `/`. Archive downloads never
     follow redirects and never accept more bytes than they asked for.
     Each query unpacks into its own folder, removed when the query ends.
+11. Python cells run unsandboxed, so: off unless `python.enabled`; a kernel
+    only starts on a request carrying the user's consent; never together
+    with the network allowlist; Python's environment is cleared; and
+    `/py/sql` accepts only the running kernel's own token, is read-only
+    and refuses a truncated result.
 
 ## Dependencies
 

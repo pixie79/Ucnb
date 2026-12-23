@@ -24,7 +24,7 @@ pub struct Embedded {
 
 include!(concat!(env!("OUT_DIR"), "/embedded_extensions.rs"));
 
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))

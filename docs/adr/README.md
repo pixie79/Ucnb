@@ -19,7 +19,7 @@ _Do not edit by hand — re-run the script after adding or changing an ADR._
 | [0008](0008-embed-duckdb-extension-files-in-the-binary-for-firewalled-networks.md) | Embed DuckDB extension files in the binary for firewalled networks | For Review | HIGH | 2026-12-23 |
 | [0009](0009-offer-a-job-mode-on-the-same-binary.md) | Offer a job mode on the same binary | For Review | MEDIUM | 2026-12-23 |
 | [0010](0010-cache-genie-answers-in-local-duckdb-and-keep-genie-s-sql-in-the-cell.md) | Cache Genie answers in local DuckDB and keep Genie's SQL in the cell | For Review | MEDIUM | 2026-12-23 |
-| [0011](0011-we-are-considering-translating-simple-python-and-running-the-rest-in-a-uv-child-process.md) | We are considering translating simple Python and running the rest in a uv child process | Draft | HIGH | 2026-12-23 |
+| [0011](0011-run-python-cells-in-a-uv-environment-whose-only-data-path-is-ucnb.md) | Run Python cells in a uv environment whose only data path is ucnb | For Review | HIGH | 2026-12-23 |
 | [0012](0012-name-external-sources-in-config-and-resolve-their-credentials-from-a-secret-store.md) | Name external sources in config and resolve their credentials from a secret store | For Review | HIGH | 2026-12-23 |
 | [0013](0013-compile-shared-rust-functions-into-the-binary.md) | Compile shared Rust functions into the binary | For Review | LOW | 2026-12-23 |
 | [0014](0014-hold-dependencies-for-48-hours-and-never-build-on-yanked-crates.md) | Hold dependencies for 48 hours and never build on yanked crates | For Review | MEDIUM | 2026-12-23 |

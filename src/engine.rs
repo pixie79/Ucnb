@@ -241,10 +241,22 @@ impl Engine {
     }
 
     pub fn run(&self, text: &str, read_only: bool, id: Option<&str>) -> Result<QueryResult> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.run_stoppable(text, read_only, id, stop)
+    }
+
+    /// As `run`, with a stop flag the caller owns: once it is set, even
+    /// before this is called, the query does not go on.
+    pub fn run_stoppable(
+        &self,
+        text: &str,
+        read_only: bool,
+        id: Option<&str>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<QueryResult> {
         let started = Instant::now();
         let conn = self.conn()?;
         // Registered before any archive is fetched, so Stop works from the first moment.
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(id) = id {
             let mut map = self
                 .running
@@ -576,6 +588,18 @@ mod tests {
 
     fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
         cells.iter().map(|c| c.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn a_query_whose_owner_already_stopped_never_runs() {
+        let e = Engine::open(100).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = e.run_stoppable("SELECT 1", true, Some("q"), stop).err();
+        assert_eq!(
+            err.map(|e| e.to_string()).as_deref(),
+            Some("Query cancelled.")
+        );
+        assert!(!e.cancel("q"), "nothing is left registered");
     }
 
     #[test]

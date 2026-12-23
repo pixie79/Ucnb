@@ -110,6 +110,7 @@ A single `[workspace]` block still works and is named `default`.
 | `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
 | `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
 | `network.mode`, `network.allow` | `"enforce"` limits SQL to the configured workspaces and sources plus the hosts, buckets and folders in `allow`. Default `"off"`. See "Limiting what SQL can reach". |
+| `python.enabled`, `python.packages` | Switch Python cells on (default off) and list extra packages. See "Python cells". |
 | `workspaces.<name>.oauth_client_id` | OAuth client for **Sign in with browser**. Default `databricks-cli`. |
 
 A prefixed name such as `prod_main` exists only inside ucnb, so a cell
@@ -299,6 +300,49 @@ Things to know:
   itself, not by SQL, and only ever go to the configured workspaces and
   AWS.
 - If the list cannot be switched on, ucnb stops rather than run without it.
+
+## Python cells
+
+Off by default. Switch them on in the config, and install
+[uv](https://docs.astral.sh/uv/):
+
+```toml
+[python]
+enabled = true
+packages = ["pandas", "numpy"]
+```
+
+A Python cell keeps its variables from cell to cell, like a notebook.
+Data is reached through ucnb:
+
+```python
+import ucnb
+t = ucnb.sql("SELECT sport, stake FROM prod_main.bets.settled WHERE day = '2026-12-23'")
+total = 0
+for row in t.to_pylist():
+    total += row["stake"]
+total
+```
+
+- `ucnb.sql()` returns a `pyarrow.Table` and is always read-only. A query
+  that returns more than `max_rows` rows is an error, not a cut-off
+  table, so a sum in Python is never quietly wrong.
+- If the last line of a cell is a table (pyarrow, pandas or polars), it
+  is shown in the grid and can be charted. Anything else is printed.
+- **Python is not sandboxed.** It runs on your computer as you: it can
+  read your files and use the network. So ucnb asks once per notebook
+  before running any Python, and only run notebooks you trust.
+- What ucnb does do: Python gets none of ucnb's environment (no
+  Databricks or cloud credentials) and its own empty home folder, and it
+  can only query through a token made for that one process.
+- Python cannot be switched on together with `network.mode = "enforce"`,
+  because the allowlist does not cover what Python does.
+- **Stop** ends the Python process, so its variables are lost. Opening or
+  starting another notebook does the same.
+- Not yet: PySpark code is not translated to SQL, job mode (`ucnb run`)
+  still skips PySpark translation and a sandbox for Python cells, and there is no `display()` or plotting.
+- The first run builds a Python environment with uv (it needs your
+  package index); later starts reuse it.
 
 ## Built-in functions
 

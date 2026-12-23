@@ -76,6 +76,12 @@ build needed.
 UCNB_BIN=target/release/ucnb node tests/e2e-sources.mjs
 ```
 
+Python cells, with a real Python from uv (skipped if uv is missing):
+
+```zsh
+UCNB_BIN=target/debug/ucnb node tests/e2e-python.mjs
+```
+
 ## 5. Dependencies
 
 ```zsh
