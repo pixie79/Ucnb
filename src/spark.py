@@ -75,6 +75,13 @@ class _Connection:
         return self._last.description if self._last else None
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _fold(name):
+    return name.translate(_ASCII_LOWER)
+
+
 class _Catalog(DuckDBCatalog):
     def get_columns(self, table):
         # One row whatever the table's width, so a wide table is not cut by max_rows.
@@ -107,9 +114,9 @@ class _Catalog(DuckDBCatalog):
         if len(parts) == 2:
             # `a.t` is a table in catalog `a` if there is such a catalog, else in schema `a` here.
             # shortcut: assumes that catalog's schema is `main`; give all three parts otherwise.
-            # Names are matched as DuckDB matches them, whatever their case.
-            known = "SELECT list(database_name) AS found FROM duckdb_databases() WHERE lower(database_name) = lower(%s)"
-            found = self.session._run(known % exp.Literal.string(parts[0]).sql(dialect="duckdb")).column("found")[0].as_py()
+            # Names are matched as DuckDB matches them: A-Z and a-z are the same, nothing else is.
+            catalogs = self.session._run("SELECT list(database_name) AS names FROM duckdb_databases()")
+            found = [n for n in catalogs.column("names")[0].as_py() or [] if _fold(n) == _fold(parts[0])]
             catalog, schema = (found[0], "main") if found else (catalog, parts[0])
         return exp.table_(parts[-1], db=schema, catalog=catalog, quoted=True)
 
@@ -153,6 +160,13 @@ class _Session(DuckDBSession):
     @_last_result.setter
     def _last_result(self, value):
         pass
+
+    def range(self, start, end=None, step=1, numPartitions=None):
+        # As a query, so a limit or filter applies before any rows exist
+        # (SQLFrame's own builds every row as a Python list first).
+        if end is None:
+            start, end = 0, start
+        return self.sql("SELECT range AS id FROM range(%d, %d, %d)" % (int(start), int(end), int(step)))
 
     def _to_sql(self, sql, **kwargs):
         if self._dialect is None:

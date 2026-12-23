@@ -195,6 +195,10 @@ _displayed = None
 def display(value):
     """Like Databricks: show a table as the cell's result. Anything else is printed."""
     global _displayed
+    if threading.current_thread() is not threading.main_thread():
+        # A cell's result is set by the cell, not by a thread an earlier cell left running.
+        print(value)
+        return
     # Each table's own answer: not left over from the one displayed before it.
     _preview.cut = False
     table = _as_table(value, shown=True)
@@ -277,6 +281,7 @@ def _run(code, sqldf=None):
         # Drop the runner's own frames; keep the cell's.
         reply["error"] = "".join([lines[0]] + [l for l in lines[1:] if "runner.py" not in l]).strip()
     reply["stdout"] = out.getvalue()[:1_000_000]
+    _displayed = None  # not held on to between cells
     return reply
 
 

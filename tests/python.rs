@@ -716,6 +716,32 @@ async fn spark_code_runs_as_sql_through_ucnb() {
             .await["text"],
         "(3, 3)"
     );
+    // spark.range is a query, so a limit applies before any row exists.
+    assert_eq!(
+        s.run(
+            "[r[0] for r in spark.range(2, 10, 3).collect()], spark.range(10**12).limit(2).count()"
+        )
+        .await["text"],
+        "([2, 5, 8], 2)"
+    );
+    // Only the cell itself sets its result: a thread's display() is printed, not kept for later.
+    let stray = s
+        .run("t = threading.Thread(target=display, args=(pa.table({'stray': [1]}),))\nt.start()\nt.join()\n'done'")
+        .await;
+    assert!(
+        stray["arrow"].is_null() && stray["text"] == "'done'",
+        "{stray}"
+    );
+    assert!(s.run("1").await["arrow"].is_null());
+    // A catalog and a schema whose names differ only by a non-ASCII letter's case are different
+    // names to DuckDB, so `étage.orders` is the schema here, not the catalog `Étage`.
+    let q = json!({"sql": "ATTACH ':memory:' AS \"Étage\"; CREATE TABLE \"Étage\".main.orders AS SELECT 'catalog' AS src; CREATE SCHEMA \"étage\"; CREATE TABLE \"étage\".orders AS SELECT 'schema' AS src", "mode": "sql"});
+    let (status, attached) = s.post("/api/query", q).await;
+    assert_eq!(status, 200, "{attached}");
+    assert_eq!(
+        s.run("spark.table('`étage`.orders').collect()[0][0]").await["text"],
+        "'schema'"
+    );
     // Short and full names mix in either order and are the same table; a column whose
     // name has a dot in it is one column.
     let q = json!({"sql": "CREATE TABLE odd AS SELECT 3 AS \"a.b\", 4 AS plain", "mode": "sql"});
