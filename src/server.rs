@@ -16,12 +16,11 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{Auth, refresh_once};
+use crate::auth::{Auth, REDIRECT_PORT, refresh_once};
 use crate::config::{Config, Source, Workspace};
 use crate::dbx;
 use crate::engine::Engine;
 use crate::ipynb::{self, Notebook};
-use crate::oauth;
 use crate::sources;
 use crate::sql::{self, BuildSpec, TableRef};
 
@@ -402,125 +401,46 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
 /// browser comes back to a one-off listener on the redirect port.
 async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
-    let pending = ws.auth.browser_start().await?;
+    let login = ws.auth.browser_start().await?;
     // Loopback only, and only while a sign-in is in progress.
-    let listener = tokio::net::TcpListener::bind((
-        std::net::Ipv4Addr::LOCALHOST,
-        oauth::REDIRECT_PORT,
-    ))
-    .await
-    .with_context(|| {
-        format!(
-            "port {} is in use: another sign-in is in progress (ucnb or `databricks auth login`)",
-            oauth::REDIRECT_PORT
-        )
-    })?;
-    let url = pending.url.clone();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, REDIRECT_PORT))
+        .await
+        .with_context(|| {
+            format!("port {REDIRECT_PORT} is in use: another sign-in is in progress (ucnb or `databricks auth login`)")
+        })?;
+    let url = login.authorize_url().to_owned();
     ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
     let (app2, name) = (Arc::clone(&app), name.to_owned());
     tokio::spawn(async move {
-        let wait = browser_callback(&app2, &name, &pending, listener);
-        if tokio::time::timeout(Duration::from_secs(300), wait)
-            .await
-            .is_err()
-        {
-            tracing::info!("{name}: browser sign-in was not finished in time");
+        let Ok((_, ws)) = app2.workspace(Some(&name)) else {
+            return;
+        };
+        let outcome = async {
+            // The SDK serves the redirect and checks `state`; five minutes to finish.
+            let code =
+                tokio::time::timeout(Duration::from_secs(300), login.wait_for_redirect(&listener))
+                    .await
+                    .map_err(|_| anyhow!("the sign-in was not finished in time"))??;
+            drop(listener);
+            ws.auth.browser_finish(login, &code).await
         }
-        // Anything that did not end in a sign-in is a failed attempt.
-        if let Ok((_, ws)) = app2.workspace(Some(&name)) {
-            let _ = ws.sign_in.compare_exchange(
-                SIGN_IN_PENDING,
-                SIGN_IN_FAILED,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        .await;
+        match outcome {
+            Ok(()) => {
+                // Signed in even if attaching fails; that error shows in the UI.
+                let attached = app2.sync_token(&name).await;
+                ws.set_error(attached.as_ref().err().map(|e| format!("{e:#}")));
+                ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
+                tracing::info!("{name}: signed in with the browser");
+            }
+            Err(e) => {
+                tracing::info!("{name}: browser sign-in was not completed: {e:#}");
+                ws.set_error(Some(format!("{e:#}")));
+                ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+            }
         }
     });
     Ok(Json(json!({"url": url})))
-}
-
-/// Serve the redirect until the browser arrives with our `state`.
-async fn browser_callback(
-    app: &Arc<App>,
-    name: &str,
-    pending: &oauth::Pending,
-    listener: tokio::net::TcpListener,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    loop {
-        let Ok((mut sock, _)) = listener.accept().await else {
-            return;
-        };
-        let mut buf = vec![0u8; 8192];
-        let mut n = 0;
-        while n < buf.len() && !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-            match sock.read(&mut buf[n..]).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => n += read,
-            }
-        }
-        let head = String::from_utf8_lossy(&buf[..n]);
-        let target = head.split_whitespace().nth(1).unwrap_or("/");
-        let query: std::collections::HashMap<String, String> =
-            reqwest::Url::parse(&format!("http://localhost{target}"))
-                .map(|u| u.query_pairs().into_owned().collect())
-                .unwrap_or_default();
-        // Anything without our state is not our browser: answer and keep waiting.
-        let ours = query
-            .get("state")
-            .is_some_and(|s| same(s.as_bytes(), pending.state.as_bytes()));
-        let outcome = match (ours, query.get("code")) {
-            (false, _) => None,
-            (true, Some(code)) => Some(
-                async {
-                    let (_, ws) = app.workspace(Some(name))?;
-                    ws.auth.browser_finish(pending, code).await?;
-                    // Signed in even if attaching fails; that error shows in the UI.
-                    let attached = app.sync_token(name).await;
-                    ws.set_error(attached.as_ref().err().map(|e| format!("{e:#}")));
-                    anyhow::Ok(())
-                }
-                .await,
-            ),
-            (true, None) => Some(Err(anyhow!("Databricks did not complete the sign-in"))),
-        };
-        // Fixed text only: nothing from the request is echoed.
-        let (status, text) = match &outcome {
-            None => (
-                "400 Bad Request",
-                "This is not the sign-in ucnb is waiting for.",
-            ),
-            Some(Ok(())) => (
-                "200 OK",
-                "Signed in. You can close this tab and go back to ucnb.",
-            ),
-            Some(Err(_)) => (
-                "400 Bad Request",
-                "Sign-in failed. Go back to ucnb to see why.",
-            ),
-        };
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-            text.len()
-        );
-        sock.write_all(reply.as_bytes()).await.ok();
-        sock.shutdown().await.ok();
-        match outcome {
-            None => continue,
-            Some(Ok(())) => {
-                if let Ok((_, ws)) = app.workspace(Some(name)) {
-                    ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
-                }
-                tracing::info!("{name}: signed in with the browser");
-            }
-            Some(Err(e)) => {
-                if let Ok((_, ws)) = app.workspace(Some(name)) {
-                    ws.set_error(Some(format!("{e:#}")));
-                }
-            }
-        }
-        return;
-    }
 }
 
 #[derive(Deserialize)]

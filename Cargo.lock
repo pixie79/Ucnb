@@ -1077,9 +1077,9 @@ dependencies = [
 
 [[package]]
 name = "community-databricks-core"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa3e012e78f12014a21e22f0bd2f56f9006e13b3f4208f4dc8e3577532a70c7c"
+checksum = "06ea2eec9f74ac0bc8776a59a13ff4aed6c81de6e8827c1606ff202ab12dd3e9"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -1089,6 +1089,7 @@ dependencies = [
  "fastrand",
  "futures-core",
  "futures-util",
+ "getrandom 0.4.4",
  "google-cloud-auth",
  "httpdate",
  "regex",
@@ -1097,6 +1098,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",

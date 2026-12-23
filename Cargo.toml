@@ -15,11 +15,10 @@ aws-sdk-secretsmanager = "1.133.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-community-databricks-core = "0.2.1"
+community-databricks-core = "0.2.2"
 duckdb = { version = "1.20001.0", features = ["vscalar", "vscalar-arrow"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
-sha2 = "0.11.3"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -33,6 +32,7 @@ aws-sigv4 = { version = "1.7.1", default-features = false, features = ["sign-htt
 aws-credential-types = { version = "1.4.0", default-features = false }
 
 [dev-dependencies]
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
 

@@ -4,22 +4,18 @@
 //! refresher here only notices a new token and hands it to DuckDB.
 
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use community_databricks_core::auth::{CredentialsProvider, DefaultCredentials, OAuthEndpoints};
+use anyhow::{Context, Result, anyhow, bail};
+use community_databricks_core::auth::{
+    BrowserLogin, CredentialsProvider, DEFAULT_REDIRECT_URI, DefaultCredentials, OAuthEndpoints,
+};
 use community_databricks_core::{ApiClient, Config as DbxConfig};
 
 use crate::config::Workspace;
-use crate::oauth;
 
-/// A browser sign-in: tokens live in memory only and are renewed here,
-/// because the SDK has no browser flow of its own yet.
-struct Browser {
-    tokens: oauth::Tokens,
-    token_endpoint: String,
-    client_id: String,
-}
+/// Where the browser comes back to: the port in [`DEFAULT_REDIRECT_URI`],
+/// which is the redirect Databricks' `databricks-cli` client allows.
+pub const REDIRECT_PORT: u16 = 8020;
 
 struct Active {
     kind: String,
@@ -31,7 +27,6 @@ pub struct Auth {
     ws: Workspace,
     http: reqwest::Client,
     active: RwLock<Option<Active>>,
-    browser: tokio::sync::Mutex<Option<Browser>>,
 }
 
 impl Auth {
@@ -40,72 +35,69 @@ impl Auth {
             ws,
             http: reqwest::Client::new(),
             active: RwLock::new(None),
-            browser: tokio::sync::Mutex::new(None),
         }
     }
 
     /// Authenticate. `token` (from `--token` or the UI) wins over the chain.
-    /// Returns the auth type that worked, e.g. `databricks-cli`.
+    /// Returns the auth type that worked, e.g. `databricks-cli`. A session
+    /// already in place is only replaced once the new one works.
     pub async fn login(&self, token: Option<String>) -> Result<String> {
-        // The browser session is only given up once its replacement works.
-        let mut browser = self.browser.lock().await;
-        let kind = self.activate(token, None).await?;
-        *browser = None;
-        Ok(kind)
+        self.activate(token).await
     }
 
-    /// Start a browser sign-in: where to send the browser, and what to
-    /// expect back.
-    pub async fn browser_start(&self) -> Result<oauth::Pending> {
-        let cfg = DbxConfig::with_host(&self.ws.host);
-        let ends = OAuthEndpoints::discover(&cfg, &self.http)
+    fn browser_config(&self) -> DbxConfig {
+        let mut cfg = DbxConfig::with_host(&self.ws.host);
+        cfg.client_id = self.ws.oauth_client_id.clone();
+        cfg
+    }
+
+    /// Start a browser sign-in (the SDK's `external-browser` flow): where
+    /// to send the browser, and what to expect back.
+    pub async fn browser_start(&self) -> Result<BrowserLogin> {
+        debug_assert!(DEFAULT_REDIRECT_URI.ends_with(&format!(":{REDIRECT_PORT}")));
+        // Never redirected: a redirect from the token endpoint would resend
+        // the code or the refresh token to another address.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        let cfg = self.browser_config();
+        let ends = OAuthEndpoints::discover(&cfg, &http)
             .await
             .context("this workspace did not say where to sign in")?;
-        let client = self
-            .ws
-            .oauth_client_id
-            .as_deref()
-            .unwrap_or(oauth::DEFAULT_CLIENT);
-        oauth::start(&ends.authorization_endpoint, &ends.token_endpoint, client)
+        // The SDK checks where the browser is sent; tokens must not travel in clear text either.
+        let web = reqwest::Url::parse(&ends.token_endpoint).is_ok_and(|u| {
+            let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+            u.scheme() == "https" || (u.scheme() == "http" && local)
+        });
+        if !web {
+            bail!("the workspace's sign-in addresses are not https");
+        }
+        Ok(BrowserLogin::start(&cfg, &http).await?)
     }
 
     /// Finish a browser sign-in with the code the browser came back with.
-    pub async fn browser_finish(&self, pending: &oauth::Pending, code: &str) -> Result<()> {
-        let tokens = oauth::exchange(pending, code).await?;
-        let mut slot = self.browser.lock().await;
-        self.activate(Some(tokens.access.clone()), Some("browser"))
-            .await?;
-        *slot = Some(Browser {
-            tokens,
-            token_endpoint: pending.token_endpoint.clone(),
-            client_id: pending.client_id.clone(),
+    /// The SDK keeps the tokens in memory and refreshes them.
+    pub async fn browser_finish(&self, login: BrowserLogin, code: &str) -> Result<()> {
+        let creds = login.finish(code).await?;
+        let mut cfg = self.browser_config();
+        // Said outright, so a DATABRICKS_AUTH_TYPE in the environment cannot veto it.
+        cfg.auth_type = Some("external-browser".into());
+        let cfg = cfg.resolve().await?;
+        let api =
+            ApiClient::from_resolved(cfg, DefaultCredentials::new(vec![Box::new(creds.clone())]))?;
+        *self
+            .active
+            .write()
+            .map_err(|_| anyhow!("auth lock poisoned"))? = Some(Active {
+            kind: "external-browser".to_owned(),
+            provider: Arc::new(creds),
+            api,
         });
         Ok(())
     }
 
-    /// Renew a browser sign-in shortly before its token runs out.
-    async fn renew_browser(&self) -> Result<()> {
-        let mut slot = self.browser.lock().await;
-        let Some(b) = slot.as_mut() else {
-            return Ok(());
-        };
-        if b.tokens.expires_at > Instant::now() + Duration::from_secs(300) {
-            return Ok(());
-        }
-        let refresh = b
-            .tokens
-            .refresh
-            .as_deref()
-            .context("the browser sign-in has run out; sign in again")?;
-        b.tokens = oauth::refresh(&b.token_endpoint, &b.client_id, refresh)
-            .await
-            .context("could not renew the browser sign-in; sign in again")?;
-        self.activate(Some(b.tokens.access.clone()), Some("browser"))
-            .await?;
-        Ok(())
-    }
-
-    async fn activate(&self, token: Option<String>, kind: Option<&str>) -> Result<String> {
+    async fn activate(&self, token: Option<String>) -> Result<String> {
         let mut cfg = DbxConfig::with_host(&self.ws.host);
         cfg.profile = self.ws.profile.clone();
         if let Some(t) = token {
@@ -113,11 +105,10 @@ impl Auth {
             cfg.auth_type = Some("pat".into());
         }
         let cfg = cfg.resolve().await?;
-        let (found, provider) = DefaultCredentials::default()
+        let (kind, provider) = DefaultCredentials::default()
             .configure(&cfg, &self.http)
             .await?;
         let api = ApiClient::from_resolved(cfg, DefaultCredentials::default())?;
-        let kind = kind.unwrap_or(found);
         *self
             .active
             .write()
@@ -148,7 +139,6 @@ impl Auth {
 
     /// The current bearer token; the SDK refreshes it when it is due.
     pub async fn bearer(&self) -> Result<String> {
-        self.renew_browser().await?;
         let provider = self.with(|a| Arc::clone(&a.provider))?;
         let headers = provider.headers().await?;
         headers

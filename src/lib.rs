@@ -8,7 +8,6 @@ pub mod engine;
 pub mod extensions;
 pub mod ipynb;
 pub mod job;
-pub mod oauth;
 pub mod server;
 pub mod sources;
 pub mod sql;

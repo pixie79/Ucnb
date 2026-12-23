@@ -24,5 +24,5 @@ _Do not edit by hand — re-run the script after adding or changing an ADR._
 | [0013](0013-compile-shared-rust-functions-into-the-binary.md) | Compile shared Rust functions into the binary | For Review | LOW | 2026-12-23 |
 | [0014](0014-hold-dependencies-for-48-hours-and-never-build-on-yanked-crates.md) | Hold dependencies for 48 hours and never build on yanked crates | For Review | MEDIUM | 2026-12-23 |
 | [0015](0015-limit-what-sql-can-reach-with-duckdb-s-own-allowlist.md) | Limit what SQL can reach with DuckDB's own allowlist | For Review | HIGH | 2026-12-23 |
-| [0016](0016-sign-in-from-the-ui-with-a-browser-redirect.md) | Sign in from the UI with a browser redirect | For Review | MEDIUM | 2026-12-23 |
+| [0016](0016-sign-in-from-the-ui-with-the-sdk-s-browser-flow.md) | Sign in from the UI with the SDK's browser flow | For Review | MEDIUM | 2026-12-23 |
 | [0017](0017-read-files-inside-zip-and-tar-archives-by-fetching-only-what-is-asked-for.md) | Read files inside zip and tar archives by fetching only what is asked for | For Review | MEDIUM | 2026-12-23 |

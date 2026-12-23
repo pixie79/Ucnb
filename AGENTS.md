@@ -11,7 +11,7 @@ this way.
 | Path | What lives there |
 |---|---|
 | `src/config.rs` | TOML config and its validation |
-| `src/auth.rs` | Sign-in through `community-databricks-core`; token refresh decision |
+| `src/auth.rs` | Sign-in through `community-databricks-core`, including its browser flow; token refresh decision |
 | `src/engine.rs` | DuckDB: run, cancel, export, read-only guard, catalog browsing |
 | `src/extensions.rs`, `build.rs` | Embedded DuckDB extensions |
 | `src/sql.rs` | Statement splitting, quoting, the drag-and-drop query builder |
@@ -19,7 +19,6 @@ this way.
 | `src/dbx.rs` | Databricks REST: notebooks, Ask, Genie |
 | `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
 | `src/archive.rs` | `zip://` and `tar://`: partial downloads, safe unpacking, SQL rewriting |
-| `src/oauth.rs` | Browser sign-in (authorisation code with PKCE) |
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
