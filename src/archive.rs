@@ -93,34 +93,33 @@ pub fn parse(literal: &str) -> Option<Result<Spec>> {
 }
 
 /// `*` and `?` stay inside one folder; `**` crosses folders.
+///
+/// A table filled from the end, one row per pattern token: the work is
+/// pattern length x name length with no recursion, whatever a hostile
+/// archive puts in a name.
 fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    // Each (pattern, name) position is worked out once: a pattern with many
-    // stars cannot make this take longer than pattern length x name length.
-    fn at(p: &[u8], n: &[u8], i: usize, j: usize, memo: &mut [Option<bool>]) -> bool {
-        let key = i * (n.len() + 1) + j;
-        if let Some(known) = memo[key] {
-            return known;
+    let n = name.len();
+    // `row[j]`: does the rest of the pattern match `name[j..]`?
+    let mut row = vec![false; n + 1];
+    row[n] = true;
+    let mut i = pattern.len();
+    while i > 0 {
+        let double = i >= 2 && pattern[i - 2..i] == *b"**";
+        let token = pattern[i - 1];
+        i -= if double { 2 } else { 1 };
+        let mut next = vec![false; n + 1];
+        for j in (0..=n).rev() {
+            let here = name.get(j);
+            next[j] = match (double, token) {
+                (true, _) => row[j] || (j < n && next[j + 1]),
+                (false, b'*') => row[j] || (here.is_some_and(|c| *c != b'/') && next[j + 1]),
+                (false, b'?') => here.is_some_and(|c| *c != b'/') && row[j + 1],
+                (false, lit) => here == Some(&lit) && row[j + 1],
+            };
         }
-        let result = match (&p[i..], &n[j..]) {
-            ([], []) => true,
-            ([b'*', b'*', ..], _) => (j..=n.len()).any(|k| at(p, n, i + 2, k, memo)),
-            ([b'*', ..], _) => (j..=n.len())
-                .take_while(|&k| k == j || n[k - 1] != b'/')
-                .any(|k| at(p, n, i + 1, k, memo)),
-            ([b'?', ..], [c, ..]) => *c != b'/' && at(p, n, i + 1, j + 1, memo),
-            ([q, ..], [c, ..]) => q == c && at(p, n, i + 1, j + 1, memo),
-            _ => false,
-        };
-        memo[key] = Some(result);
-        result
+        row = next;
     }
-    at(
-        pattern,
-        name,
-        0,
-        0,
-        &mut vec![None; (pattern.len() + 1) * (name.len() + 1)],
-    )
+    row[0]
 }
 
 /// A member name as a path that cannot leave the folder it is unpacked into.
@@ -692,6 +691,16 @@ mod tests {
     }
 
     #[test]
+    fn a_very_long_name_is_matched_without_recursion_or_delay() {
+        // 200,000 characters: a recursive matcher would overflow the stack here.
+        let name = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(!glob(b"**a**b", name.as_bytes()));
+        assert!(glob(b"**a**a", name.as_bytes()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn globs_stay_in_a_folder_unless_doubled() {
         for (pattern, name, want) in [
             ("a.csv", "a.csv", true),
@@ -702,6 +711,15 @@ mod tests {
             ("sub/?.csv", "sub/ab.csv", false),
             ("**/a.csv", "x/y/a.csv", true),
             ("*", "", true),
+            ("a*", "a", true),
+            ("a?", "a", false),
+            ("**", "a/b/c", true),
+            ("*/*", "a/b", true),
+            ("*/*", "a/b/c", false),
+            ("a**b", "a/x/b", true),
+            ("a*b", "a/x/b", false),
+            ("", "", true),
+            ("", "a", false),
             // Many stars against a name that cannot match: answered at once, not after 2^n tries.
             (
                 "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*ab",
