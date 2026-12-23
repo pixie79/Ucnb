@@ -1,0 +1,132 @@
+name: release
+# Builds a single-file ucnb for six platforms, with DuckDB compiled in and
+# its extensions embedded where DuckDB publishes them.
+#   - a tag `vX.Y.Z` that matches Cargo.toml: build, then publish a GitHub release
+#   - a pull request that changes this file, or "Run workflow": build only
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/fetch-extensions.sh
+      - build.rs
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older Linux images, so the binary runs on older distributions too.
+          - { name: linux-x86_64, os: ubuntu-22.04, duckdb: linux_amd64 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm, duckdb: linux_arm64 }
+          - { name: macos-arm64, os: macos-latest, duckdb: osx_arm64 }
+          - { name: macos-x86_64, os: macos-15-intel, duckdb: osx_amd64 }
+          - { name: windows-x86_64, os: windows-latest, duckdb: windows_amd64 }
+          - { name: windows-arm64, os: windows-11-arm, duckdb: windows_arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+      - name: Version
+        id: version
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          # The duckdb crate version encodes DuckDB's: 1.20001.x is v2.0.1.
+          crate="$(grep -A1 '^name = "duckdb"$' Cargo.lock | grep -m1 version | cut -d'"' -f2 | cut -d. -f2)"
+          duckdb="v$((10#$crate / 10000)).$((10#$crate / 100 % 100)).$((10#$crate % 100))"
+          echo "ucnb=$version" >> "$GITHUB_OUTPUT"
+          echo "duckdb=$duckdb" >> "$GITHUB_OUTPUT"
+          echo "ucnb $version on DuckDB $duckdb"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - name: Fetch DuckDB extensions to embed
+        id: extensions
+        run: |
+          if scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"; then
+            echo "embedded=yes" >> "$GITHUB_OUTPUT"
+          else
+            # Not every extension is published for every platform. The binary
+            # still works; it downloads extensions on first use instead.
+            rm -rf extensions
+            echo "embedded=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::${{ matrix.name }}: extensions are not embedded (not published for ${{ matrix.duckdb }})"
+          fi
+      - name: Build
+        run: cargo build --release --locked --features bundled
+      - name: Smoke test
+        run: |
+          bin="target/release/ucnb"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --version
+          "$bin" --local sql "SELECT 42 AS answer, odds_to_decimal('5/2') AS odds" | tee out.txt
+          grep -q "42" out.txt && grep -q "3.5" out.txt
+          if [ "${{ steps.extensions.outputs.embedded }}" = yes ]; then
+            # Loaded from the binary: this must work with no download.
+            "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog')" | tee ext.txt
+            grep -q "| 3 " ext.txt
+          fi
+      - name: Package
+        id: package
+        run: |
+          name="ucnb-v${{ steps.version.outputs.ucnb }}-${{ matrix.name }}"
+          mkdir "$name"
+          cp README.md LICENSE "$name/"
+          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: ${{ steps.extensions.outputs.embedded }}" > "$name/BUILD.txt"
+          if [ -f target/release/ucnb.exe ]; then
+            cp target/release/ucnb.exe "$name/"
+            7z a -bso0 "$name.zip" "$name"
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            cp target/release/ucnb "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ steps.package.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish the release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ucnb-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ucnb $GITHUB_REF_NAME" \
+            --generate-notes \
+            --notes "Single-file builds with DuckDB compiled in. BUILD.txt in each archive says whether DuckDB's extensions are embedded for that platform. The binaries are not code-signed: on macOS, clear the quarantine flag after downloading; on Windows, SmartScreen will ask before the first run. Check your download against SHA256SUMS."

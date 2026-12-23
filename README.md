@@ -362,6 +362,38 @@ build links; ucnb refuses to start on a mismatch. The three default
 extensions add about 52 MB; the whole binary is about 143 MB on Linux. Add `azure` to the script's
 arguments for Azure storage.
 
+### Releases
+
+Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` builds
+ucnb for six platforms and publishes a GitHub release with one archive
+each and a `SHA256SUMS` file:
+
+| Archive | Platform |
+|---|---|
+| `linux-x86_64`, `linux-arm64` | Linux (built on Ubuntu 22.04) |
+| `macos-arm64`, `macos-x86_64` | macOS, Apple silicon and Intel |
+| `windows-x86_64`, `windows-arm64` | Windows |
+
+```zsh
+git tag v0.4.0
+```
+
+```zsh
+git push origin v0.4.0
+```
+
+- Each binary has DuckDB compiled in. `BUILD.txt` in the archive says
+  whether DuckDB's extensions are embedded for that platform; where
+  DuckDB does not publish them, ucnb downloads them on first use.
+- The binaries are **not code-signed**. On macOS clear the quarantine
+  flag after downloading; on Windows, SmartScreen asks before the first
+  run.
+- The same builds run, without publishing, on any pull request that
+  changes the release workflow, and from "Run workflow" in the Actions
+  tab.
+- DuckDB is dropping Intel macOS after its 2.0 series, so that build
+  will stop when ucnb moves to DuckDB 2.1.
+
 ### Browser and integration tests
 
 Need Playwright and Chrome. Start ucnb, then pass the printed link:
