@@ -109,7 +109,7 @@ async fn a_whole_file_is_not_accepted_for_a_range_in_the_middle() {
             match h[header::RANGE] == "bytes=0-0" {
                 true => (
                     StatusCode::PARTIAL_CONTENT,
-                    [(header::CONTENT_RANGE, "bytes 0-0/1000")],
+                    [(header::CONTENT_RANGE, "bytes 0-0/400000")],
                     vec![7u8; 1],
                 ),
                 false => (
@@ -129,7 +129,7 @@ async fn a_whole_file_is_not_accepted_for_a_range_in_the_middle() {
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let read = tokio::task::spawn_blocking(move || {
         let mut input = Ranged::open(url, None).unwrap();
-        input.seek(SeekFrom::Start(500)).unwrap();
+        input.seek(SeekFrom::Start(100_000)).unwrap();
         input.read(&mut [0u8; 1]).map_err(|e| e.to_string())
     })
     .await
