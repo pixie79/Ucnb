@@ -58,14 +58,17 @@ jobs:
       - name: Fetch DuckDB extensions to embed
         id: extensions
         run: |
-          if scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"; then
-            echo "embedded=yes" >> "$GITHUB_OUTPUT"
-          else
-            # Not every extension is published for every platform. The binary
-            # still works; it downloads extensions on first use instead.
-            rm -rf extensions
+          # DuckDB does not publish unity_catalog for every platform. Only a
+          # definite "not there" (404) means build without; any other failure
+          # (timeout, server error, damaged file) fails the job.
+          url="http://extensions.duckdb.org/${{ steps.version.outputs.duckdb }}/${{ matrix.duckdb }}/unity_catalog.duckdb_extension.gz"
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 "$url")"
+          if [ "$status" = 404 ]; then
             echo "embedded=no" >> "$GITHUB_OUTPUT"
-            echo "::warning::${{ matrix.name }}: extensions are not embedded (not published for ${{ matrix.duckdb }})"
+            echo "::warning::${{ matrix.name }}: DuckDB publishes no unity_catalog extension for ${{ matrix.duckdb }}; this build is for local DuckDB only"
+          else
+            scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"
+            echo "embedded=yes" >> "$GITHUB_OUTPUT"
           fi
       - name: Build
         run: cargo build --release --locked --features bundled
@@ -75,7 +78,8 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           "$bin" --version
           "$bin" --local sql "SELECT 42 AS answer, odds_to_decimal('5/2') AS odds" | tee out.txt
-          grep -q "42" out.txt && grep -q "3.5" out.txt
+          grep -q "42" out.txt
+          grep -q "3.5" out.txt
           if [ "${{ steps.extensions.outputs.embedded }}" = yes ]; then
             # Loaded from the binary: this must work with no download.
             "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog')" | tee ext.txt
@@ -106,7 +110,8 @@ jobs:
 
   publish:
     name: publish the release
-    if: github.ref_type == 'tag'
+    # Only a pushed tag publishes; a manual run on a tag still only builds.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:

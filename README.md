@@ -385,10 +385,11 @@ git push origin v0.4.0
 - Each binary has DuckDB compiled in. `BUILD.txt` in the archive says
   whether DuckDB's extensions are embedded for that platform; where
   DuckDB does not publish them, ucnb downloads them on first use.
-- **Windows on arm64 cannot reach Unity Catalog natively**: DuckDB does not
-  publish the `unity_catalog` extension for that platform, so that build
-  is for local DuckDB work only. Use the `windows-x86_64` build there
-  instead; Windows runs it under emulation.
+- **Two builds cannot reach Unity Catalog**: DuckDB does not publish its
+  `unity_catalog` extension for Windows on arm64 or for Intel macOS, so
+  `windows-arm64` and `macos-x86_64` are for local DuckDB work only. On
+  Windows arm64 use the `windows-x86_64` build instead (Windows runs it
+  under emulation). There is no equivalent for an Intel Mac.
 - The binaries are **not code-signed**. On macOS clear the quarantine
   flag after downloading; on Windows, SmartScreen asks before the first
   run.
