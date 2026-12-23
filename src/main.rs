@@ -395,7 +395,9 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
         } => {
             // `--python` on the command line is the person's yes for this notebook.
             let runtime = tokio::runtime::Handle::current();
-            let mut cell = |code: &str| runtime.block_on(app.run_python(code, "job", true));
+            let mut cell = |code: &str, last_sql: Option<&str>| {
+                runtime.block_on(app.run_python(code, "job", true, last_sql))
+            };
             let s = job::run_notebook(
                 &app.engine,
                 &notebook,

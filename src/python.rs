@@ -131,7 +131,8 @@ pub struct Kernel {
     child: Child,
     stdin: ChildStdin,
     replies: Lines<BufReader<ChildStdout>>,
-    dir: PathBuf,
+    /// The process's private folder, where it leaves tables for ucnb to load.
+    pub dir: PathBuf,
     /// What the process must present to call back into ucnb.
     pub token: String,
     /// The notebook (as opened in one browser tab) this process belongs to.
@@ -200,8 +201,9 @@ impl Kernel {
     }
 
     /// Run one cell and wait for its reply.
-    pub async fn run(&mut self, code: &str) -> Result<Reply> {
-        let request = serde_json::json!({"code": code}).to_string();
+    /// Run one cell. `sqldf` is the query behind `_sqldf`: the last SQL cell's.
+    pub async fn run(&mut self, code: &str, sqldf: Option<&str>) -> Result<Reply> {
+        let request = serde_json::json!({"code": code, "sqldf": sqldf}).to_string();
         self.stdin
             .write_all(format!("{request}\n").as_bytes())
             .await?;

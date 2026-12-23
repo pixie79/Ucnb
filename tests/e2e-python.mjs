@@ -67,6 +67,25 @@ try {
   await third.getByRole('alert').waitFor();
   assert.match(await third.getByRole('alert').textContent(), /ZeroDivisionError/);
 
+  // Mixed cells, both ways: a SQL result reaches Python as _sqldf, and a Python table reaches SQL.
+  await page.getByRole('button', { name: 'SQL', exact: true }).click();
+  const fourth = page.locator('.cell').nth(3);
+  await page.keyboard.type('SELECT 6 AS six');
+  await page.keyboard.press('Control+Enter');
+  await fourth.getByText('1 row').waitFor();
+  await page.getByRole('button', { name: 'Python', exact: true }).click();
+  const fifth = page.locator('.cell').nth(4);
+  await page.keyboard.type('import pyarrow as pa; six = _sqldf.column("six")[0].as_py(); ucnb.table("from_python", pa.table({"answer": [six * 7]})); six');
+  await page.keyboard.press('Control+Enter');
+  await fifth.locator('pre.printed').waitFor();
+  assert.equal(await fifth.locator('pre.printed').textContent(), '6');
+  await page.getByRole('button', { name: 'SQL', exact: true }).last().click();
+  const sixth = page.locator('.cell').nth(5);
+  await page.keyboard.type('SELECT answer FROM from_python');
+  await page.keyboard.press('Control+Enter');
+  await sixth.getByText('1 row').waitFor();
+  assert.deepEqual(await sixth.locator('tbody td').allTextContents(), ['42']);
+
   assert.deepEqual(problems, []);
 
   // A reloaded page is a new notebook: it asks again and sees none of the old variables.

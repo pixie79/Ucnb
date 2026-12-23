@@ -493,6 +493,7 @@ function resetPython() {
   api('POST', '/api/py/stop', { session: state.pySession }).catch(() => {});
   state.pySession = crypto.randomUUID();
   state.pythonOk = false;
+  state.lastSql = null;
 }
 
 async function runPython(cell) {
@@ -508,7 +509,9 @@ async function runPython(cell) {
   cell.runBtn.textContent = STOP;
   renderOutput(cell);
   try {
-    const r = await api('POST', '/api/py/run', { code: cell.source, session: state.pySession, consent: true });
+    const r = await api('POST', '/api/py/run', {
+      code: cell.source, session: state.pySession, consent: true, last_sql: state.lastSql,
+    });
     cell.error = r.error;
     cell.printed = [r.stdout, r.text].filter(Boolean).join(r.stdout && !r.stdout.endsWith('\n') ? '\n' : '');
     cell.result = r.arrow ? {
@@ -544,6 +547,8 @@ async function run(cell) {
     const text = mode === 'genie' ? genieSql(cell) : cell.source;
     if (!text.trim()) throw new Error(mode === 'ask' ? 'Press "Write SQL" first.' : 'Nothing to run.');
     cell.result = await query({ sql: text, mode, id: cell.queryId });
+    // What a Python cell sees as _sqldf.
+    state.lastSql = text;
   } catch (e) {
     cell.error = mode === 'genie' && /does not exist/i.test(e.message)
       ? 'The saved answer is gone because ucnb was restarted. Press "Ask again" to fetch it.'

@@ -330,6 +330,25 @@ total
   table, so a sum in Python is never quietly wrong.
 - If the last line of a cell is a table (pyarrow, pandas or polars), it
   is shown in the grid and can be charted. Anything else is printed.
+- **SQL and Python cells mix, both ways**, as in Databricks:
+  - `_sqldf` is the result of the last SQL cell you ran, as a
+    `pyarrow.Table`. It is fetched only when a cell uses it, by running
+    that cell's last statement again read-only, so it must be a query.
+  - `ucnb.table("name", data)` makes a pyarrow, pandas or polars table
+    readable by later SQL cells as `name`, like
+    `createOrReplaceTempView`. It is a local table inside ucnb: it
+    replaces one of the same name, is gone when ucnb stops, and nothing
+    is written to Unity Catalog.
+
+  ```python
+  import pyarrow as pa
+  top = _sqldf.slice(0, 10)
+  ucnb.table("top_ten", top)
+  ```
+
+  ```sql
+  SELECT * FROM top_ten
+  ```
 - **Python is not sandboxed.** It runs on your computer as you: it can
   read your files and use the network. So ucnb asks once per notebook
   before running any Python, and only run notebooks you trust.
@@ -347,8 +366,6 @@ total
   cell prints goes to the terminal; a table result is printed, or with
   `--out-dir` saved as `cell-NN.arrow` (capped by `max_rows`; a longer
   table is an error, so write big results to a file from Python).
-- Data flows one way, by choice: Python reads what SQL can see through
-  `ucnb.sql()`, but a SQL cell cannot read a table made in Python.
 - Not yet: PySpark code is not translated to SQL, there is no sandbox,
   and there is no `display()` or plotting.
 - The first run builds a Python environment with uv (it needs your

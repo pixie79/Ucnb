@@ -191,6 +191,68 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .await;
     assert_eq!(pickled["text"], "'Point'", "{pickled}");
 
+    // A table made in Python becomes a local table that SQL can read, and can be replaced.
+    let made = s
+        .run("import pyarrow as pa\nucnb.table('py_made', pa.table({'n': [1, 2, 3]}))\nucnb.table('py_made', pa.table({'n': [10, 20]}))\nucnb.sql('SELECT sum(n)::BIGINT AS s, count(*) AS c FROM py_made').to_pylist()")
+        .await;
+    assert_eq!(made["text"], "[{'s': 30, 'c': 2}]", "{made}");
+    assert_eq!(
+        s.post(
+            "/api/query",
+            json!({"sql": "SELECT * FROM memory.main.py_made"})
+        )
+        .await
+        .0,
+        200,
+        "a SQL cell reads it too"
+    );
+    // The name is a plain identifier, the value a table, and nothing is left behind on disk.
+    for bad in [
+        "ucnb.table('a b', t)",
+        "ucnb.table('../x', t)",
+        "ucnb.table('ok', 42)",
+    ] {
+        let refused = s.run(bad).await;
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("Error")),
+            "{bad}: {refused}"
+        );
+    }
+    let left = s
+        .run("[f for f in os.listdir(os.path.expanduser('~')) if f.endswith('.parquet')]")
+        .await;
+    assert_eq!(left["text"], "[]");
+    // The endpoint behind it is closed to anything but the running process.
+    let res = s
+        .http
+        .post(format!("{}/py/table", s.base))
+        .bearer_auth("session")
+        .json(&json!({"name": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // _sqldf is the last SQL cell's result: its final statement, fetched when a cell names it.
+    let last = "CREATE TABLE ignored_here AS SELECT 1; SELECT n * 2 AS d FROM py_made ORDER BY d";
+    let body = json!({"code": "_sqldf.column('d').to_pylist()", "session": "nb-1", "consent": true, "last_sql": last});
+    let (_, sqldf) = s.post("/api/py/run", body).await;
+    assert_eq!(sqldf["text"], "[20, 40]", "{sqldf}");
+    // A cell that does not name it costs no query, and without a SQL cell there is none.
+    let body = json!({"code": "1 + 1", "session": "nb-1", "consent": true, "last_sql": "SELECT broken syntax here"});
+    assert_eq!(s.post("/api/py/run", body).await.1["text"], "2");
+    // A last SQL cell that is not a query says so instead of running it again.
+    let body = json!({"code": "_sqldf", "session": "nb-1", "consent": true, "last_sql": "CREATE TABLE nope AS SELECT 1"});
+    let (_, not_query) = s.post("/api/py/run", body).await;
+    assert!(
+        not_query["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("_sqldf: the last SQL cell")),
+        "{not_query}"
+    );
+
     // Another notebook never reuses this process: it needs its own consent and starts empty.
     let (status, other) = s
         .post("/api/py/run", json!({"code": "x", "session": "nb-2"}))

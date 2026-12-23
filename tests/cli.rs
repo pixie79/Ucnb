@@ -142,6 +142,22 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
     );
     assert!(text(&ran.stderr).contains("ran 3 cells, skipped 0"));
 
+    // A mixed notebook, both ways: SQL result into Python as _sqldf, a Python table back into SQL.
+    let mixed = dir.path().join("mixed.ipynb");
+    let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        cell("%sql\nSELECT * FROM (VALUES ('north', 10), ('south', 7)) v(region, amount)"),
+        cell("import pyarrow as pa, ucnb\nrows = _sqldf.to_pylist()\nucnb.table('doubled', pa.table({'region': [r['region'] for r in rows], 'amount': [r['amount'] * 2 for r in rows]}))"),
+        cell("%sql\nSELECT region, amount FROM doubled ORDER BY amount DESC"),
+    ]});
+    std::fs::write(&mixed, doc.to_string()).unwrap();
+    let both = ucnb(&["--config", on, "run", mixed.to_str().unwrap(), "--python"]);
+    assert!(both.status.success(), "{}", text(&both.stderr));
+    let out = text(&both.stdout);
+    assert!(
+        out.contains("| north  | 20     |") && out.contains("| south  | 14     |"),
+        "{out}"
+    );
+
     // A thread left in a long query does not keep the finished job alive.
     let left = dir.path().join("left.ipynb");
     let doc = serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [cell(

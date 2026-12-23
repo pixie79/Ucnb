@@ -42,8 +42,9 @@ pub struct Summary {
     pub skipped: usize,
 }
 
-/// Runs one Python cell's source; given only when the job was started with `--python`.
-pub type Python<'a> = &'a mut dyn FnMut(&str) -> Result<Reply>;
+/// Runs one Python cell's source, given the last SQL cell's text (for
+/// `_sqldf`); present only when the job was started with `--python`.
+pub type Python<'a> = &'a mut dyn FnMut(&str, Option<&str>) -> Result<Reply>;
 
 /// Show what a Python cell produced; its failure is the cell's failure.
 /// A table result is printed, or saved as `cell-NN.arrow` with `out_dir`.
@@ -124,6 +125,7 @@ pub fn run_notebook(
         std::fs::create_dir_all(dir)?;
     }
     let mut summary = Summary { ran: 0, skipped: 0 };
+    let mut last_sql: Option<String> = None;
     for (i, cell) in nb.cells.iter().enumerate() {
         let n = i + 1;
         let mut step = || -> Result<bool> {
@@ -131,7 +133,7 @@ pub fn run_notebook(
                 if cell.source.trim().is_empty() {
                     return Ok(false);
                 }
-                finish_python(run(&cell.source)?, n, out_dir, w)?;
+                finish_python(run(&cell.source, last_sql.as_deref())?, n, out_dir, w)?;
                 return Ok(true);
             }
             let Some((text, locked)) = cell_sql(cell)? else {
@@ -142,6 +144,7 @@ pub fn run_notebook(
                 writeln!(w, "-- cell {n}")?;
             }
             run_sql(engine, &text, read_only || locked, out.as_deref(), w)?;
+            last_sql = Some(text);
             Ok(true)
         };
         match step().map_err(|e| anyhow!("cell {n} failed: {e:#}"))? {
@@ -266,8 +269,8 @@ mod tests {
             .unwrap();
         let table = base64::engine::general_purpose::STANDARD.encode(table);
         let mut seen = Vec::new();
-        let mut fake = |source: &str| {
-            seen.push(source.to_owned());
+        let mut fake = |source: &str, last_sql: Option<&str>| {
+            seen.push(format!("{source} after {}", last_sql.unwrap_or("-")));
             let failed = source.contains("boom");
             Ok(Reply {
                 stdout: "printed\n".into(),
@@ -284,7 +287,10 @@ mod tests {
         assert_eq!(err, "cell 3 failed: NameError: boom");
         assert_eq!(
             seen,
-            ["make_table()", "boom()"],
+            [
+                "make_table() after SELECT 1 AS one",
+                "boom() after SELECT 1 AS one"
+            ],
             "the magic is not sent, and cell 4 never ran"
         );
         let text = String::from_utf8(out).unwrap();
@@ -297,7 +303,7 @@ mod tests {
 
         // With an output folder the table is saved as Arrow, and never a cut-off one.
         let out_dir = dir.path().join("out");
-        let mut ok = |_: &str| {
+        let mut ok = |_: &str, _: Option<&str>| {
             Ok(Reply {
                 stdout: String::new(),
                 error: None,
@@ -317,7 +323,7 @@ mod tests {
         )
         .unwrap();
         assert!(out_dir.join("cell-01.arrow").metadata().unwrap().len() > 0);
-        let mut cut = |_: &str| {
+        let mut cut = |_: &str, _: Option<&str>| {
             Ok(Reply {
                 stdout: String::new(),
                 error: None,
