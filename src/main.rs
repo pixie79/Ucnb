@@ -3,15 +3,19 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ucnb::config::{self, Config};
+use std::sync::Arc;
+
+use ucnb::config::{self, Config, Genie};
+use ucnb::dbx;
 use ucnb::job;
 use ucnb::server::{self, App};
+use ucnb::sources::SecretRef;
 
 /// Notebook over Databricks Unity Catalog, powered by DuckDB.
 ///
-/// With no command, starts the notebook server. `sql` and `run` are job
-/// mode: no server, results to the terminal or to files, non-zero exit on
-/// failure.
+/// With no command, starts the notebook server. `sql`, `run` and `genie`
+/// are job mode: no server, results to the terminal or to files, non-zero
+/// exit on failure.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -23,9 +27,10 @@ struct Args {
     /// Port to listen on (overrides the config)
     #[arg(long)]
     port: Option<u16>,
-    /// Which workspace --profile and --token apply to (needed with more than one)
-    #[arg(long, global = true)]
-    workspace: Option<String>,
+    /// Use only these workspaces from the config (repeat, or separate with
+    /// commas). --profile and --token need exactly one.
+    #[arg(long, env = "UCNB_WORKSPACE", global = true, value_delimiter = ',')]
+    workspace: Vec<String>,
     /// Databricks profile from ~/.databrickscfg (overrides the config)
     #[arg(long, global = true)]
     profile: Option<String>,
@@ -60,6 +65,16 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Ask a Genie space one question; print its answer and the rows
+    Genie {
+        question: String,
+        /// Which [genie.<name>] space to ask (needed when more than one fits)
+        #[arg(long)]
+        space: Option<String>,
+        /// Write the whole result to a .csv, .parquet or .json file
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Run a notebook's SQL cells in order
     Run {
         notebook: PathBuf,
@@ -84,23 +99,46 @@ async fn main() -> Result<()> {
     if args.local {
         cfg.workspaces.clear();
     }
-    let chosen = match (
-        &args.workspace,
-        args.profile.is_some() || args.token.is_some(),
-    ) {
-        (Some(w), _) => Some(w.clone()),
-        (None, true) if cfg.workspaces.len() == 1 => cfg.workspaces.keys().next().cloned(),
-        (None, true) => bail!("--profile and --token need --workspace <name> here"),
-        (None, false) => None,
-    };
-    if let Some(name) = &chosen {
-        let ws = cfg
-            .workspaces
-            .get_mut(name)
-            .with_context(|| format!("no workspace named {name:?} in the config"))?;
-        if let Some(p) = args.profile {
-            ws.profile = Some(p);
+    let mut only = args.workspace.clone();
+    let genie = match &args.command {
+        Some(Command::Genie { space, .. }) => {
+            let (name, g) = pick_space(&cfg, space.as_deref(), &only)?;
+            // A question needs a sign-in to the space's workspace and nothing else.
+            only = g.workspace.iter().cloned().collect();
+            cfg.sources.clear();
+            Some((name, g))
         }
+        _ => None,
+    };
+    if let Some(missing) = only.iter().find(|w| !cfg.workspaces.contains_key(*w)) {
+        bail!("no workspace named {missing:?} in the config");
+    }
+    if !only.is_empty() {
+        cfg.workspaces.retain(|name, _| only.contains(name));
+        // A source whose secret lives in a workspace left out cannot be set up.
+        let workspaces = &cfg.workspaces;
+        cfg.sources.retain(|name, src| {
+            let keep = match src.secret.as_deref().map(SecretRef::parse) {
+                Some(Ok(SecretRef::Databricks { workspace, .. })) => {
+                    workspaces.contains_key(&workspace)
+                }
+                _ => true,
+            };
+            if !keep {
+                tracing::warn!("source {name}: left out, its secret is in a workspace not in use");
+            }
+            keep
+        });
+    }
+    let chosen = match args.profile.is_some() || args.token.is_some() {
+        true if cfg.workspaces.len() == 1 => cfg.workspaces.keys().next().cloned(),
+        true => bail!("--profile and --token need --workspace <name> here"),
+        false => None,
+    };
+    if let Some(name) = &chosen
+        && let (Some(ws), Some(p)) = (cfg.workspaces.get_mut(name), args.profile)
+    {
+        ws.profile = Some(p);
     }
     let job = args.command.is_some();
 
@@ -132,7 +170,12 @@ async fn main() -> Result<()> {
         } else {
             None
         };
-        match app.connect(name, token).await {
+        // Genie answers come over REST: no catalogs to attach.
+        let connected = match &genie {
+            Some(_) => ws.auth.login(token).await.map(|_| ()),
+            None => app.connect(name, token).await,
+        };
+        match connected {
             Ok(()) => tracing::info!(
                 "{name}: attached {:?} from {}",
                 ws.cfg.catalogs,
@@ -163,6 +206,9 @@ async fn main() -> Result<()> {
         }
         let read_only = app.cfg.server.read_only && !args.write;
         let command = args.command.expect("job mode has a command");
+        if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
+            return ask_genie(&app, &name, &g, question, out.clone()).await;
+        }
         return tokio::task::spawn_blocking(move || run_job(&app, command, read_only)).await?;
     };
     app.spawn_refresher();
@@ -174,6 +220,83 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// The Genie space a one-off question goes to: the named one, or the only
+/// one in the workspaces in use.
+fn pick_space(cfg: &Config, space: Option<&str>, only: &[String]) -> Result<(String, Genie)> {
+    let fits =
+        |g: &Genie| only.is_empty() || g.workspace.as_ref().is_some_and(|w| only.contains(w));
+    let names = |it: Vec<&String>| it.into_iter().cloned().collect::<Vec<_>>().join(", ");
+    match space {
+        Some(name) => {
+            let g = cfg.genie.get(name).with_context(|| {
+                format!(
+                    "no Genie space named {name:?} in the config (there: {})",
+                    names(cfg.genie.keys().collect())
+                )
+            })?;
+            if !fits(g) {
+                bail!("Genie space {name} is not in workspace {}", only.join(", "));
+            }
+            Ok((name.to_owned(), g.clone()))
+        }
+        None => {
+            let found: Vec<_> = cfg.genie.iter().filter(|(_, g)| fits(g)).collect();
+            match found[..] {
+                [(name, g)] => Ok((name.clone(), g.clone())),
+                [] => bail!("no Genie space is configured here: add [genie.<name>] to the config"),
+                _ => bail!(
+                    "say which Genie space with --space: {}",
+                    names(found.iter().map(|(n, _)| *n).collect())
+                ),
+            }
+        }
+    }
+}
+
+/// One question to Genie: its words and SQL to stderr, the rows to stdout
+/// or a file. Costs one warehouse query on Databricks.
+async fn ask_genie(
+    app: &Arc<App>,
+    name: &str,
+    space: &Genie,
+    question: &str,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    if question.trim().is_empty() {
+        bail!("the question is empty");
+    }
+    let (_, ws) = app.workspace(space.workspace.as_deref())?;
+    let api = ws.auth.api()?;
+    let answer = dbx::genie_ask(&api, &space.space_id, question.trim(), None).await?;
+    if let Some(text) = &answer.text {
+        eprintln!("{text}");
+    }
+    let Some(sql) = &answer.sql else {
+        if answer.text.is_none() {
+            bail!("Genie space {name} gave no answer");
+        }
+        return Ok(());
+    };
+    eprintln!("\nGenie ran this on Databricks:\n{sql}\n");
+    let result = dbx::genie_result(&api, &reqwest::Client::new(), &space.space_id, &answer).await?;
+    if result.truncated {
+        tracing::warn!("the result was cut short at {} rows", result.rows.len());
+    }
+    let app = Arc::clone(app);
+    tokio::task::spawn_blocking(move || {
+        app.engine
+            .load_rows("genie_answer", &result.columns, &result.rows)?;
+        job::run_sql(
+            &app.engine,
+            "SELECT * FROM genie_answer",
+            true,
+            out.as_deref(),
+            &mut std::io::stdout().lock(),
+        )
+    })
+    .await?
 }
 
 fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
@@ -188,6 +311,7 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
+        Command::Genie { .. } => unreachable!("handled before run_job"),
         Command::Run { notebook, out_dir } => {
             let s = job::run_notebook(
                 &app.engine,

@@ -134,7 +134,7 @@ In order of preference:
 3. The **Connection** button in the UI: paste a token (memory only, not
    refreshed).
 4. `--token` on the command line (visible in the process list; avoid on
-   shared machines). With several workspaces, add `--workspace <name>`.
+   shared machines). With several workspaces, add `--workspace <name>`; that run then uses only that workspace.
 
 Databricks side: external data access enabled on the metastore, and
 `EXTERNAL USE SCHEMA` plus the usual `USE CATALOG`, `USE SCHEMA` and
@@ -158,6 +158,19 @@ ucnb sql --file daily.sql --out daily.parquet
 ucnb run report.ipynb --out-dir results --param day=2026-12-23
 ```
 
+```zsh
+ucnb genie "What was total stake by sport last week?" --workspace prod
+```
+
+- `genie` asks a configured Genie space one question (one warehouse
+  query). The rows go to the terminal or `--out`; Genie's words and the
+  SQL it ran go to stderr, so the output can be piped. It only signs in:
+  no catalogs are attached, so it starts fast. `--space <name>` picks the
+  space when the workspace has more than one.
+- `--workspace <name>` (or `UCNB_WORKSPACE`; repeat it or separate names
+  with commas) limits the run to those workspaces from the config: only
+  they are signed in to and attached. Without it, every configured
+  workspace is used. It works for the notebook server too.
 - `--out` takes `.csv`, `.parquet` or `.json` and writes the whole result.
 - `run` executes SQL cells in order and stops at the first failure. Text,
   Python and Genie cells are skipped and counted.

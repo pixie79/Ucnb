@@ -1,8 +1,8 @@
 // Browser test of the Genie cell against a stand-in Genie space.
 //   UCNB_BIN=target/debug/ucnb node tests/e2e-genie.mjs
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +55,40 @@ const url = await new Promise((resolve, reject) => {
   ucnb.stdout.on('data', (c) => { out += c; const m = out.match(/http:\/\/127\.0\.0\.1\S+/); if (m) resolve(m[0]); });
   ucnb.on('exit', (code) => reject(new Error(`ucnb exited early with ${code}`)));
 });
+
+// The same space from the command line: one question, rows on stdout,
+// Genie's words and SQL on stderr. No catalogs are attached for this.
+const cli = (args, env = {}) => new Promise((resolve) => execFile(process.env.UCNB_BIN, ['--config', cfg, ...args],
+  { env: { ...process.env, DATABRICKS_TOKEN: 'test-token', ...env }, encoding: 'utf8', timeout: 60000 },
+  (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr })));
+{
+  const one = await cli(['genie', 'Stake by sport?', '--workspace', 'default']);
+  assert.equal(one.code, 0, one.stderr);
+  assert.match(one.stdout, /football \| 200\.50/);
+  assert.match(one.stdout, /2 rows/);
+  assert.match(one.stderr, /Here you go\./);
+  assert.match(one.stderr, /SELECT sport, sum\(stake\) AS stake FROM main\.bets\.settled/);
+  assert.doesNotMatch(one.stdout + one.stderr, /test-token|unity_catalog/);
+  assert.equal(asked.pop(), 'new: Stake by sport?');
+
+  const csv = join(dir, 'answer.csv');
+  const saved = await cli(['genie', 'Stake by sport?', '--space', 'sales', '--out', csv], { UCNB_WORKSPACE: 'default' });
+  assert.equal(saved.code, 0, saved.stderr);
+  assert.match(readFileSync(csv, 'utf8'), /^sport,stake\nfootball,200\.50?\ntennis,40\.00?\n$/);
+  asked.pop();
+
+  for (const [args, why] of [
+    [['genie', 'x', '--space', 'nope'], /no Genie space named "nope"/],
+    [['genie', 'x', '--workspace', 'uat'], /no Genie space is configured here|no workspace named "uat"/],
+    [['genie', '  '], /question is empty/],
+    [['sql', 'SELECT 1', '--workspace', 'uat'], /no workspace named "uat"/],
+  ]) {
+    const bad = await cli(args);
+    assert.equal(bad.code, 1, args.join(' '));
+    assert.match(bad.stderr, why);
+  }
+  assert.equal(asked.length, 0, 'a refused command must not reach Genie');
+}
 
 try {
   const browser = await chromium.launch({ executablePath: process.env.CHROME || undefined });
