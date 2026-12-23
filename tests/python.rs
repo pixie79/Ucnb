@@ -245,11 +245,11 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .0,
         200
     );
-    assert_eq!(
-        s.run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
-            .await["text"],
-        "[20, 40]"
-    );
+    // (The whole reply is printed on failure: this step failed once on Windows with no reason shown.)
+    let first = s
+        .run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
+        .await;
+    assert_eq!(first["text"], "[20, 40]", "{first}");
     // The same SQL run again over new data is a new result, even through an old function.
     s.run("ucnb.table('py_made', pa.table({'n': [5]}))").await;
     assert_eq!(
