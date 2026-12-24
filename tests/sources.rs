@@ -223,7 +223,7 @@ async fn secrets_come_from_env_aws_and_databricks() {
     let status: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         status["sources"][1],
-        json!({"name": "ref", "kind": "s3", "scope": "s3://ref-bucket/prices/", "ready": false, "error": null})
+        json!({"name": "ref", "kind": "s3", "database": false, "scope": "s3://ref-bucket/prices/", "ready": false, "error": null})
     );
     assert!(
         !text.contains("aws-sm")

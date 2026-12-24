@@ -427,6 +427,8 @@ async fn status(State(app): S) -> Json<Value> {
         "sources": app.sources.iter().map(|(name, src)| json!({
             "name": name,
             "kind": src.cfg.kind,
+            // Read as a catalog in the tree, not by its address.
+            "database": src.cfg.kind.is_database(),
             "scope": src.cfg.scope,
             "ready": src.ready.load(Ordering::Relaxed),
             "error": src.error.lock().ok().and_then(|e| e.clone()),

@@ -79,6 +79,8 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
     // gets past ucnb's text check and is stopped by PostgreSQL itself.
     for sneaky in [
         "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
+        "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
+        "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
         "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
         "CALL postgres_execute('orders_db', 'DELETE FROM orders')",
         "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",

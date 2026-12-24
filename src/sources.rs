@@ -50,16 +50,22 @@ pub fn renewal_due(
 
 /// Refuse SQL that would reach a database source other than through its
 /// read-only catalog: an attach of the user's own with a stored secret, or
-/// the functions that send a database its own SQL. Matched as text, so a
+/// the functions that send a database its own SQL. Matched as words
+/// anywhere in the statement, so comments in front change nothing and a
 /// mention inside a string is refused too.
 pub fn check_database_access(statement: &str) -> Result<()> {
     let upper = statement.to_uppercase();
+    let has = |word: &str| {
+        upper
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == word)
+    };
     if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
         bail!(
             "postgres_query and postgres_execute are not available: read a database source through its catalog, e.g. orders_db.public.orders"
         );
     }
-    if upper.trim_start().starts_with("ATTACH") && upper.contains("SECRET") {
+    if has("ATTACH") && has("SECRET") {
         bail!(
             "an ATTACH cannot use a stored secret: database sources are attached for you, read-only"
         );
@@ -441,6 +447,8 @@ mod tests {
             "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
             "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
             "  attach '' AS w (TYPE postgres, secret src_orders_db)",
+            "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
+            "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }
