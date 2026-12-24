@@ -96,7 +96,7 @@ jobs:
           docker network create lake
           docker run -d --name store --network lake -p 9000:9000 \
             -e MINIO_ROOT_USER=ucnbtest -e MINIO_ROOT_PASSWORD=not-a-secret \
-            minio/minio server /data
+            quay.io/minio/minio server /data
           docker run -d --name catalog --network lake -p 8181:8181 \
             -e AWS_ACCESS_KEY_ID=ucnbtest -e AWS_SECRET_ACCESS_KEY=not-a-secret -e AWS_REGION=us-east-1 \
             -e CATALOG_WAREHOUSE=s3://warehouse/ \
@@ -104,7 +104,7 @@ jobs:
             -e CATALOG_S3_ENDPOINT=http://store:9000 -e CATALOG_S3_PATH__STYLE__ACCESS=true \
             apache/iceberg-rest-fixture
           for i in $(seq 1 30); do curl -fs http://localhost:9000/minio/health/ready && break; sleep 2; done
-          docker run --rm --network lake --entrypoint sh minio/mc -c \
+          docker run --rm --network lake --entrypoint sh quay.io/minio/mc -c \
             "mc alias set s http://store:9000 ucnbtest not-a-secret && mc mb s/warehouse"
           for i in $(seq 1 30); do curl -fs http://localhost:8181/v1/config && break; sleep 2; done
       - run: cargo test --locked --features bundled --test iceberg -- --nocapture
