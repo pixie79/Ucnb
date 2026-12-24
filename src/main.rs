@@ -282,14 +282,15 @@ async fn main() -> Result<()> {
             let router = server::python_router(Arc::clone(&app));
             tokio::spawn(async move { axum::serve(l, router).await });
         }
-        let lakebase = app.cfg.sources.values().any(|s| {
-            s.secret
-                .as_deref()
-                .is_some_and(|s| s.starts_with("lakebase:"))
+        let runs_out = app.cfg.sources.values().any(|s| {
+            s.kind == SourceKind::DeltaSharing
+                || s.secret
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("lakebase:"))
         });
-        if python || lakebase {
-            // Python can run long past a token's life, and a Lakebase password lasts an
-            // hour: keep both fresh as the UI does.
+        if python || runs_out {
+            // Python can run long past a token's life, and a Lakebase password or a share's
+            // file addresses last about an hour: keep them fresh as the UI does.
             app.spawn_refresher();
         }
         let job = Arc::clone(&app);

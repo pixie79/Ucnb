@@ -32,20 +32,24 @@ pub enum SecretRef {
     Lakebase { workspace: String, endpoint: String },
 }
 
-/// How long a Lakebase password is used before a new one is asked for;
-/// they last an hour.
-pub const LAKEBASE_RENEW: std::time::Duration = std::time::Duration::from_secs(40 * 60);
+/// How long a short-lived credential is used before a new one is asked for: a Lakebase
+/// password and the file addresses of a Delta Sharing share both last about an hour.
+pub const RENEW_AFTER: std::time::Duration = std::time::Duration::from_secs(40 * 60);
 
-/// Whether a source's credential is due to be fetched again: only a
-/// Lakebase password runs out, and only one that was put in place at all.
-/// (A failed renewal leaves `connected` as it was, so it is tried again.)
+/// Whether a source is due to be connected again: only those two run out, and only
+/// once put in place at all. (A failed renewal leaves `connected` as it was, so it is
+/// tried again.)
 pub fn renewal_due(
-    secret: Option<&str>,
+    src: &Source,
     connected: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    secret.is_some_and(|s| s.starts_with("lakebase:"))
-        && connected.is_some_and(|at| now.saturating_duration_since(at) > LAKEBASE_RENEW)
+    let runs_out = src.kind == SourceKind::DeltaSharing
+        || src
+            .secret
+            .as_deref()
+            .is_some_and(|s| s.starts_with("lakebase:"));
+    runs_out && connected.is_some_and(|at| now.saturating_duration_since(at) > RENEW_AFTER)
 }
 
 /// Functions that run SQL handed to them as text; a read-only request may not call them
@@ -341,6 +345,16 @@ pub struct Prepared {
 
 /// The statement that hands DuckDB a source's credential, limited to the
 /// source's own URL prefix.
+#[derive(Deserialize)]
+struct IcebergLogin {
+    client_id: String,
+    client_secret: String,
+    #[serde(default)]
+    oauth2_server_uri: Option<String>,
+    #[serde(default)]
+    oauth2_scope: Option<String>,
+}
+
 /// `write`: ucnb's write mode is on, so a database source is attached writable.
 pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> Result<Prepared> {
     let mut parts: Vec<String> = Vec::new();
@@ -469,6 +483,34 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
             }
             &["sshfs"]
         }
+        SourceKind::Iceberg => {
+            let text = needs_secret()?.trim();
+            // A bearer token, or the client credentials the catalog exchanges for one.
+            match serde_json::from_str::<IcebergLogin>(text) {
+                Ok(login) => {
+                    parts.push(format!(
+                        "TYPE iceberg, CLIENT_ID {}, CLIENT_SECRET {}",
+                        quote_lit(&login.client_id),
+                        quote_lit(&login.client_secret)
+                    ));
+                    if let Some(uri) = &login.oauth2_server_uri {
+                        parts.push(format!("OAUTH2_SERVER_URI {}", quote_lit(uri)));
+                    }
+                    if let Some(scope) = &login.oauth2_scope {
+                        parts.push(format!("OAUTH2_SCOPE {}", quote_lit(scope)));
+                    }
+                    sensitive.push(login.client_secret);
+                }
+                Err(_) => {
+                    parts.push(format!("TYPE iceberg, TOKEN {}", quote_lit(text)));
+                    sensitive.push(text.to_owned());
+                }
+            }
+            &["httpfs", "avro", "iceberg"]
+        }
+        SourceKind::DeltaSharing => {
+            bail!("a delta_sharing source is prepared by asking its server")
+        }
         SourceKind::Postgres => unreachable!("handled above"),
     };
     let secret_name = quote_ident(&format!("src_{name}"));
@@ -502,6 +544,17 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
             format!(
                 "TYPE redshift, SECRET {}",
                 quote_lit(&format!("src_{name}"))
+            ),
+        )),
+        // An Iceberg REST catalog hands out its own short-lived access to the tables' files.
+        SourceKind::Iceberg => Some((
+            extensions,
+            src.warehouse
+                .as_deref()
+                .context("an iceberg source needs a warehouse")?,
+            format!(
+                "TYPE iceberg, URI {}, SECRET {secret_name}{read_only}",
+                quote_lit(src.scope.trim_end_matches('/'))
             ),
         )),
         _ => None,
@@ -551,6 +604,7 @@ mod tests {
             port: None,
             key_path: None,
             write: false,
+            warehouse: None,
         }
     }
 
@@ -625,18 +679,23 @@ mod tests {
             assert!(check_database_access(fine).is_ok(), "{fine}");
         }
 
-        // Only a Lakebase password is renewed, only once it has been in place for a while,
-        // and a failed renewal (which leaves the time unchanged) stays due.
-        let now = std::time::Instant::now() + LAKEBASE_RENEW * 3;
-        let old = now - LAKEBASE_RENEW - std::time::Duration::from_secs(1);
-        let lakebase = Some("lakebase:prod/projects/p");
-        assert!(renewal_due(lakebase, Some(old), now));
-        assert!(!renewal_due(lakebase, Some(now - LAKEBASE_RENEW / 2), now));
+        // Only a Lakebase password and a Delta Sharing share are renewed, only once in place
+        // for a while, and a failed renewal (which leaves the time unchanged) stays due.
+        let now = std::time::Instant::now() + RENEW_AFTER * 3;
+        let old = now - RENEW_AFTER - std::time::Duration::from_secs(1);
+        let mut lakebase = source(SourceKind::Postgres, "postgres://h/d");
+        lakebase.secret = Some("lakebase:prod/projects/p".into());
+        assert!(renewal_due(&lakebase, Some(old), now));
+        assert!(!renewal_due(&lakebase, Some(now - RENEW_AFTER / 2), now));
         assert!(
-            !renewal_due(lakebase, None, now),
+            !renewal_due(&lakebase, None, now),
             "never connected: left to start-up or a retry by hand"
         );
-        assert!(!renewal_due(Some("env:PW"), Some(old), now));
+        let mut plain = source(SourceKind::Postgres, "postgres://h/d");
+        plain.secret = Some("env:PW".into());
+        assert!(!renewal_due(&plain, Some(old), now));
+        let share = source(SourceKind::DeltaSharing, "https://h.test/");
+        assert!(renewal_due(&share, Some(old), now));
         assert_eq!(postgres_address("postgres://h/d/"), Some(("h", 5432, "d")));
         assert_eq!(postgres_address("postgres://h:x/d"), None);
         assert!(matches!(
@@ -867,6 +926,31 @@ mod tests {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }
         assert!(check_database_access("SELECT 1 AS \"view\" FROM ath.sales.orders").is_ok());
+    }
+
+    #[test]
+    fn an_iceberg_rest_catalog_is_attached_with_a_token_or_client_credentials() {
+        let mut src = source(SourceKind::Iceberg, "https://cat.x.test/api/iceberg/");
+        src.warehouse = Some("my_share".into());
+        let p = prepare("shared", &src, Some(" tok'en\n"), false).unwrap();
+        assert_eq!(p.extensions, ["httpfs", "avro", "iceberg"]);
+        assert!(
+            p.sql.contains("SECRET \"src_shared\" (TYPE iceberg, TOKEN 'tok''en');")
+                && p.sql.contains("ATTACH 'my_share' AS \"shared\" (TYPE iceberg, URI 'https://cat.x.test/api/iceberg', SECRET \"src_shared\", READ_ONLY);"),
+            "{}",
+            p.sql
+        );
+        assert_eq!(p.sensitive, ["tok'en"]);
+        let login = r#"{"client_id": "id", "client_secret": "s3", "oauth2_server_uri": "https://idp.x.test/token", "oauth2_scope": "all-apis"}"#;
+        let p = prepare("shared", &src, Some(login), true).unwrap();
+        assert!(
+            p.sql.contains("(TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET 's3', OAUTH2_SERVER_URI 'https://idp.x.test/token', OAUTH2_SCOPE 'all-apis');")
+                && p.sql.contains("SECRET \"src_shared\");"),
+            "{}",
+            p.sql
+        );
+        assert_eq!(p.sensitive, ["s3"]);
+        assert!(prepare("shared", &src, None, false).is_err());
     }
 
     #[test]

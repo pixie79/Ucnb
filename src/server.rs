@@ -182,12 +182,16 @@ impl App {
                 }
                 None => None,
             };
-            let prepared = sources::prepare(
-                name,
-                &src.cfg,
-                secret.as_deref(),
-                !self.cfg.server.read_only && src.cfg.write,
-            )?;
+            let prepared = if src.cfg.kind == crate::config::SourceKind::DeltaSharing {
+                crate::sharing::prepare(name, &src.cfg, secret.as_deref()).await?
+            } else {
+                sources::prepare(
+                    name,
+                    &src.cfg,
+                    secret.as_deref(),
+                    !self.cfg.server.read_only && src.cfg.write,
+                )?
+            };
             let engine = Arc::clone(&self.engine);
             tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?
         }
@@ -280,14 +284,15 @@ impl App {
                         }
                     }
                 }
-                // A Lakebase password lasts an hour: put a new one in place well before.
+                // A Lakebase password and a share's file addresses last about an hour: put
+                // new ones in place well before.
                 for (name, src) in &app.sources {
                     let connected = src.connected.lock().ok().and_then(|at| *at);
                     let now = std::time::Instant::now();
-                    if sources::renewal_due(src.cfg.secret.as_deref(), connected, now) {
+                    if sources::renewal_due(&src.cfg, connected, now) {
                         match app.connect_source(name).await {
-                            Ok(()) => tracing::info!("source {name}: password renewed"),
-                            Err(e) => tracing::warn!("source {name}: password not renewed: {e:#}"),
+                            Ok(()) => tracing::info!("source {name}: renewed"),
+                            Err(e) => tracing::warn!("source {name}: not renewed: {e:#}"),
                         }
                     }
                 }

@@ -84,6 +84,22 @@ prefix = "prod_"
 # scope = "redshift://my-wg.123456789012.eu-west-1.redshift-serverless.amazonaws.com/dev"
 # secret = "aws-sm:prod/ucnb/redshift-reader"
 #
+# An Iceberg REST catalog, e.g. a Databricks share read as Iceberg: FROM shared.sales.orders.
+# The secret is a bearer token, or JSON with client_id and client_secret.
+# [sources.shared]
+# kind = "iceberg"
+# scope = "https://dbc-1234.cloud.databricks.com/api/2.0/delta-sharing/metastores/<id>/iceberg"
+# warehouse = "my_share"
+# secret = "env:SHARE_TOKEN"
+#
+# A Delta Sharing share from any sharing server (the endpoint and bearerToken of the
+# provider's .share file): FROM partner.sales.orders.
+# [sources.partner]
+# kind = "delta_sharing"
+# scope = "https://sharing.partner.example/delta-sharing/"
+# share = "my_share"
+# secret = "env:PARTNER_SHARE_TOKEN"
+#
 # Lakebase is Postgres too. Its password is a token that ucnb asks the
 # workspace for, with your sign-in, and renews while it runs.
 # [sources.lake]
@@ -234,6 +250,12 @@ pub enum SourceKind {
     /// An Amazon Redshift cluster or workgroup. It lists no tables: it is queried with
     /// `redshift_query('<name>', '<Redshift SQL>')`, and ucnb's read-only mode does not reach it.
     Redshift,
+    /// An Iceberg REST catalog (a Databricks share read as Iceberg, Polaris, Lakekeeper, ...),
+    /// attached the same way.
+    Iceberg,
+    /// A Delta Sharing share: ucnb asks the sharing server for each table's files and
+    /// shows them as views in a catalog named after the source. Read-only by nature.
+    DeltaSharing,
 }
 
 impl SourceKind {
@@ -241,7 +263,12 @@ impl SourceKind {
     pub fn is_database(self) -> bool {
         matches!(
             self,
-            Self::Postgres | Self::Glue | Self::Athena | Self::Redshift
+            Self::Postgres
+                | Self::Glue
+                | Self::Athena
+                | Self::Redshift
+                | Self::Iceberg
+                | Self::DeltaSharing
         )
     }
 }
@@ -276,6 +303,10 @@ pub struct Source {
     /// `--write` makes every database source writable without it.
     #[serde(default)]
     pub write: bool,
+    /// Iceberg: the warehouse to attach (for a Databricks share, the share's name).
+    /// Delta Sharing: the share.
+    #[serde(default, alias = "share")]
+    pub warehouse: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -489,10 +520,14 @@ impl Config {
                 SourceKind::Glue => crate::sources::glue_warehouse(&src.scope).is_some(),
                 SourceKind::Athena => crate::sources::athena_target(&src.scope).is_some(),
                 SourceKind::Redshift => crate::sources::redshift_target(&src.scope).is_some(),
+                // The token must not travel in clear text.
+                SourceKind::Iceberg | SourceKind::DeltaSharing => {
+                    src.scope.starts_with("https://") || loopback
+                }
             };
             if !scheme_ok {
                 bail!(
-                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, for postgres be postgres://host[:port]/database, for glue be glue://<account id>[:catalog], for athena be athena://<region>/<workgroup>, or for redshift be redshift://<its host>/<database>"
+                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, for postgres be postgres://host[:port]/database, for glue be glue://<account id>[:catalog], for athena be athena://<region>/<workgroup>, for redshift be redshift://<its host>/<database>, or for iceberg and delta_sharing be the server's https:// address"
                 );
             }
             if src.write && !src.kind.is_database() {
@@ -547,6 +582,25 @@ impl Config {
                 }
                 None if src.kind == SourceKind::Sftp && src.key_path.is_some() => {}
                 None => bail!("sources.{name} needs a secret (where its credential is kept)"),
+            }
+            if matches!(src.kind, SourceKind::Iceberg | SourceKind::DeltaSharing) {
+                let ok = src.warehouse.as_deref().is_some_and(|w| {
+                    !w.is_empty()
+                        && w.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                });
+                if !ok {
+                    bail!(
+                        "sources.{name} needs warehouse = \"<name>\" (for a share: share = \"<name>\"), using letters, digits, _ - and ."
+                    );
+                }
+            } else if src.warehouse.is_some() {
+                bail!(
+                    "sources.{name}: warehouse (or share) is for iceberg and delta_sharing sources"
+                );
+            }
+            if src.kind == SourceKind::DeltaSharing && src.write {
+                bail!("sources.{name}: a Delta Sharing share can only be read");
             }
             if src.kind == SourceKind::Redshift && src.write {
                 bail!(
@@ -795,6 +849,15 @@ mod tests {
             "write means nothing there"
         );
         assert!(aws("redshift", "redshift://db.example.com/dev", "").is_err());
+        let https = "https://sharing.x.test/delta-sharing/";
+        assert!(aws("iceberg", https, "warehouse='my_share'\nwrite=true").is_ok());
+        assert!(aws("iceberg", https, "").is_err(), "needs a warehouse");
+        assert!(aws("iceberg", "http://sharing.x.test/", "warehouse='s'").is_err());
+        let shared = aws("delta_sharing", https, "share='my_share'").unwrap();
+        assert_eq!(shared.sources["x"].warehouse.as_deref(), Some("my_share"));
+        assert!(aws("delta_sharing", https, "share='s'\nwrite=true").is_err());
+        assert!(aws("delta_sharing", https, "share='a b'").is_err());
+        assert!(aws("athena", "athena://eu-west-1/wg", "warehouse='x'").is_err());
         assert!(glue("glue://12345", "region='eu-west-1'").is_err());
         assert!(glue("glue://123456789012:x' OR", "region='eu-west-1'").is_err());
         let open = pg("username='reader'\nsecret='env:PW'\nwrite=true").unwrap();

@@ -76,6 +76,46 @@ jobs:
           UCNB_TEST_POSTGRES_USER: ucnb
           UCNB_TEST_POSTGRES_PASSWORD: not-a-secret
 
+  # An Iceberg REST catalog over an S3-compatible store, both run here: the same attach
+  # that a Databricks share read as Iceberg, Polaris or Glue goes through.
+  iceberg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: iceberg
+      - name: Embed the iceberg extensions
+        run: |
+          crate="$(grep -A1 '^name = "duckdb"$' Cargo.lock | grep -m1 version | cut -d'"' -f2 | cut -d. -f2)"
+          duckdb="v$((10#$crate / 10000)).$((10#$crate / 100 % 100)).$((10#$crate % 100))"
+          scripts/fetch-extensions.sh "$duckdb" linux_amd64 httpfs avro iceberg
+      - name: A catalog and a store to read
+        run: |
+          docker network create lake
+          docker run -d --name store --network lake -p 9000:9000 \
+            -e MINIO_ROOT_USER=ucnbtest -e MINIO_ROOT_PASSWORD=not-a-secret \
+            minio/minio server /data
+          docker run -d --name catalog --network lake -p 8181:8181 \
+            -e AWS_ACCESS_KEY_ID=ucnbtest -e AWS_SECRET_ACCESS_KEY=not-a-secret -e AWS_REGION=us-east-1 \
+            -e CATALOG_WAREHOUSE=s3://warehouse/ \
+            -e CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO \
+            -e CATALOG_S3_ENDPOINT=http://store:9000 -e CATALOG_S3_PATH__STYLE__ACCESS=true \
+            apache/iceberg-rest-fixture
+          for i in $(seq 1 30); do curl -fs http://localhost:9000/minio/health/ready && break; sleep 2; done
+          docker run --rm --network lake --entrypoint sh minio/mc -c \
+            "mc alias set s http://store:9000 ucnbtest not-a-secret && mc mb s/warehouse"
+          for i in $(seq 1 30); do curl -fs http://localhost:8181/v1/config && break; sleep 2; done
+      - run: cargo test --locked --features bundled --test iceberg -- --nocapture
+        env:
+          UCNB_TEST_ICEBERG: http://localhost:8181/
+          UCNB_TEST_ICEBERG_STORE: http://localhost:9000
+          UCNB_TEST_ICEBERG_KEYS: '{"access_key_id": "ucnbtest", "secret_access_key": "not-a-secret"}'
+      - name: What the catalog said, if that failed
+        if: failure()
+        run: docker logs catalog 2>&1 | tail -60
+
   # Dependency rules: see AGENTS.md "Dependencies" and ADR-0014.
   supply-chain:
     runs-on: ubuntu-latest

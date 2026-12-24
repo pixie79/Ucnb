@@ -286,8 +286,7 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 - A database source cannot be combined with `network.mode = "enforce"`
   yet.
 - Redshift does not work this way (it is not PostgreSQL underneath as
-  far as DuckDB is concerned); it has its own kind below. Delta Sharing
-  is planned.
+  far as DuckDB is concerned); it has its own kind below.
 
 ### AWS Glue (Iceberg tables)
 
@@ -380,6 +379,67 @@ SELECT * FROM redshift_query('rs', 'SELECT sport, sum(stake) FROM public.orders 
 - The extension unpacks an ODBC driver to disk the first time it
   attaches.
 - Not yet run against a real Redshift.
+
+### Iceberg REST catalogs
+
+Any catalog that speaks the Iceberg REST API becomes a catalog named
+after the source: a Databricks share read as Iceberg, Polaris,
+Lakekeeper, Cloudflare R2 Data Catalog and others.
+
+```toml
+[sources.shared]
+kind = "iceberg"
+scope = "https://dbc-1234.cloud.databricks.com/api/2.0/delta-sharing/metastores/<id>/iceberg"
+warehouse = "my_share"
+secret = "env:SHARE_TOKEN"
+```
+
+```sql
+SELECT count(*) FROM shared.sales.orders
+```
+
+- `scope` is the catalog's address and `warehouse` what to attach there
+  (for a Databricks share, the share's name; `share = "..."` is accepted
+  as another spelling).
+- The secret is a bearer token, or JSON with `client_id` and
+  `client_secret` (and optionally `oauth2_server_uri` and `oauth2_scope`)
+  for catalogs that hand out tokens themselves.
+- The catalog gives DuckDB short-lived access to the tables' files. For a
+  catalog that does not, add an S3 source for the store with its keys.
+- Read-only by default, switched like a database.
+- Tested in CI against a real Iceberg REST catalog and an S3-compatible
+  store. Not yet run against a Databricks share.
+
+### Delta Sharing
+
+A share from any Delta Sharing server, Databricks or not. Take the
+`endpoint` and `bearerToken` from the provider's `.share` file: the
+endpoint is the `scope`, and the token goes in a secret store.
+
+```toml
+[sources.partner]
+kind = "delta_sharing"
+scope = "https://sharing.partner.example/delta-sharing/"
+share = "my_share"
+secret = "env:PARTNER_SHARE_TOKEN"
+```
+
+```sql
+SELECT count(*) FROM partner.sales.orders
+```
+
+- ucnb itself speaks the protocol (no extension): at connection it asks
+  the server for the share's tables and each table's files, and shows
+  them as views. The file addresses last about an hour, so ucnb asks
+  again every 40 minutes while it runs.
+- A share can only be read.
+- Every query reads whole files: nothing is filtered on the server yet.
+- Left out, with a line in the log saying why: tables that need newer
+  Delta features (deletion vectors, column mapping), tables with no
+  files, and tables of more than 2,000 files. Read those as Iceberg if
+  the provider offers it.
+- Tested against a stand-in sharing server. Not yet run against a real
+  one.
 
 ### AWS's extensions and how they are built in
 
