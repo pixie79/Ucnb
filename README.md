@@ -282,8 +282,38 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 - A database source cannot be combined with `network.mode = "enforce"`
   yet.
 - Redshift does not work this way (it is not PostgreSQL underneath as
-  far as DuckDB is concerned); it, Athena, Glue and Delta Sharing are
-  planned as their own source kinds.
+  far as DuckDB is concerned); it, Athena and Delta Sharing are planned
+  as their own source kinds.
+
+### AWS Glue (Iceberg tables)
+
+A Glue catalog becomes a catalog named after the source, through
+DuckDB's `iceberg` extension (built in, with `avro`). Only Iceberg
+tables can be read; Glue tables in other formats are not.
+
+```toml
+[sources.lake]
+kind = "glue"
+scope = "glue://123456789012"
+region = "eu-west-1"
+secret = "aws-sm:prod/ucnb/glue-reader"
+```
+
+```sql
+SELECT count(*) FROM lake.sales.orders
+```
+
+- `scope` is the AWS account id, optionally with a catalog:
+  `glue://123456789012:s3tablescatalog/my-bucket`.
+- The secret is the same JSON as for an S3 source (`access_key_id`,
+  `secret_access_key`, optionally `session_token`). The same keys sign
+  the Glue calls and read the tables' files, so they are not tied to one
+  bucket: SQL can read any S3 address those keys can.
+- Read-only by default, switched like a database: `write = true` on the
+  source for the notebook, `--write` for a job.
+- Not yet run against a real Glue catalog: there is none to test with in
+  CI. DuckDB itself calls its Glue support experimental. China regions
+  are not supported (their address differs).
 
 ## Files inside archives
 

@@ -99,6 +99,19 @@ pub fn check_database_access(statement: &str) -> Result<()> {
     Ok(())
 }
 
+/// `glue://<account id>[:catalog[/sub]][/]` as the warehouse DuckDB attaches.
+pub fn glue_warehouse(scope: &str) -> Option<&str> {
+    let warehouse = scope.strip_prefix("glue://")?.trim_end_matches('/');
+    let (account, catalog) = warehouse.split_once(':').unwrap_or((warehouse, ""));
+    (account.len() == 12
+        && account.chars().all(|c| c.is_ascii_digit())
+        && catalog
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-/".contains(c))
+        && (catalog.is_empty() == !warehouse.contains(':')))
+    .then_some(warehouse)
+}
+
 /// `postgres://host[:port]/database[/]` as (host, port, database).
 pub fn postgres_address(scope: &str) -> Option<(&str, u16, &str)> {
     let (address, database) = scope.strip_prefix("postgres://")?.split_once('/')?;
@@ -270,7 +283,8 @@ struct S3Keys {
 
 pub struct Prepared {
     /// The DuckDB extension this kind of source needs.
-    pub extension: &'static str,
+    /// Loaded in this order before `sql` runs.
+    pub extensions: &'static [&'static str],
     pub sql: String,
     /// Values that must never appear in an error message or a log.
     pub sensitive: Vec<String>,
@@ -325,15 +339,15 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
             quote_lit(&options),
         );
         return Ok(Prepared {
-            extension: "postgres_scanner",
+            extensions: &["postgres_scanner"],
             sql,
             sensitive: vec![password],
             scope: src.scope.clone(),
             fetch: None,
         });
     }
-    let extension = match src.kind {
-        SourceKind::S3 => {
+    let extensions: &'static [&'static str] = match src.kind {
+        SourceKind::S3 | SourceKind::Glue => {
             // No cause attached: a parse error can quote the secret.
             let keys: S3Keys = serde_json::from_str(needs_secret()?).map_err(|_| {
                 anyhow!("an S3 secret must be JSON with access_key_id and secret_access_key (and optionally session_token)")
@@ -369,14 +383,14 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
                     quote_lit(host)
                 ));
             }
-            "httpfs"
+            &["httpfs"]
         }
         SourceKind::Http => {
             let token = needs_secret()?.trim().to_owned();
             parts.push(format!("TYPE http, BEARER_TOKEN {}", quote_lit(&token)));
             fetch = Some(crate::archive::Cred::Bearer(token.clone()));
             sensitive.push(token);
-            "httpfs"
+            &["httpfs"]
         }
         SourceKind::Sftp => {
             let user = src
@@ -400,16 +414,36 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
             if let Some(port) = src.port {
                 parts.push(format!("PORT {port}"));
             }
-            "sshfs"
+            &["sshfs"]
         }
         SourceKind::Postgres => unreachable!("handled above"),
     };
+    let secret_name = quote_ident(&format!("src_{name}"));
+    if src.kind == SourceKind::Glue {
+        let warehouse =
+            glue_warehouse(&src.scope).context("a glue source needs glue://<account id>")?;
+        let catalog = quote_ident(name);
+        let read_only = if write { "" } else { ", READ_ONLY" };
+        // The secret has no SCOPE: the same keys read the tables' files, wherever Glue says they are.
+        return Ok(Prepared {
+            extensions: &["httpfs", "avro", "iceberg"],
+            sql: format!(
+                "CREATE OR REPLACE TEMPORARY SECRET {secret_name} ({}); \
+                 DETACH DATABASE IF EXISTS {catalog}; \
+                 ATTACH {} AS {catalog} (TYPE iceberg, ENDPOINT_TYPE 'glue', SECRET {secret_name}{read_only});",
+                parts.join(", "),
+                quote_lit(warehouse),
+            ),
+            sensitive,
+            scope: src.scope.clone(),
+            fetch: None,
+        });
+    }
     parts.push(format!("SCOPE {}", quote_lit(&src.scope)));
     Ok(Prepared {
-        extension,
+        extensions,
         sql: format!(
-            "CREATE OR REPLACE TEMPORARY SECRET {} ({});",
-            quote_ident(&format!("src_{name}")),
+            "CREATE OR REPLACE TEMPORARY SECRET {secret_name} ({});",
             parts.join(", ")
         ),
         sensitive,
@@ -442,7 +476,7 @@ mod tests {
         src.username = Some("reader".into());
         src.secret = Some("env:PW".into());
         let p = prepare("orders_db", &src, Some("p'w"), false).unwrap();
-        assert_eq!(p.extension, "postgres_scanner");
+        assert_eq!(p.extensions, ["postgres_scanner"]);
         assert!(
             p.sql.contains("TYPE postgres, HOST 'db.x.test', PORT 5433, DATABASE 'orders', USER 'reader', PASSWORD 'p''w'"),
             "{}",
@@ -607,7 +641,7 @@ mod tests {
              SESSION_TOKEN 'tok', REGION 'eu-west-2', SCOPE 's3://ref-bucket/prices/');"
         );
         assert_eq!(
-            (p.extension, p.sensitive),
+            (p.extensions[0], p.sensitive),
             ("httpfs", vec!["s3cr'et".to_owned(), "tok".to_owned()])
         );
 
@@ -643,6 +677,43 @@ mod tests {
     }
 
     #[test]
+    fn glue_is_attached_as_an_iceberg_catalog_with_its_keys_in_a_secret() {
+        let mut src = source(SourceKind::Glue, "glue://123456789012:s3tablescatalog/b/");
+        src.region = Some("eu-west-1".into());
+        let keys = r#"{"access_key_id": "AKID", "secret_access_key": "s3cr'et"}"#;
+        let p = prepare("lake", &src, Some(keys), false).unwrap();
+        assert_eq!(p.extensions, ["httpfs", "avro", "iceberg"]);
+        assert!(
+            p.sql.contains("SECRET \"src_lake\" (TYPE s3, KEY_ID 'AKID', SECRET 's3cr''et', REGION 'eu-west-1');")
+                && !p.sql.contains("SCOPE"),
+            "{}",
+            p.sql
+        );
+        assert!(
+            p.sql.contains("ATTACH '123456789012:s3tablescatalog/b' AS \"lake\" (TYPE iceberg, ENDPOINT_TYPE 'glue', SECRET \"src_lake\", READ_ONLY);"),
+            "{}",
+            p.sql
+        );
+        assert_eq!(p.sensitive, ["s3cr'et"]);
+        let open = prepare("lake", &src, Some(keys), true).unwrap();
+        assert!(open.sql.contains("SECRET \"src_lake\");"), "{}", open.sql);
+        assert!(
+            prepare("lake", &src, None, false).is_err(),
+            "no keys, no attach"
+        );
+        for (scope, ok) in [
+            ("glue://123456789012", true),
+            ("glue://123456789012:cat", true),
+            ("glue://123456789012:", false),
+            ("glue://1234", false),
+            ("glue://123456789012:a'b", false),
+            ("s3://123456789012", false),
+        ] {
+            assert_eq!(glue_warehouse(scope).is_some(), ok, "{scope}");
+        }
+    }
+
+    #[test]
     fn http_and_sftp_secrets() {
         let p = prepare(
             "api",
@@ -665,7 +736,10 @@ mod tests {
             p.sql,
             "CREATE OR REPLACE TEMPORARY SECRET \"src_drop\" (TYPE ssh, USERNAME 'etl', PASSWORD 'pw', PORT 2222, SCOPE 'sshfs://files.example.com');"
         );
-        assert_eq!((p.extension, p.sensitive), ("sshfs", vec!["pw".to_owned()]));
+        assert_eq!(
+            (p.extensions[0], p.sensitive),
+            ("sshfs", vec!["pw".to_owned()])
+        );
         // A key file needs no secret, and nothing is sensitive.
         sftp.key_path = Some("/home/me/.ssh/id_ed25519".into());
         let p = prepare("drop", &sftp, None, false).unwrap();

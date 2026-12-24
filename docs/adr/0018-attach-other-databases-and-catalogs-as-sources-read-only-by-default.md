@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless switched to writable (per source in the notebook, one `--write` switch for CLI jobs), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL and Lakebase.
+PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless switched to writable (per source in the notebook, one `--write` switch for CLI jobs), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL, Lakebase and Glue (Glue **not run against a real catalog**; its keys are not tied to one bucket).
 
 ## Context
 

@@ -510,7 +510,11 @@ impl Engine {
 
     /// Give DuckDB an external source's credential. Errors never contain it.
     pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
-        let load = self.load_sql(prepared.extension);
+        let load: String = prepared
+            .extensions
+            .iter()
+            .map(|e| self.load_sql(e))
+            .collect();
         // Held across the DuckDB update, so the two copies of a credential
         // change together and a failed update changes neither.
         let mut all = self
