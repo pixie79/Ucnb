@@ -65,6 +65,9 @@ pub struct Src {
     error: Mutex<Option<String>>,
     /// When its credential was last put in place, for ones that run out.
     connected: Mutex<Option<std::time::Instant>>,
+    /// One connection of a source at a time: the notebook's reconnect and the refresher
+    /// must not both work from the same picture of what is there.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 pub struct App {
@@ -151,6 +154,7 @@ impl App {
                     cfg: src.clone(),
                     ready: AtomicBool::new(false),
                     error: Mutex::new(None),
+                    connecting: tokio::sync::Mutex::new(()),
                     connected: Mutex::new(None),
                 };
                 (name.clone(), state)
@@ -174,6 +178,7 @@ impl App {
             .sources
             .get(name)
             .with_context(|| format!("no source named {name:?}"))?;
+        let _one_at_a_time = src.connecting.lock().await;
         let outcome = async {
             let secret = match &src.cfg.secret {
                 Some(text) => {

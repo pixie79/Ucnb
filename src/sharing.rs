@@ -175,7 +175,12 @@ pub async fn tables(
     share: &str,
     token: &str,
 ) -> Result<(Vec<SharedTable>, Vec<String>)> {
-    let http = reqwest::Client::new();
+    // A server that accepts a connection and then says nothing must not hold up start-up, or
+    // the refresher that also renews other sources.
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
     // Never in a release build, whatever the config says.
     let local_ok = cfg!(debug_assertions)
         && reqwest::Url::parse(endpoint).is_ok_and(|u| {
@@ -183,6 +188,7 @@ pub async fn tables(
         });
     let mut listed = Vec::new();
     let mut page: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
     loop {
         let mut at = url(endpoint, &["shares", share, "all-tables"])?;
         at.query_pairs_mut()
@@ -197,6 +203,10 @@ pub async fn tables(
         let part: Listed = serde_json::from_str(&text).context("the server's list of tables")?;
         listed.extend(part.items);
         match part.next.filter(|t| !t.is_empty()) {
+            // A server that keeps handing back the same page would never finish.
+            Some(next) if !seen.insert(next.clone()) => {
+                bail!("the sharing server's list of tables repeats itself")
+            }
             Some(next) => page = Some(next),
             None => break,
         }
@@ -224,6 +234,17 @@ pub async fn tables(
             .send()
             .await?;
         let what = format!("{}.{}", item.schema, item.name);
+        // A server may refuse one table (a kind it does not serve this way) while the rest
+        // are fine; only a refusal of who we are stops everything.
+        let status = reply.status();
+        if status.is_client_error() && !matches!(status.as_u16(), 401 | 403) {
+            let why = match body(reply, &what, token).await {
+                Err(e) => e.to_string(),
+                Ok(_) => status.to_string(),
+            };
+            skipped.push(format!("{what}: {why}"));
+            continue;
+        }
         let readable = match body(reply, &what, token).await? {
             Some(text) => files(&text, local_ok)?,
             None => Err(format!("its file list is larger than {MAX_REPLY} bytes")),
@@ -320,7 +341,10 @@ pub async fn prepare(
         .warehouse
         .as_deref()
         .with_context(|| format!("source {name} needs a share"))?;
-    let (tables, skipped) = tables(&src.scope, share, token).await?;
+    // Nothing the server sent may carry the token into an error, however it failed to parse.
+    let (tables, skipped) = tables(&src.scope, share, token)
+        .await
+        .map_err(|e| anyhow!("{}", crate::sql::scrub(&format!("{e:#}"), token)))?;
     for why in &skipped {
         tracing::warn!("source {name}: left out {}", crate::sql::scrub(why, token));
     }

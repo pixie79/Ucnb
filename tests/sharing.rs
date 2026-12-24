@@ -102,8 +102,32 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
         )
         .route(
             "/shares/my_share/schemas/sales/tables/fancy/query",
-            // A table with features this client does not read: left out, not a failure.
-            post(|| async { json!({"protocol": {"minReaderVersion": 3}}).to_string() }),
+            // A table the server will not serve this way: left out, not a failure.
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"errorCode": "UNSUPPORTED_OPERATION", "message": "not this table"}).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/shares/loop/all-tables",
+            // A server that never finishes its list.
+            get(|| async {
+                json!({"items": [{"name": "t", "schema": "s", "share": "loop"}], "nextPageToken": "again"})
+                    .to_string()
+            }),
+        )
+        .route(
+            "/shares/echo/all-tables",
+            // A reply that is not a list, and carries the token it was sent.
+            get(|headers: HeaderMap| async move {
+                json!({"items": headers[header::AUTHORIZATION].to_str().unwrap()}).to_string()
+            }),
+        )
+        .route(
+            "/shares/loop/schemas/s/tables/t/query",
+            post(|| async { String::new() }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!(
@@ -117,12 +141,13 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
         std::env::set_var("UCNB_SHARE_TOKEN", TOKEN);
         std::env::set_var("UCNB_WRONG_TOKEN", "not-the-token-456");
     }
-    let config = |secret: &str| {
+    let shared = |share: &str, secret: &str| {
         Config::parse(&format!(
-            "[sources.partner]\nkind = 'delta_sharing'\nscope = '{server}'\nshare = 'my_share'\nsecret = 'env:{secret}'\n"
+            "[sources.partner]\nkind = 'delta_sharing'\nscope = '{server}'\nshare = '{share}'\nsecret = 'env:{secret}'\n"
         ))
         .unwrap()
     };
+    let config = |secret: &str| shared("my_share", secret);
     let app = App::new(config("UCNB_SHARE_TOKEN"), "session".into(), 0).unwrap();
     app.connect_source("partner").await.unwrap();
     assert_eq!(
@@ -171,6 +196,19 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
     let err = format!("{:#}", wrong.connect_source("partner").await.unwrap_err());
     assert!(
         err.contains("401") && err.contains("who is") && !err.contains("not-the-token-456"),
+        "{err}"
+    );
+
+    // A list that repeats itself is an error, not an endless wait.
+    let looping = App::new(shared("loop", "UCNB_SHARE_TOKEN"), "session".into(), 0).unwrap();
+    let err = format!("{:#}", looping.connect_source("partner").await.unwrap_err());
+    assert!(err.contains("repeats itself"), "{err}");
+
+    // A reply that cannot be read does not put the token in the error either.
+    let echo = App::new(shared("echo", "UCNB_SHARE_TOKEN"), "session".into(), 0).unwrap();
+    let err = format!("{:#}", echo.connect_source("partner").await.unwrap_err());
+    assert!(
+        err.contains("list of tables") && !err.contains(TOKEN),
         "{err}"
     );
 
