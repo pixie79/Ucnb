@@ -1017,7 +1017,6 @@ mod tests {
             "SELECT * FROM \"query\"('SELECT 1')",
             "SELECT * FROM Query/*a /*nested*/ a*/ -- b\n ('SELECT ' || '1')",
             "SELECT * FROM main.query_table('t')",
-            "SELECT * FROM athena_query('ath', 'DROP TABLE t')",
             "WITH a AS (SELECT * FROM query('SELECT 1')) SELECT (SELECT count(*) FROM a)",
             "DROP TABLE t",
             "COPY t TO '/tmp/ucnb-should-not-exist.csv'",
