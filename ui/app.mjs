@@ -741,9 +741,9 @@ async function browserSignIn(workspace, done) {
 
 /** External sources and built-in functions, listed under the catalog tree. */
 function renderExtras(s) {
-  const item = (label, title, text) => h('div', { class: 'col' },
+  const item = (label, title, text, caution = '') => h('div', { class: 'col' },
     h('span', { class: 'name', title }, label),
-    h('button', { class: 'small', 'aria-label': `Insert ${label} into the selected SQL cell`,
+    h('button', { class: 'small', 'aria-label': `Insert ${label} into the selected SQL cell${caution}`,
       onclick: () => { try { insertText(text); } catch (e) { fail(e); } } }, '+'));
   $('extras').replaceChildren();
   put($('extras'),
@@ -752,7 +752,8 @@ function renderExtras(s) {
       // A file source is read by its address; a database by its catalog, whose tables are in the
       // tree; Redshift lists no tables and is sent its own SQL.
       x.kind === 'redshift' ? `redshift_query(${quoteLit(x.name)}, 'SELECT ')`
-        : x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope)),
+        : x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope),
+      x.kind === 'redshift' ? '. Read-only mode does not apply to Redshift.' : ''),
     // Redshift runs whatever SQL it is sent: said in plain sight, not in a tooltip.
     x.kind === 'redshift' && h('span', { class: 'hint warn' },
       'Read-only mode does not apply: Redshift permissions decide what its queries may change.')]),
