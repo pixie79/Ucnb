@@ -22,6 +22,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
 
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if os == "macos" {
+        // On macOS an extension finds DuckDB's functions in this binary by name, so none may be
+        // dropped as unused: AWS's athena extension needs some that nothing else calls.
+        println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
+    }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     // DuckDB's names for the platforms it publishes extensions for.
     let platform = format!(
