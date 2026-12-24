@@ -748,9 +748,14 @@ function renderExtras(s) {
   $('extras').replaceChildren();
   put($('extras'),
     s.sources.length && h('h2', {}, 'Sources'),
-    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`,
-      // A file source is read by its address; a database by its catalog, whose tables are in the tree.
-      x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope))),
+    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`,
+      // Redshift runs whatever SQL it is sent: only its own permissions limit that.
+      x.kind === 'redshift' ? `redshift: ${x.scope} — read-only mode does not apply; Redshift permissions decide`
+        : `${x.kind}: ${x.scope}`,
+      // A file source is read by its address; a database by its catalog, whose tables are in the
+      // tree; Redshift lists no tables and is sent its own SQL.
+      x.kind === 'redshift' ? `redshift_query(${quoteLit(x.name)}, 'SELECT ')`
+        : x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope))),
     s.functions.length && h('h2', {}, 'Functions'),
     s.functions.map(([name, help]) => item(name, help, `${name}(`)));
 }

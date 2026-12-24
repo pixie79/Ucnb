@@ -220,7 +220,14 @@ async fn main() -> Result<()> {
     // After the workspaces: a source's secret may live in Databricks.
     for name in app.sources.keys() {
         match app.connect_source(name).await {
-            Ok(()) => tracing::info!("source {name}: ready"),
+            Ok(()) => {
+                tracing::info!("source {name}: ready");
+                if app.cfg.sources[name].kind == SourceKind::Redshift {
+                    tracing::warn!(
+                        "source {name}: read-only mode does not apply to Redshift; redshift_query runs whatever SQL it is given with the Redshift permissions of this source's keys"
+                    );
+                }
+            }
             Err(e) if job => return Err(e.context(format!("source {name} is not ready"))),
             Err(e) => tracing::warn!("source {name}: not ready: {e:#}"),
         }

@@ -69,6 +69,21 @@ prefix = "prod_"
 # region = "eu-west-1"
 # secret = "aws-sm:prod/ucnb/glue-reader"
 #
+# An Amazon Athena workgroup (one that runs the DuckDB engine): FROM ath.sales.orders.
+# [sources.ath]
+# kind = "athena"
+# scope = "athena://eu-west-1/my-duckdb-workgroup"
+# secret = "aws-sm:prod/ucnb/athena-reader"
+#
+# Amazon Redshift lists no tables; it is sent its own SQL:
+#   FROM redshift_query('rs', 'SELECT ... FROM public.orders')
+# WARNING: ucnb's read-only mode does not apply to it. Whatever SQL is sent runs with
+# the Redshift permissions of these keys, so give them SELECT only.
+# [sources.rs]
+# kind = "redshift"
+# scope = "redshift://my-wg.123456789012.eu-west-1.redshift-serverless.amazonaws.com/dev"
+# secret = "aws-sm:prod/ucnb/redshift-reader"
+#
 # Lakebase is Postgres too. Its password is a token that ucnb asks the
 # workspace for, with your sign-in, and renews while it runs.
 # [sources.lake]
@@ -214,12 +229,20 @@ pub enum SourceKind {
     Postgres,
     /// An AWS Glue catalog of Iceberg tables, attached the same way.
     Glue,
+    /// An Amazon Athena workgroup, attached the same way (AWS's own extension).
+    Athena,
+    /// An Amazon Redshift cluster or workgroup. It lists no tables: it is queried with
+    /// `redshift_query('<name>', '<Redshift SQL>')`, and ucnb's read-only mode does not reach it.
+    Redshift,
 }
 
 impl SourceKind {
     /// Whether this source is a database attached as a catalog, not files read by address.
     pub fn is_database(self) -> bool {
-        matches!(self, Self::Postgres | Self::Glue)
+        matches!(
+            self,
+            Self::Postgres | Self::Glue | Self::Athena | Self::Redshift
+        )
     }
 }
 
@@ -464,10 +487,12 @@ impl Config {
                 SourceKind::Sftp => src.scope.starts_with("sshfs://"),
                 SourceKind::Postgres => crate::sources::postgres_address(&src.scope).is_some(),
                 SourceKind::Glue => crate::sources::glue_warehouse(&src.scope).is_some(),
+                SourceKind::Athena => crate::sources::athena_target(&src.scope).is_some(),
+                SourceKind::Redshift => crate::sources::redshift_target(&src.scope).is_some(),
             };
             if !scheme_ok {
                 bail!(
-                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, for postgres be postgres://host[:port]/database, or for glue be glue://<account id>[:catalog]"
+                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, for postgres be postgres://host[:port]/database, for glue be glue://<account id>[:catalog], for athena be athena://<region>/<workgroup>, or for redshift be redshift://<its host>/<database>"
                 );
             }
             if src.write && !src.kind.is_database() {
@@ -522,6 +547,11 @@ impl Config {
                 }
                 None if src.kind == SourceKind::Sftp && src.key_path.is_some() => {}
                 None => bail!("sources.{name} needs a secret (where its credential is kept)"),
+            }
+            if src.kind == SourceKind::Redshift && src.write {
+                bail!(
+                    "sources.{name}: write has no effect on redshift; what its queries may change is decided by the Redshift permissions of its keys"
+                );
             }
             if src.kind == SourceKind::Glue && src.region.is_none() {
                 bail!("sources.{name} needs a region, e.g. region = \"eu-west-1\"");
@@ -751,6 +781,20 @@ mod tests {
             .is_ok()
         );
         assert!(glue("glue://123456789012", "").is_err(), "needs a region");
+        let aws = |kind: &str, scope: &str, extra: &str| {
+            Config::parse(&format!(
+                "{ws}[sources.x]\nkind='{kind}'\nscope='{scope}'\nsecret='env:K'\n{extra}"
+            ))
+        };
+        let redshift = "redshift://wg.123456789012.eu-west-1.redshift-serverless.amazonaws.com/dev";
+        assert!(aws("athena", "athena://eu-west-1/wg", "write=true").is_ok());
+        assert!(aws("athena", "athena://eu-west-1", "").is_err());
+        assert!(aws("redshift", redshift, "").is_ok());
+        assert!(
+            aws("redshift", redshift, "write=true").is_err(),
+            "write means nothing there"
+        );
+        assert!(aws("redshift", "redshift://db.example.com/dev", "").is_err());
         assert!(glue("glue://12345", "region='eu-west-1'").is_err());
         assert!(glue("glue://123456789012:x' OR", "region='eu-west-1'").is_err());
         let open = pg("username='reader'\nsecret='env:PW'\nwrite=true").unwrap();

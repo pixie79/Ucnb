@@ -50,7 +50,14 @@ pub fn renewal_due(
 
 /// Functions that run SQL handed to them as text; a read-only request may not call them
 /// (checked on DuckDB's parse of the statement, so spelling tricks do not matter).
-pub const SQL_AS_TEXT: [&str; 4] = ["query", "query_table", "postgres_query", "postgres_execute"];
+pub const SQL_AS_TEXT: [&str; 6] = [
+    "query",
+    "query_table",
+    "postgres_query",
+    "postgres_execute",
+    "athena_query",
+    "athena_execute",
+];
 
 /// In every mode, refuse SQL that would reach a database source other than through
 /// its catalog: an attach of the user's own, or the functions that send a database its
@@ -71,12 +78,19 @@ pub fn check_database_access(statement: &str) -> Result<()> {
     }
     // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
     // a source's stored secret by itself, without the read-only settings.
-    let postgres = ["POSTGRES", "POSTGRESQL", "POSTGRES_SCANNER"]
-        .iter()
-        .any(|w| has(w));
+    let postgres = [
+        "POSTGRES",
+        "POSTGRESQL",
+        "POSTGRES_SCANNER",
+        "ICEBERG",
+        "ATHENA",
+        "REDSHIFT",
+    ]
+    .iter()
+    .any(|w| has(w));
     if has("ATTACH") && (has("SECRET") || postgres) {
         bail!(
-            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you"
+            "this ATTACH is not allowed: a database or AWS catalog is added as a source in the config, and is attached for you"
         );
     }
     Ok(())
@@ -93,6 +107,43 @@ pub fn glue_warehouse(scope: &str) -> Option<&str> {
             .all(|c| c.is_ascii_alphanumeric() || "_-/".contains(c))
         && (catalog.is_empty() == !warehouse.contains(':')))
     .then_some(warehouse)
+}
+
+/// `athena://<region>/<workgroup>[/]` as (region, the path DuckDB attaches).
+pub fn athena_target(scope: &str) -> Option<(&str, &str)> {
+    let path = scope.trim_end_matches('/');
+    let (region, workgroup) = path.strip_prefix("athena://")?.split_once('/')?;
+    let plain = |s: &str, extra: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    (plain(region, "-") && plain(workgroup, "-_.")).then_some((region, path))
+}
+
+/// `redshift://<host>[:port]/<database>[/]`, the host being a Redshift cluster's or
+/// serverless workgroup's own, as (region, the path DuckDB attaches).
+pub fn redshift_target(scope: &str) -> Option<(&str, &str)> {
+    let path = scope.trim_end_matches('/');
+    let (address, database) = path.strip_prefix("redshift://")?.split_once('/')?;
+    let (host, port) = address.split_once(':').unwrap_or((address, "5439"));
+    let front = host
+        .strip_suffix(".redshift.amazonaws.com")
+        .or_else(|| host.strip_suffix(".redshift-serverless.amazonaws.com"))?;
+    let region = front.rsplit('.').next()?;
+    let plain = |s: &str, extra: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c))
+    };
+    (front.contains('.')
+        && plain(front, "-.")
+        && port.parse::<u16>().is_ok()
+        && !database.is_empty()
+        && database
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)))
+    .then_some((region, path))
 }
 
 /// `postgres://host[:port]/database[/]` as (host, port, database).
@@ -335,7 +386,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         });
     }
     let extensions: &'static [&'static str] = match src.kind {
-        SourceKind::S3 | SourceKind::Glue => {
+        SourceKind::S3 | SourceKind::Glue | SourceKind::Athena | SourceKind::Redshift => {
             // No cause attached: a parse error can quote the secret.
             let keys: S3Keys = serde_json::from_str(needs_secret()?).map_err(|_| {
                 anyhow!("an S3 secret must be JSON with access_key_id and secret_access_key (and optionally session_token)")
@@ -357,7 +408,12 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
                 parts.push(format!("SESSION_TOKEN {}", quote_lit(&token)));
                 sensitive.push(token);
             }
-            if let Some(region) = &src.region {
+            // Athena and Redshift say where they are in their address.
+            let region = athena_target(&src.scope)
+                .or_else(|| redshift_target(&src.scope))
+                .map(|(region, _)| region)
+                .or(src.region.as_deref());
+            if let Some(region) = region {
                 parts.push(format!("REGION {}", quote_lit(region)));
             }
             if let Some(endpoint) = &src.endpoint {
@@ -407,21 +463,50 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         SourceKind::Postgres => unreachable!("handled above"),
     };
     let secret_name = quote_ident(&format!("src_{name}"));
-    if src.kind == SourceKind::Glue {
-        let warehouse =
-            glue_warehouse(&src.scope).context("a glue source needs glue://<account id>")?;
-        let catalog = quote_ident(name);
-        let read_only = if write { "" } else { ", READ_ONLY" };
-        // The secret has no SCOPE: the same keys read the tables' files, wherever Glue says they are.
+    let catalog = quote_ident(name);
+    let read_only = if write { "" } else { ", READ_ONLY" };
+    // (extensions, what to attach, its options). None of these secrets has a SCOPE: the keys
+    // sign calls to the service and read the tables' files, wherever those are.
+    let attach: Option<(&'static [&'static str], &str, String)> = match src.kind {
+        SourceKind::Glue => Some((
+            &["httpfs", "avro", "iceberg"],
+            glue_warehouse(&src.scope).context("a glue source needs glue://<account id>")?,
+            format!("TYPE iceberg, ENDPOINT_TYPE 'glue', SECRET {secret_name}{read_only}"),
+        )),
+        SourceKind::Athena => Some((
+            &["httpfs", "athena"],
+            athena_target(&src.scope)
+                .context("an athena source needs athena://<region>/<workgroup>")?
+                .1,
+            format!(
+                "TYPE athena, SECRET {}{read_only}",
+                quote_lit(&format!("src_{name}"))
+            ),
+        )),
+        // No READ_ONLY: Redshift's extension refuses it. What may be changed is decided by
+        // the Redshift permissions of these keys, not by ucnb.
+        SourceKind::Redshift => Some((
+            &["httpfs", "redshift"],
+            redshift_target(&src.scope)
+                .context("a redshift source needs redshift://<host>/<database>")?
+                .1,
+            format!(
+                "TYPE redshift, SECRET {}",
+                quote_lit(&format!("src_{name}"))
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((extensions, target, options)) = attach {
         return Ok(Prepared {
-            extensions: &["httpfs", "avro", "iceberg"],
+            extensions,
             after: String::new(),
             sql: format!(
                 "CREATE OR REPLACE TEMPORARY SECRET {secret_name} ({}); \
                  DETACH DATABASE IF EXISTS {catalog}; \
-                 ATTACH {} AS {catalog} (TYPE iceberg, ENDPOINT_TYPE 'glue', SECRET {secret_name}{read_only});",
+                 ATTACH {} AS {catalog} ({options});",
                 parts.join(", "),
-                quote_lit(warehouse),
+                quote_lit(target),
             ),
             sensitive,
             scope: src.scope.clone(),
@@ -694,6 +779,73 @@ mod tests {
             ("s3://123456789012", false),
         ] {
             assert_eq!(glue_warehouse(scope).is_some(), ok, "{scope}");
+        }
+    }
+
+    #[test]
+    fn athena_and_redshift_are_attached_with_keys_and_their_own_region() {
+        let keys =
+            r#"{"access_key_id": "AKID", "secret_access_key": "sk", "session_token": "tok"}"#;
+        let athena = source(SourceKind::Athena, "athena://eu-west-1/duck-wg/");
+        let p = prepare("ath", &athena, Some(keys), false).unwrap();
+        assert_eq!(p.extensions, ["httpfs", "athena"]);
+        assert!(
+            p.sql.contains("SESSION_TOKEN 'tok', REGION 'eu-west-1');") && !p.sql.contains("SCOPE"),
+            "{}",
+            p.sql
+        );
+        assert!(
+            p.sql.contains("ATTACH 'athena://eu-west-1/duck-wg' AS \"ath\" (TYPE athena, SECRET 'src_ath', READ_ONLY);"),
+            "{}",
+            p.sql
+        );
+        let open = prepare("ath", &athena, Some(keys), true).unwrap();
+        assert!(open.sql.contains("SECRET 'src_ath');"), "{}", open.sql);
+
+        // Redshift is never READ_ONLY, whichever mode: its extension refuses the option.
+        let scope = "redshift://wg.123456789012.eu-north-1.redshift-serverless.amazonaws.com/dev/";
+        let redshift = source(SourceKind::Redshift, scope);
+        for write in [false, true] {
+            let p = prepare("rs", &redshift, Some(keys), write).unwrap();
+            assert_eq!(p.extensions, ["httpfs", "redshift"]);
+            assert!(
+                p.sql.contains("REGION 'eu-north-1');")
+                    && p.sql.contains("ATTACH 'redshift://wg.123456789012.eu-north-1.redshift-serverless.amazonaws.com/dev' AS \"rs\" (TYPE redshift, SECRET 'src_rs');"),
+                "{}",
+                p.sql
+            );
+        }
+        for (scope, ok) in [
+            ("athena://eu-west-1/primary", true),
+            ("athena://eu-west-1", false),
+            ("athena://eu-west-1/a'b", false),
+            (
+                "redshift://c1.abc123.us-east-1.redshift.amazonaws.com:5439/dev",
+                true,
+            ),
+            (
+                "redshift://c1.abc123.us-east-1.redshift.amazonaws.com",
+                false,
+            ),
+            ("redshift://evil.example.com/dev", false),
+            ("redshift://redshift.amazonaws.com/dev", false),
+            (
+                "redshift://c1.abc.us-east-1.redshift.amazonaws.com/d'b",
+                false,
+            ),
+        ] {
+            let found = athena_target(scope).or_else(|| redshift_target(scope));
+            assert_eq!(found.is_some(), ok, "{scope}");
+        }
+        // A read-only request may not send Athena its own SQL; Redshift has no other way.
+        assert!(
+            SQL_AS_TEXT.contains(&"athena_execute") && !SQL_AS_TEXT.contains(&"redshift_query")
+        );
+        for refused in [
+            "ATTACH 'athena://eu-west-1/wg' AS w (TYPE athena)",
+            "ATTACH '' AS w (TYPE redshift, WORKGROUP 'x')",
+        ] {
+            assert!(check_database_access(refused).is_err(), "{refused}");
         }
     }
 

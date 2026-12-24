@@ -3,6 +3,10 @@
 //!
 //! Layout (the same as extensions.duckdb.org):
 //!   extensions/<duckdb version>/<platform>/<name>.duckdb_extension.gz
+//! and, for extensions AWS publishes in its own repository, with the
+//! repository's signing keys beside them:
+//!   extensions/<duckdb version>/<platform>/aws/<name>.duckdb_extension.gz
+//!   extensions/<duckdb version>/<platform>/aws/duckdb-extension-repo.json
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -34,10 +38,31 @@ fn main() {
     );
 
     let mut code = String::from("pub static EMBEDDED: &[Embedded] = &[\n");
+    let mut keys = String::from("pub static AWS_KEYS: &[(&str, &str)] = &[\n");
     let versions = fs::read_dir(&root).into_iter().flatten().flatten();
     for version in versions {
         let dir = version.path().join(&platform);
-        for file in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let aws = dir.join("aws");
+        let metadata = aws.join("duckdb-extension-repo.json");
+        if metadata.is_file() {
+            writeln!(
+                keys,
+                "    ({:?}, include_str!({:?})),",
+                version.file_name().to_string_lossy(),
+                metadata.display().to_string()
+            )
+            .unwrap();
+        }
+        let files = [(&dir, false), (&aws, true)]
+            .into_iter()
+            .flat_map(|(d, aws)| {
+                fs::read_dir(d)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(move |f| (f, aws))
+            });
+        for (file, aws) in files {
             let path = file.path();
             let Some(name) = path
                 .file_name()
@@ -48,7 +73,7 @@ fn main() {
             };
             writeln!(
                 code,
-                "    Embedded {{ version: {:?}, name: {:?}, gz: include_bytes!({:?}) }},",
+                "    Embedded {{ version: {:?}, name: {:?}, aws: {aws}, gz: include_bytes!({:?}) }},",
                 version.file_name().to_string_lossy(),
                 name,
                 path.display().to_string()
@@ -61,6 +86,8 @@ fn main() {
         }
     }
     code.push_str("];\n");
+    keys.push_str("];\n");
+    code.push_str(&keys);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("embedded_extensions.rs"),
         code,

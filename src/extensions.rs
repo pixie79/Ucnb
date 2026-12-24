@@ -19,8 +19,15 @@ pub struct Embedded {
     /// The DuckDB version the file was built for, e.g. `v2.0.1`.
     pub version: &'static str,
     pub name: &'static str,
+    /// From AWS's own repository (signed with AWS's keys), not DuckDB's.
+    pub aws: bool,
     pub gz: &'static [u8],
 }
+
+/// The name ucnb registers its carried copy of AWS's repository under.
+pub const AWS_REPOSITORY: &str = "ucnb_aws";
+/// Extensions that AWS publishes at aws.amazon.com, outside DuckDB's own repositories.
+pub const AWS_EXTENSIONS: [&str; 2] = ["athena", "redshift"];
 
 include!(concat!(env!("OUT_DIR"), "/embedded_extensions.rs"));
 
@@ -59,6 +66,7 @@ fn unpack(gz: &[u8], target: &Path) -> Result<()> {
 pub fn install_from(
     conn: &Connection,
     embedded: &[Embedded],
+    aws_keys: &[(&str, &str)],
     root: &Path,
 ) -> Result<Vec<&'static str>> {
     if embedded.is_empty() {
@@ -85,22 +93,54 @@ pub fn install_from(
         // DuckDB loads code from here: nobody else may write to it.
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     }
-    for e in &mine {
+    for e in mine.iter().filter(|e| !e.aws) {
         unpack(e.gz, &dir.join(format!("{}.duckdb_extension", e.name)))
             .with_context(|| format!("cannot unpack the {} extension", e.name))?;
     }
-    let root = root
+    let folder = root
         .to_str()
         .context("extension folder path is not valid UTF-8")?;
     conn.execute_batch(&format!(
         "SET extension_directory = {}; SET autoinstall_known_extensions = false;",
-        sql::quote_lit(root)
+        sql::quote_lit(folder)
     ))?;
+
+    // AWS's extensions are signed with AWS's keys, so DuckDB takes them only from a
+    // registered repository: a folder here, laid out as one, with the keys fetched at build time.
+    let theirs: Vec<_> = mine.iter().filter(|e| e.aws).collect();
+    if !theirs.is_empty() {
+        let keys = aws_keys
+            .iter()
+            .find(|(v, _)| *v == version)
+            .context("this build embeds AWS extensions without their repository's keys")?
+            .1;
+        let repo = root.join("aws-repository");
+        let files = repo.join(&version).join(&platform);
+        fs::create_dir_all(&files)?;
+        fs::create_dir_all(repo.join(".well-known"))?;
+        fs::write(repo.join(".well-known/duckdb-extension-repo.json"), keys)?;
+        let mut batch = format!(
+            "SET allow_extension_repositories = 'allowed'; \
+             CREATE OR REPLACE EXTENSION REPOSITORY {AWS_REPOSITORY} WITH PREFIX {};",
+            sql::quote_lit(
+                repo.to_str()
+                    .context("extension folder path is not valid UTF-8")?
+            )
+        );
+        for e in &theirs {
+            fs::write(files.join(format!("{}.duckdb_extension.gz", e.name)), e.gz)?;
+            batch.push_str(&format!(" INSTALL {} FROM {AWS_REPOSITORY};", e.name));
+        }
+        // Nothing else may be registered afterwards.
+        batch.push_str(" SET allow_extension_repositories = 'forbidden';");
+        conn.execute_batch(&batch)
+            .context("cannot install the embedded AWS extensions")?;
+    }
     Ok(mine.iter().map(|e| e.name).collect())
 }
 
 pub fn install(conn: &Connection) -> Result<Vec<&'static str>> {
-    install_from(conn, EMBEDDED, &cache_root())
+    install_from(conn, EMBEDDED, AWS_KEYS, &cache_root())
 }
 
 #[cfg(test)]
@@ -128,16 +168,18 @@ mod tests {
             Embedded {
                 version: version.clone().leak(),
                 name: "fake",
+                aws: false,
                 gz: gz(b"extension bytes"),
             },
             Embedded {
                 version: "v0.0.0",
                 name: "old",
+                aws: false,
                 gz: gz(b"x"),
             },
         ];
         assert_eq!(
-            install_from(&conn, &embedded, dir.path()).unwrap(),
+            install_from(&conn, &embedded, &[], dir.path()).unwrap(),
             ["fake"]
         );
         let file = dir
@@ -157,11 +199,59 @@ mod tests {
 
         // A second start leaves a good file alone and repairs a damaged one.
         let stamp = fs::metadata(&file).unwrap().modified().unwrap();
-        install_from(&conn, &embedded, dir.path()).unwrap();
+        install_from(&conn, &embedded, &[], dir.path()).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), stamp);
         fs::write(&file, b"cut short").unwrap();
-        install_from(&conn, &embedded, dir.path()).unwrap();
+        install_from(&conn, &embedded, &[], dir.path()).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"extension bytes");
+    }
+
+    #[test]
+    fn aws_extensions_go_through_a_local_repository_with_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_with_flags(
+            ":memory:",
+            duckdb::Config::default()
+                .with(
+                    "extension_repository_directory",
+                    dir.path().join("definitions").to_str().unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let version: String = conn
+            .query_row("SELECT library_version FROM pragma_version()", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let theirs = [Embedded {
+            version: version.clone().leak(),
+            name: "athena",
+            aws: true,
+            gz: gz(b"not an extension"),
+        }];
+        // No keys, no install.
+        assert!(install_from(&conn, &theirs, &[], dir.path()).is_err());
+        // With keys the repository is registered and DuckDB reads our file: it is refused
+        // only for not being an extension, which is DuckDB checking what it was given.
+        let key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlxw9sMH9QozUinAwhL3oBarl+1l8/3qKH37RCbvC4GKBpkPz0z9FAZBKvp0V9+DutrxOjNfSqfpoMiHdjLVShaAUoHSwrfr5UrvZudCkDI++bPTHs0DdC1bSxMTTTv9Lkhrx7eHDHM/cjbB/eU7vwRQNVUYp1uXnPc68p3ltovBPvNigHBQfDveeoCZRvC9a452NmDPEy+3CrQ6RyJL3cC61v6L4/eyxfAhS31NkwuzOt+BvYp+blPyJFsH13FvxyxcTm2R2ETmR9Z/ATZiAZt/JwxN2/81Y1eCIA/jrv5AQPeZhH7OATQw4NmxIWOJvCxRdgTlbG5W9hEpAMh83vwIDAQAB";
+        let metadata = format!(
+            r#"{{"version": 1, "repository_url": "https://example.org", "signature_keys": ["{key}"]}}"#
+        );
+        let keys = [(&*version, &*metadata)];
+        let err = format!(
+            "{:#}",
+            install_from(&conn, &theirs, &keys, dir.path()).unwrap_err()
+        );
+        assert!(err.contains("valid DuckDB extension"), "{err}");
+        let registered: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_extension_repositories() WHERE repository_name = 'ucnb_aws'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 1);
     }
 
     #[test]
@@ -171,13 +261,18 @@ mod tests {
         let stale = [Embedded {
             version: "v0.0.0",
             name: "old",
+            aws: false,
             gz: gz(b"x"),
         }];
-        let err = install_from(&conn, &stale, dir.path())
+        let err = install_from(&conn, &stale, &[], dir.path())
             .unwrap_err()
             .to_string();
         assert!(err.contains("v0.0.0") && err.contains("rebuild"), "{err}");
-        assert!(install_from(&conn, &[], dir.path()).unwrap().is_empty());
+        assert!(
+            install_from(&conn, &[], &[], dir.path())
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
