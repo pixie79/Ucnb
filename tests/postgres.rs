@@ -18,11 +18,10 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
     let password = std::env::var("UCNB_TEST_POSTGRES_PASSWORD").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("ucnb.toml");
-    std::fs::write(
-        &config,
-        format!("[sources.orders_db]\nkind = 'postgres'\nscope = '{scope}'\nusername = '{user}'\nsecret = 'env:ORDERS_PW'\n"),
-    )
-    .unwrap();
+    let source = format!(
+        "[sources.orders_db]\nkind = 'postgres'\nscope = '{scope}'\nusername = '{user}'\nsecret = 'env:ORDERS_PW'\n"
+    );
+    std::fs::write(&config, &source).unwrap();
     let ucnb = |password: &str, args: &[&str]| -> Output {
         Command::new(env!("CARGO_BIN_EXE_ucnb"))
             .arg("--local")
@@ -129,4 +128,23 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
         err.contains("orders_db") && !err.contains("wrong-password-123"),
         "{err}"
     );
+
+    // Without --write the switch is per source, as in the notebook: read_only = false alone
+    // leaves a database read-only; the source's own write = true opens it.
+    let open = "[server]\nread_only = false\n";
+    std::fs::write(&config, format!("{open}{source}")).unwrap();
+    let refused = ucnb(&password, &["sql", insert]);
+    assert!(
+        !refused.status.success(),
+        "written without write = true: {}",
+        text(&refused.stdout)
+    );
+    std::fs::write(&config, format!("{open}{source}write = true\n")).unwrap();
+    let wrote = ucnb(&password, &["sql", insert]);
+    assert!(wrote.status.success(), "{}", text(&wrote.stderr));
+    let undo = ucnb(
+        &password,
+        &["sql", "DELETE FROM orders_db.public.orders WHERE id = 9"],
+    );
+    assert!(undo.status.success(), "{}", text(&undo.stderr));
 }

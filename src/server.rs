@@ -186,7 +186,7 @@ impl App {
                 name,
                 &src.cfg,
                 secret.as_deref(),
-                !self.cfg.server.read_only,
+                !self.cfg.server.read_only && src.cfg.write,
             )?;
             let engine = Arc::clone(&self.engine);
             tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?

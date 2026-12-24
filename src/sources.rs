@@ -421,6 +421,7 @@ mod tests {
             username: None,
             port: None,
             key_path: None,
+            write: false,
         }
     }
 

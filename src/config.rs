@@ -52,12 +52,14 @@ prefix = "prod_"
 # secret = "databricks:prod/etl/partner-token"
 #
 # A PostgreSQL database is attached as a catalog named after the source:
-# FROM orders_db.public.orders. Read-only unless read_only = false or --write.
+# FROM orders_db.public.orders. Read-only unless it says write = true and
+# read_only is false; a job's --write makes every database writable.
 # [sources.orders_db]
 # kind = "postgres"
 # scope = "postgres://db.example.com:5432/orders"
 # username = "reader"
 # secret = "env:ORDERS_DB_PASSWORD"
+# write = true
 #
 # Lakebase is Postgres too. Its password is a token that ucnb asks the
 # workspace for, with your sign-in, and renews while it runs.
@@ -237,6 +239,10 @@ pub struct Source {
     pub port: Option<u16>,
     #[serde(default)]
     pub key_path: Option<PathBuf>,
+    /// A database: writable when the notebook is not read-only. A job's
+    /// `--write` makes every database source writable without it.
+    #[serde(default)]
+    pub write: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,6 +458,9 @@ impl Config {
                 bail!(
                     "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, or for postgres be postgres://host[:port]/database"
                 );
+            }
+            if src.write && !src.kind.is_database() {
+                bail!("sources.{name}: write = true is for database sources");
             }
             if src.kind.is_database() {
                 // It is attached under its own name, beside the workspaces' catalogs.
@@ -713,6 +722,13 @@ mod tests {
         };
         let c = pg("username='reader'\nsecret='env:PW'").unwrap();
         assert!(c.sources["orders_db"].kind.is_database());
+        assert!(!c.sources["orders_db"].write, "read-only unless it says so");
+        let open = pg("username='reader'\nsecret='env:PW'\nwrite=true").unwrap();
+        assert!(open.sources["orders_db"].write);
+        assert!(
+            Config::parse("[sources.a]\nkind='s3'\nscope='s3://b/'\nwrite=true").is_err(),
+            "write is for database sources"
+        );
         let lake =
             pg("username='me@x.test'\nsecret='lakebase:prod/projects/p/branches/b/endpoints/e'");
         assert!(lake.is_ok(), "{lake:?}");

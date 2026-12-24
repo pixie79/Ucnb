@@ -101,8 +101,9 @@ async fn main() -> Result<()> {
 
     let mut cfg = Config::load(args.config.as_deref())?;
     if args.write && args.command.is_some() {
-        // Before sources are attached: a database source is writable only in write mode.
+        // Before sources are attached: for a job, --write is the one switch for every source.
         cfg.server.read_only = false;
+        cfg.sources.values_mut().for_each(|s| s.write = true);
     }
     if args.local {
         cfg.workspaces.clear();

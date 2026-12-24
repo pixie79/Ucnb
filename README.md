@@ -252,13 +252,15 @@ secret = "env:ORDERS_DB_PASSWORD"
 SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 ```
 
-- It is read-only unless write mode is on (`--write` for a job, or
-  `read_only = false` in the config). While read-only, the connection
-  tells PostgreSQL to refuse writes, and ucnb refuses the SQL that could
-  get round the catalog (`postgres_query`, `postgres_execute`, an
-  `ATTACH` of your own). In write mode the catalog takes INSERT, UPDATE,
-  DELETE and CREATE TABLE, as far as the database role allows; a role
-  that can only read keeps a database read-only whatever the mode.
+- It is read-only by default. In the notebook each database is switched
+  separately: it is writable only if the source says `write = true` and
+  the config has `read_only = false`. For `ucnb sql` and `ucnb run`,
+  `--write` is the one switch and makes every database writable.
+- While read-only, the connection tells PostgreSQL to refuse writes, and
+  ucnb refuses the SQL that could get round the catalog (`postgres_query`,
+  `postgres_execute`, an `ATTACH` of your own). Writable, the catalog
+  takes INSERT, UPDATE, DELETE and CREATE TABLE as far as the database
+  role allows; a role that can only read keeps it read-only regardless.
 - The password comes from the same places as other secrets and is held
   in a DuckDB secret, not in the attach text.
 - Queries with filters are pushed to PostgreSQL where DuckDB can; big

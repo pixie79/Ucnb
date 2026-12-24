@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless write mode is on (`--write` or `read_only = false`), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL and Lakebase.
+PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless switched to writable (per source in the notebook, one `--write` switch for CLI jobs), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL and Lakebase.
 
 ## Context
 
@@ -51,11 +51,11 @@ Option 1, with the choices the owner made on 24 December 2026: Glue as Iceberg o
 
 ### Option 1: One source kind per system, read-only by default, extensions embedded
 
-**Description:** `kind = "postgres"` with `scope = "postgres://host/database"`; the password sits in a DuckDB secret, not the attach text; while read-only, the connection asks the server to refuse writes and SQL that could get round the catalog (`postgres_query`, `postgres_execute`, an attach of the user's own) is refused; in write mode the same catalog is attached writable. Lakebase is the same kind with `secret = "lakebase:<workspace>/<endpoint>"`, a token ucnb asks the workspace for and renews. Glue, Athena, Redshift and Delta Sharing follow as their own kinds.
+**Description:** `kind = "postgres"` with `scope = "postgres://host/database"`; the password sits in a DuckDB secret, not the attach text; while read-only, the connection asks the server to refuse writes and SQL that could get round the catalog (`postgres_query`, `postgres_execute`, an attach of the user's own) is refused; a source is writable in the notebook only with its own `write = true` and `read_only = false`, and in `ucnb sql` / `ucnb run` with `--write`, which covers every source. Lakebase is the same kind with `secret = "lakebase:<workspace>/<endpoint>"`, a token ucnb asks the workspace for and renews. Glue, Athena, Redshift and Delta Sharing follow as their own kinds.
 
 **Consequences:**
 - Pros: tables read like any other (`orders_db.public.orders`), from the UI, `ucnb sql` and `ucnb run`; no download at run time; no write reaches a database unless write mode was asked for.
-- Cons: one more embedded extension per system, each to be re-fetched when DuckDB changes; database sources cannot yet be combined with the network allowlist; Lakebase is **not verified against a real instance**; write mode is one switch for local tables and every source together.
+- Cons: one more embedded extension per system, each to be re-fetched when DuckDB changes; database sources cannot yet be combined with the network allowlist; Lakebase is **not verified against a real instance**.
 
 ### Option 2: Let users attach by hand in SQL
 
