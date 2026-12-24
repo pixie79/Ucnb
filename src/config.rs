@@ -584,14 +584,20 @@ impl Config {
                 None => bail!("sources.{name} needs a secret (where its credential is kept)"),
             }
             if matches!(src.kind, SourceKind::Iceberg | SourceKind::DeltaSharing) {
+                // A share is a name; an Iceberg warehouse may also be a location (s3://bucket/path).
+                let extra = if src.kind == SourceKind::Iceberg {
+                    "_-.:/"
+                } else {
+                    "_-."
+                };
                 let ok = src.warehouse.as_deref().is_some_and(|w| {
                     !w.is_empty()
                         && w.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
                 });
                 if !ok {
                     bail!(
-                        "sources.{name} needs warehouse = \"<name>\" (for a share: share = \"<name>\"), using letters, digits, _ - and ."
+                        "sources.{name} needs warehouse = \"<name>\" (for a share: share = \"<name>\"), using letters, digits, _ - and . (an iceberg warehouse may also be a location such as s3://bucket/path)"
                     );
                 }
             } else if src.warehouse.is_some() {
@@ -852,6 +858,8 @@ mod tests {
         let https = "https://sharing.x.test/delta-sharing/";
         assert!(aws("iceberg", https, "warehouse='my_share'\nwrite=true").is_ok());
         assert!(aws("iceberg", https, "").is_err(), "needs a warehouse");
+        assert!(aws("iceberg", https, "warehouse='s3://bucket/wh'").is_ok());
+        assert!(aws("delta_sharing", https, "share='s3://bucket/wh'").is_err());
         assert!(aws("iceberg", "http://sharing.x.test/", "warehouse='s'").is_err());
         let shared = aws("delta_sharing", https, "share='my_share'").unwrap();
         assert_eq!(shared.sources["x"].warehouse.as_deref(), Some("my_share"));

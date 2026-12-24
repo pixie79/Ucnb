@@ -2,7 +2,7 @@
 //! partition values, tables left out, and the views DuckDB then reads.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::extract::Query;
@@ -26,7 +26,10 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
     let dir = tempfile::tempdir().unwrap();
     // Two files of one partitioned table; the partition column is not in the files.
     let maker = Engine::open(100).unwrap();
-    let file = |n: u8| dir.path().join(format!("part{n}.parquet"));
+    // A folder named like a partition, with a value the server does not give: DuckDB must
+    // take the server's.
+    std::fs::create_dir(dir.path().join("shop=99")).unwrap();
+    let file = |n: u8| dir.path().join(format!("shop=99/part{n}.parquet"));
     for (n, rows) in [(7u8, "(1, 10.50), (2, 5.00)"), (8u8, "(3, 7.25)")] {
         maker
             .run(
@@ -50,20 +53,29 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
         json!({"metaData": {"id": "t", "format": {"provider": "parquet"}, "partitionColumns": ["shop"],
                "schemaString": json!({"type": "struct", "fields": [
                    {"name": "id", "type": "integer"}, {"name": "stake", "type": "decimal(12,2)"},
-                   {"name": "shop", "type": "integer"}]}).to_string()}}),
+                   {"name": "shop", "type": "integer"},
+                   // Added to the table since these files were written.
+                   {"name": "note", "type": "string"}]}).to_string()}}),
         reply(7),
         reply(8),
     );
     let asked = Arc::new(AtomicUsize::new(0));
     let pages = Arc::clone(&asked);
+    let withdrawn = Arc::new(AtomicBool::new(false));
+    let gone = Arc::clone(&withdrawn);
     let routes = Router::new()
         .route(
             "/shares/my_share/all-tables",
             get(move |headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| {
-                let pages = Arc::clone(&pages);
+                let (pages, gone) = (Arc::clone(&pages), Arc::clone(&gone));
                 async move {
                     if !allowed(&headers) {
-                        return (StatusCode::UNAUTHORIZED, "who are you?".to_owned());
+                        // A server that repeats what it was sent, token and all.
+                        let sent = headers[header::AUTHORIZATION].to_str().unwrap();
+                        return (StatusCode::UNAUTHORIZED, format!("who is {sent}?"));
+                    }
+                    if gone.load(Ordering::Relaxed) {
+                        return (StatusCode::OK, json!({"items": []}).to_string());
                     }
                     pages.fetch_add(1, Ordering::Relaxed);
                     // Two pages: the client must follow the token.
@@ -127,7 +139,7 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
         assert!(
             engine
                 .export(
-                    "SELECT shop, count(*) AS n, sum(stake) AS total, typeof(shop) AS kind FROM partner.sales.orders GROUP BY ALL ORDER BY shop",
+                    "SELECT shop, count(*) AS n, sum(stake) AS total, typeof(shop) AS kind, count(note) AS notes, typeof(any_value(note)) AS note_kind FROM partner.sales.orders GROUP BY ALL ORDER BY shop",
                     true,
                     &target,
                 )
@@ -145,19 +157,34 @@ async fn a_share_is_read_as_views_and_kept_out_of_reach_of_writes() {
     .await
     .unwrap();
     let csv = std::fs::read_to_string(&out).unwrap();
+    // The server's partition values, not the folder's 99; the new column is there, and NULL.
     assert!(
-        csv.contains("7,2,15.50,INTEGER") && csv.contains("8,1,7.25,INTEGER"),
+        csv.contains("7,2,15.50,INTEGER,0,VARCHAR") && csv.contains("8,1,7.25,INTEGER,0,VARCHAR"),
         "{csv}"
     );
 
     // Connecting again (the hourly refresh) replaces the views in place.
     app.connect_source("partner").await.unwrap();
 
-    // A wrong token fails without the token in the message.
+    // A wrong token fails without the token in the message, though the server repeated it.
     let wrong = App::new(config("UCNB_WRONG_TOKEN"), "session".into(), 0).unwrap();
     let err = format!("{:#}", wrong.connect_source("partner").await.unwrap_err());
     assert!(
-        err.contains("401") && !err.contains("not-the-token-456"),
+        err.contains("401") && err.contains("who is") && !err.contains("not-the-token-456"),
         "{err}"
     );
+
+    // When the provider stops sharing a table, the next refresh takes its view away.
+    withdrawn.store(true, Ordering::Relaxed);
+    app.connect_source("partner").await.unwrap();
+    let engine = Arc::clone(&app.engine);
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            engine
+                .run("SELECT * FROM partner.sales.orders", true, None)
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
 }

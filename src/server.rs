@@ -183,7 +183,11 @@ impl App {
                 None => None,
             };
             let prepared = if src.cfg.kind == crate::config::SourceKind::DeltaSharing {
-                crate::sharing::prepare(name, &src.cfg, secret.as_deref()).await?
+                // Views of tables no longer shared are dropped on a refresh.
+                let (engine, catalog) = (Arc::clone(&self.engine), name.to_owned());
+                let existing =
+                    tokio::task::spawn_blocking(move || engine.views_in(&catalog)).await??;
+                crate::sharing::prepare(name, &src.cfg, secret.as_deref(), &existing).await?
             } else {
                 sources::prepare(
                     name,

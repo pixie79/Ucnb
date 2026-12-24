@@ -398,9 +398,10 @@ secret = "env:SHARE_TOKEN"
 SELECT count(*) FROM shared.sales.orders
 ```
 
-- `scope` is the catalog's address and `warehouse` what to attach there
-  (for a Databricks share, the share's name; `share = "..."` is accepted
-  as another spelling).
+- `scope` is the catalog's address and `warehouse` what to attach there:
+  a name, or a location such as `s3://bucket/path`. For a Databricks
+  share it is the share's name (`share = "..."` is accepted as another
+  spelling).
 - The secret is a bearer token, or JSON with `client_id` and
   `client_secret` (and optionally `oauth2_server_uri` and `oauth2_scope`)
   for catalogs that hand out tokens themselves.
@@ -435,9 +436,10 @@ SELECT count(*) FROM partner.sales.orders
 - A share can only be read.
 - Every query reads whole files: nothing is filtered on the server yet.
 - Left out, with a line in the log saying why: tables that need newer
-  Delta features (deletion vectors, column mapping), tables with no
-  files, and tables of more than 2,000 files. Read those as Iceberg if
-  the provider offers it.
+  Delta features (deletion vectors, column mapping) and tables of more
+  than 2,000 files. Read those as Iceberg if the provider offers it. A
+  table the provider stops sharing loses its view at the next refresh.
+- A sharing server may only name `https` files.
 - Tested against a stand-in sharing server. Not yet run against a real
   one.
 
