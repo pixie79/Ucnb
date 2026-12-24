@@ -63,20 +63,44 @@ async fn secrets_come_from_env_aws_and_databricks() {
     }
 
     let dbx_seen = seen.clone();
-    let dbx = serve(Router::new().route(
-        "/api/2.0/secrets/get",
-        get(
-            move |q: axum::extract::Query<Value>, h: HeaderMap| async move {
-                dbx_seen.lock().unwrap().push(format!(
-                    "databricks {}/{} [{}]",
-                    q["scope"].as_str().unwrap(),
-                    q["key"].as_str().unwrap(),
-                    h[header::AUTHORIZATION].to_str().unwrap()
-                ));
-                Json(json!({"key": q["key"], "value": B64.encode("partner-token")}))
-            },
-        ),
-    ))
+    let lake_seen = seen.clone();
+    let lakebase = post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+        let endpoint = b["endpoint"].as_str().unwrap_or("").to_owned();
+        lake_seen.lock().unwrap().push(format!(
+            "lakebase {endpoint} [{}]",
+            h[header::AUTHORIZATION].to_str().unwrap()
+        ));
+        let ok = axum::http::StatusCode::OK;
+        match endpoint.as_str() {
+            "projects/p/branches/b/endpoints/e" => (
+                ok,
+                Json(json!({"token": "db-token", "expire_time": "2026-12-24T09:00:00Z"})),
+            ),
+            "projects/p/branches/b/endpoints/empty" => (ok, Json(json!({}))),
+            _ => (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({"error_code": "NOT_FOUND", "message": "endpoint does not exist"})),
+            ),
+        }
+    });
+    let dbx = serve(
+        Router::new()
+            .route("/api/2.0/postgres/credentials", lakebase)
+            .route(
+                "/api/2.0/secrets/get",
+                get(
+                    move |q: axum::extract::Query<Value>, h: HeaderMap| async move {
+                        dbx_seen.lock().unwrap().push(format!(
+                            "databricks {}/{} [{}]",
+                            q["scope"].as_str().unwrap(),
+                            q["key"].as_str().unwrap(),
+                            h[header::AUTHORIZATION].to_str().unwrap()
+                        ));
+                        Json(json!({"key": q["key"], "value": B64.encode("partner-token")}))
+                    },
+                ),
+            ),
+    )
     .await;
 
     let app = App::new(
@@ -147,6 +171,25 @@ async fn secrets_come_from_env_aws_and_databricks() {
         "unknown workspace"
     );
 
+    // A Lakebase password is asked of the workspace, with the user's sign-in, for one endpoint.
+    let lake = |endpoint: &str| {
+        SecretRef::parse(&format!(
+            "lakebase:prod/projects/p/branches/b/endpoints/{endpoint}"
+        ))
+        .unwrap()
+    };
+    assert_eq!(fetch(&lake("e"), api).await.unwrap(), "db-token");
+    let none = fetch(&lake("empty"), api).await.unwrap_err().to_string();
+    assert!(none.contains("no database credential"), "{none}");
+    let missing = format!("{:#}", fetch(&lake("gone"), api).await.unwrap_err());
+    assert!(missing.contains("does not exist"), "{missing}");
+    assert!(
+        fetch(&SecretRef::parse("lakebase:uat/projects/p").unwrap(), api)
+            .await
+            .is_err(),
+        "unknown workspace"
+    );
+
     let seen = seen.lock().unwrap().clone();
     assert!(
         seen.contains(&"aws secretsmanager.GetSecretValue signed=true".to_owned()),
@@ -154,6 +197,10 @@ async fn secrets_come_from_env_aws_and_databricks() {
     );
     assert!(
         seen.contains(&"databricks etl/partner-token [Bearer dbx-token]".to_owned()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"lakebase projects/p/branches/b/endpoints/e [Bearer dbx-token]".to_owned()),
         "{seen:?}"
     );
 

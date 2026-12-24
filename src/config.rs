@@ -211,9 +211,6 @@ impl SourceKind {
     }
 }
 
-/// Catalog names DuckDB already uses.
-const TAKEN: &[&str] = &["memory", "system", "temp", "main"];
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
@@ -426,6 +423,8 @@ impl Config {
                 None => bail!("set genie.{name}.workspace to the workspace that holds the space"),
             }
         }
+        // DuckDB matches catalog names whatever their case.
+        let mut catalogs: BTreeSet<String> = aliases.iter().map(|a| a.to_lowercase()).collect();
         for (name, src) in &mut cfg.sources {
             // A scope is matched as a prefix: end it at a boundary, so
             // `https://host` cannot also cover `https://host.evil.test`.
@@ -456,8 +455,14 @@ impl Config {
             }
             if src.kind.is_database() {
                 // It is attached under its own name, beside the workspaces' catalogs.
-                if TAKEN.contains(&name.as_str()) {
+                let lower = name.to_lowercase();
+                if RESERVED.contains(&lower.as_str()) {
                     bail!("sources.{name}: DuckDB already uses the name {name:?}; pick another");
+                }
+                if !catalogs.insert(lower) {
+                    bail!(
+                        "sources.{name}: a workspace catalog or another source is already called {name:?}; pick another name"
+                    );
                 }
                 if cfg.network.mode == NetworkMode::Enforce {
                     bail!(
@@ -737,10 +742,27 @@ mod tests {
             );
             assert!(Config::parse(&text).is_err(), "{scope}");
         }
-        let taken = Config::parse(
-            "[sources.memory]\nkind='postgres'\nscope='postgres://h/d'\nusername='u'\nsecret='env:PW'",
+        let named = |name: &str| {
+            Config::parse(&format!(
+                "{ws}[sources.{name}]\nkind='postgres'\nscope='postgres://h/d'\nusername='u'\nsecret='env:PW'"
+            ))
+        };
+        for name in ["memory", "Main", "TEMP", "system"] {
+            let err = named(name).unwrap_err().to_string();
+            assert!(err.contains("already uses"), "{name}: {err}");
+        }
+        // Not a workspace's catalog, in any case, nor another database source's name.
+        assert!(
+            named("Sales")
+                .unwrap_err()
+                .to_string()
+                .contains("already called")
         );
-        assert!(taken.unwrap_err().to_string().contains("already uses"));
+        let twice = Config::parse(
+            "[sources.db]\nkind='postgres'\nscope='postgres://h/d'\nusername='u'\nsecret='env:PW'\n\
+             [sources.DB]\nkind='postgres'\nscope='postgres://h/e'\nusername='u'\nsecret='env:PW'",
+        );
+        assert!(twice.unwrap_err().to_string().contains("already called"));
         let wrong = Config::parse(&format!(
             "{ws}[sources.a]\nkind='http'\nscope='https://a.test/'\nsecret='lakebase:prod/projects/p'"
         ));

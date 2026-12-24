@@ -252,7 +252,11 @@ secret = "env:ORDERS_DB_PASSWORD"
 SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 ```
 
-- It is always read-only, even with `--write`.
+- It is always read-only, even with `--write`. The connection tells
+  PostgreSQL to refuse writes, and ucnb refuses the SQL that could get
+  round the read-only catalog (`postgres_query`, `postgres_execute`, an
+  `ATTACH` of your own with the stored secret). Give it a database role
+  that can only read all the same.
 - The password comes from the same places as other secrets and is held
   in a DuckDB secret, not in the attach text.
 - Queries with filters are pushed to PostgreSQL where DuckDB can; big
@@ -274,8 +278,8 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 - A database source cannot be combined with `network.mode = "enforce"`
   yet.
 - Redshift does not work this way (it is not PostgreSQL underneath as
-  far as DuckDB is concerned); it, Glue and Delta Sharing are planned
-  as their own source kinds.
+  far as DuckDB is concerned); it, Athena, Glue and Delta Sharing are
+  planned as their own source kinds.
 
 ## Files inside archives
 

@@ -74,6 +74,28 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
         text(&still.stdout)
     );
 
+    // Nor by any other road, with --write on: an attach of one's own with the stored secret,
+    // the pass-through functions, or those functions reached through a built-up string, which
+    // gets past ucnb's text check and is stopped by PostgreSQL itself.
+    for sneaky in [
+        "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
+        "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
+        "CALL postgres_execute('orders_db', 'DELETE FROM orders')",
+        "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",
+    ] {
+        let out = ucnb(&password, &["--write", "sql", sneaky]);
+        assert!(!out.status.success(), "{sneaky}: {}", text(&out.stdout));
+    }
+    let still = ucnb(
+        &password,
+        &["sql", "SELECT count(*) AS n FROM orders_db.public.orders"],
+    );
+    assert!(
+        text(&still.stdout).contains("| 3 "),
+        "rows were deleted: {}",
+        text(&still.stdout)
+    );
+
     // The password is in no text DuckDB will show, and not in an error about it.
     let shown = ucnb(
         &password,

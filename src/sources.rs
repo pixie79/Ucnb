@@ -36,6 +36,37 @@ pub enum SecretRef {
 /// they last an hour.
 pub const LAKEBASE_RENEW: std::time::Duration = std::time::Duration::from_secs(40 * 60);
 
+/// Whether a source's credential is due to be fetched again: only a
+/// Lakebase password runs out, and only one that was put in place at all.
+/// (A failed renewal leaves `connected` as it was, so it is tried again.)
+pub fn renewal_due(
+    secret: Option<&str>,
+    connected: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    secret.is_some_and(|s| s.starts_with("lakebase:"))
+        && connected.is_some_and(|at| now.saturating_duration_since(at) > LAKEBASE_RENEW)
+}
+
+/// Refuse SQL that would reach a database source other than through its
+/// read-only catalog: an attach of the user's own with a stored secret, or
+/// the functions that send a database its own SQL. Matched as text, so a
+/// mention inside a string is refused too.
+pub fn check_database_access(statement: &str) -> Result<()> {
+    let upper = statement.to_uppercase();
+    if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
+        bail!(
+            "postgres_query and postgres_execute are not available: read a database source through its catalog, e.g. orders_db.public.orders"
+        );
+    }
+    if upper.trim_start().starts_with("ATTACH") && upper.contains("SECRET") {
+        bail!(
+            "an ATTACH cannot use a stored secret: database sources are attached for you, read-only"
+        );
+    }
+    Ok(())
+}
+
 /// `postgres://host[:port]/database[/]` as (host, port, database).
 pub fn postgres_address(scope: &str) -> Option<(&str, u16, &str)> {
     let (address, database) = scope.strip_prefix("postgres://")?.split_once('/')?;
@@ -237,6 +268,11 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             .secret
             .as_deref()
             .is_some_and(|s| s.starts_with("lakebase:"));
+        // The server itself is told to refuse writes on this connection, whatever SQL arrives.
+        let mut options = String::from("options='-c default_transaction_read_only=on'");
+        if lakebase {
+            options.push_str(" sslmode=require");
+        }
         let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
         // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
         // Read-only always: ucnb's write mode is for local tables, not someone's database.
@@ -248,7 +284,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             quote_lit(database),
             quote_lit(user),
             quote_lit(&password),
-            quote_lit(if lakebase { "sslmode=require" } else { "" }),
+            quote_lit(&options),
         );
         return Ok(Prepared {
             extension: "postgres_scanner",
@@ -374,7 +410,11 @@ mod tests {
             p.sql
         );
         // The attach text carries no password, and the catalog cannot be written to.
-        let attach = p.sql.split(';').find(|s| s.contains("ATTACH ''")).unwrap();
+        let attach = p.sql.split(';').find(|s| s.contains("ATTACH '")).unwrap();
+        assert!(
+            attach.contains("default_transaction_read_only=on"),
+            "{attach}"
+        );
         assert!(
             attach
                 .contains("AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\", READ_ONLY)")
@@ -391,10 +431,39 @@ mod tests {
         src.secret = Some("lakebase:prod/projects/p/branches/b/endpoints/e".into());
         let lake = prepare("lake", &src, Some("token")).unwrap();
         assert!(
-            lake.sql.contains("ATTACH 'sslmode=require' AS \"lake\""),
+            lake.sql.contains("sslmode=require' AS \"lake\""),
             "{}",
             lake.sql
         );
+
+        // No other way in: not the pass-through functions, not an attach of one's own with the secret.
+        for refused in [
+            "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
+            "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
+            "  attach '' AS w (TYPE postgres, secret src_orders_db)",
+        ] {
+            assert!(check_database_access(refused).is_err(), "{refused}");
+        }
+        for fine in [
+            "SELECT * FROM orders_db.public.orders",
+            "ATTACH 'local.duckdb' AS scratch",
+            "CREATE SECRET mine (TYPE s3, KEY_ID 'a', SECRET 'b')",
+        ] {
+            assert!(check_database_access(fine).is_ok(), "{fine}");
+        }
+
+        // Only a Lakebase password is renewed, only once it has been in place for a while,
+        // and a failed renewal (which leaves the time unchanged) stays due.
+        let now = std::time::Instant::now() + LAKEBASE_RENEW * 3;
+        let old = now - LAKEBASE_RENEW - std::time::Duration::from_secs(1);
+        let lakebase = Some("lakebase:prod/projects/p");
+        assert!(renewal_due(lakebase, Some(old), now));
+        assert!(!renewal_due(lakebase, Some(now - LAKEBASE_RENEW / 2), now));
+        assert!(
+            !renewal_due(lakebase, None, now),
+            "never connected: left to start-up or a retry by hand"
+        );
+        assert!(!renewal_due(Some("env:PW"), Some(old), now));
         assert_eq!(postgres_address("postgres://h/d/"), Some(("h", 5432, "d")));
         assert_eq!(postgres_address("postgres://h:x/d"), None);
         assert!(matches!(

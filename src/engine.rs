@@ -192,6 +192,9 @@ impl Engine {
     /// Check and run everything but the last statement; return the last.
     fn lead_in(&self, conn: &Connection, text: &str, read_only: bool) -> Result<String> {
         let mut statements = sql::split_statements(text);
+        for s in &statements {
+            crate::sources::check_database_access(s)?;
+        }
         if read_only {
             for s in &statements {
                 self.check_select(conn, s)?;

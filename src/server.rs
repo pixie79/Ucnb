@@ -271,18 +271,9 @@ impl App {
                 }
                 // A Lakebase password lasts an hour: put a new one in place well before.
                 for (name, src) in &app.sources {
-                    let lakebase = src
-                        .cfg
-                        .secret
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("lakebase:"));
-                    let due = src
-                        .connected
-                        .lock()
-                        .ok()
-                        .and_then(|at| *at)
-                        .is_some_and(|at| at.elapsed() > sources::LAKEBASE_RENEW);
-                    if lakebase && due {
+                    let connected = src.connected.lock().ok().and_then(|at| *at);
+                    let now = std::time::Instant::now();
+                    if sources::renewal_due(src.cfg.secret.as_deref(), connected, now) {
                         match app.connect_source(name).await {
                             Ok(()) => tracing::info!("source {name}: password renewed"),
                             Err(e) => tracing::warn!("source {name}: password not renewed: {e:#}"),
