@@ -546,15 +546,17 @@ impl Engine {
             .fetchers
             .lock()
             .map_err(|_| anyhow!("engine lock poisoned"))?;
-        self.conn()?
-            .execute_batch(&format!("{load}{}", prepared.sql))
-            .map_err(|e| {
-                let scrubbed = prepared
-                    .sensitive
-                    .iter()
-                    .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
-                anyhow!("{scrubbed}")
-            })?;
+        let conn = self.conn()?;
+        let applied = conn.execute_batch(&format!("{load}{}", prepared.sql));
+        // Also after a failure, which would otherwise leave a credential behind.
+        let tidied = conn.execute_batch(&prepared.after);
+        applied.and(tidied).map_err(|e| {
+            let scrubbed = prepared
+                .sensitive
+                .iter()
+                .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
+            anyhow!("{scrubbed}")
+        })?;
         all.retain(|(scope, _)| *scope != prepared.scope);
         if let Some(cred) = &prepared.fetch {
             all.push((prepared.scope.clone(), cred.clone()));
@@ -941,6 +943,33 @@ mod tests {
         assert!(!e.cancel("q1"), "a finished query is forgotten");
         // The engine is still usable afterwards.
         assert_eq!(e.run("SELECT 1", true, Some("q1")).unwrap().num_rows(), 1);
+    }
+
+    #[test]
+    fn a_source_that_fails_to_attach_leaves_no_credential_behind() {
+        let e = Engine::open(10).unwrap();
+        let secrets = || -> i64 {
+            e.conn()
+                .unwrap()
+                .query_row("SELECT count(*) FROM duckdb_secrets()", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Load only: core_functions is part of DuckDB, and INSTALL would go to the network.
+        e.enforced.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut source = crate::sources::Prepared {
+            extensions: &["core_functions"],
+            sql: "CREATE TEMPORARY SECRET left_over (TYPE http, BEARER_TOKEN 'tok'); ATTACH '/no/such/dir/x.duckdb' AS gone (READ_ONLY);".into(),
+            after: "DROP SECRET IF EXISTS left_over;".into(),
+            sensitive: vec!["tok".into()],
+            scope: "x".into(),
+            fetch: None,
+        };
+        assert!(e.apply_source(&source).is_err());
+        assert_eq!(secrets(), 0);
+        // And after a success just the same.
+        source.sql = "CREATE TEMPORARY SECRET left_over (TYPE http, BEARER_TOKEN 'tok');".into();
+        e.apply_source(&source).unwrap();
+        assert_eq!(secrets(), 0);
     }
 
     #[test]

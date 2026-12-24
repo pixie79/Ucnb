@@ -269,6 +269,8 @@ pub struct Prepared {
     /// Loaded in this order before `sql` runs.
     pub extensions: &'static [&'static str],
     pub sql: String,
+    /// Run after `sql` whether it worked or failed: takes away what must not stay.
+    pub after: String,
     /// Values that must never appear in an error message or a log.
     pub sensitive: Vec<String>,
     /// The address prefix the credential is for.
@@ -311,13 +313,12 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         let read_only = if write { "" } else { ", READ_ONLY" };
         let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
         // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
-        // The secret is dropped once attached: left behind, an ATTACH of the user's own would
+        // The secret is dropped once attached, or once attaching failed: left behind, an ATTACH of the user's own would
         // pick it up without the read-only settings, however its address was spelled.
         let sql = format!(
             "CREATE OR REPLACE TEMPORARY SECRET {secret_name} (TYPE postgres, HOST {}, PORT {port}, DATABASE {}, USER {}, PASSWORD {}); \
              DETACH DATABASE IF EXISTS {catalog}; \
-             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only}); \
-             DROP SECRET {secret_name};",
+             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only});",
             quote_lit(host),
             quote_lit(database),
             quote_lit(user),
@@ -327,6 +328,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         return Ok(Prepared {
             extensions: &["postgres_scanner"],
             sql,
+            after: format!("DROP SECRET IF EXISTS {secret_name};"),
             sensitive: vec![password],
             scope: src.scope.clone(),
             fetch: None,
@@ -413,6 +415,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         // The secret has no SCOPE: the same keys read the tables' files, wherever Glue says they are.
         return Ok(Prepared {
             extensions: &["httpfs", "avro", "iceberg"],
+            after: String::new(),
             sql: format!(
                 "CREATE OR REPLACE TEMPORARY SECRET {secret_name} ({}); \
                  DETACH DATABASE IF EXISTS {catalog}; \
@@ -428,6 +431,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
     parts.push(format!("SCOPE {}", quote_lit(&src.scope)));
     Ok(Prepared {
         extensions,
+        after: String::new(),
         sql: format!(
             "CREATE OR REPLACE TEMPORARY SECRET {secret_name} ({});",
             parts.join(", ")
@@ -480,11 +484,7 @@ mod tests {
                 && !attach.contains("p'"),
             "{attach}"
         );
-        assert!(
-            p.sql.ends_with("DROP SECRET \"src_orders_db\";"),
-            "{}",
-            p.sql
-        );
+        assert_eq!(p.after, "DROP SECRET IF EXISTS \"src_orders_db\";");
         assert_eq!(p.sensitive, ["p'w"]);
         assert!(
             prepare("orders_db", &src, None, false).is_err(),
