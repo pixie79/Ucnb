@@ -750,7 +750,7 @@ function renderExtras(s) {
     s.sources.length && h('h2', {}, 'Sources'),
     s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`,
       // A file source is read by its address; a database by its catalog, whose tables are in the tree.
-      x.database ? `${x.name}.` : quoteLit(x.scope))),
+      x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope))),
     s.functions.length && h('h2', {}, 'Functions'),
     s.functions.map(([name, help]) => item(name, help, `${name}(`)));
 }

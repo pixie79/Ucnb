@@ -80,6 +80,7 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
     for sneaky in [
         "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
         "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
+        "ATTACH '' AS w (TYPE postgres); DELETE FROM w.public.orders",
         "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
         "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
         "CALL postgres_execute('orders_db', 'DELETE FROM orders')",

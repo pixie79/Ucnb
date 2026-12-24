@@ -65,9 +65,14 @@ pub fn check_database_access(statement: &str) -> Result<()> {
             "postgres_query and postgres_execute are not available: read a database source through its catalog, e.g. orders_db.public.orders"
         );
     }
-    if has("ATTACH") && has("SECRET") {
+    // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
+    // a source's stored secret by itself, without the read-only settings.
+    let postgres = ["POSTGRES", "POSTGRESQL", "POSTGRES_SCANNER"]
+        .iter()
+        .any(|w| has(w));
+    if has("ATTACH") && (has("SECRET") || postgres) {
         bail!(
-            "an ATTACH cannot use a stored secret: database sources are attached for you, read-only"
+            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you, read-only"
         );
     }
     Ok(())
@@ -448,6 +453,9 @@ mod tests {
             "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
             "  attach '' AS w (TYPE postgres, secret src_orders_db)",
             "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
+            "ATTACH '' AS w (TYPE postgres)",
+            "ATTACH 'postgresql://db.x.test/orders' AS w",
+            "ATTACH 'postgres:dbname=orders' AS w",
             "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
