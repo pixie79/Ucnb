@@ -159,8 +159,8 @@ impl Engine {
         Ok(conn)
     }
 
-    /// Fails unless `stmt` is a single SELECT, judged by DuckDB's own parser.
-    pub fn check_select(&self, conn: &Connection, stmt: &str) -> Result<()> {
+    /// DuckDB's own parse of `stmt`; an error unless it is a single SELECT.
+    fn parse_select(&self, conn: &Connection, stmt: &str) -> Result<Value> {
         let parsed: String =
             conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [stmt], |r| {
                 r.get(0)
@@ -170,6 +170,11 @@ impl Engine {
             let why = parsed["error_message"].as_str().unwrap_or("not a SELECT");
             bail!("read-only mode allows SELECT queries only ({why})");
         }
+        Ok(parsed)
+    }
+
+    /// Fails unless `stmt` is a single SELECT that a read-only request may run.
+    pub fn check_select(&self, conn: &Connection, stmt: &str) -> Result<()> {
         // SQL run from text could do anything, through a source that write mode made writable.
         fn calls(v: &Value) -> Option<&str> {
             match v {
@@ -186,6 +191,7 @@ impl Engine {
                 _ => None,
             }
         }
+        let parsed = self.parse_select(conn, stmt)?;
         if let Some(function) = calls(&parsed) {
             bail!("{function}() is not available in read-only SQL: write the query out");
         }
@@ -375,7 +381,7 @@ impl Engine {
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;
         let last = self.lead_in(&conn, text, read_only)?;
-        if self.check_select(&conn, &last).is_err() {
+        if self.parse_select(&conn, &last).is_err() {
             conn.execute_batch(&last)?;
             return Ok(false);
         }
@@ -782,6 +788,12 @@ mod tests {
         // A statement with no rows still runs; it just writes nothing.
         let none = dir.path().join("none.csv");
         assert!(!e.export("CREATE TABLE made(i INT)", false, &none).unwrap());
+        // query() is allowed when writing is, and still exports; a read-only export refuses it.
+        let dynamic = dir.path().join("dynamic.csv");
+        let sql = "SELECT * FROM query('SELECT 42 AS n')";
+        assert!(e.export(sql, false, &dynamic).unwrap());
+        assert!(std::fs::read_to_string(&dynamic).unwrap().contains("42"));
+        assert!(e.export(sql, true, &dynamic).is_err());
         assert!(!none.exists() && e.run("FROM made", true, None).is_ok());
     }
 
