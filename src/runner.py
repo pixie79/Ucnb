@@ -26,6 +26,8 @@ import pyarrow as pa
 URL = os.environ.pop("UCNB_PY_URL")
 TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
+# "1": give cells a `spark`. Empty: not switched on. Anything else: why it could not be.
+SPARK = os.environ.pop("UCNB_SPARK", "")
 # This process's private folder; ucnb picks up tables left here by name.
 DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -39,7 +41,7 @@ _requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
 
 
-def _call(path, body):
+def _call(path, body, info=None):
     request = urllib.request.Request(
         URL.rsplit("/", 1)[0] + path,
         data=json.dumps(body).encode(),
@@ -49,6 +51,8 @@ def _call(path, body):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request) as response:
+            if info is not None:
+                info["truncated"] = response.headers.get("x-ucnb-truncated") == "1"
             return response.read()
     except urllib.error.HTTPError as e:
         try:
@@ -106,8 +110,24 @@ _scope = _main.__dict__
 _scope["ucnb"] = _module
 
 
-def _as_table(value):
-    """A table to show in the grid, or None if the value is not tabular."""
+def _as_table(value, shown=False):
+    """`value` as a pyarrow.Table, or None if it is not tabular.
+
+    `shown`: it is only being displayed, so a query need not fetch more
+    rows than the grid will hold.
+    """
+    if isinstance(value, _NoSpark):
+        return None
+    if type(value).__module__.startswith("sqlframe.") and hasattr(value, "toArrow"):
+        if not shown:
+            return value.toArrow()
+        # Only to look at: ucnb cuts it at max_rows and says whether there was more.
+        # For this thread alone, so a query another thread is computing with is never cut.
+        _preview.on, _preview.cut = True, False
+        try:
+            return value.toArrow()
+        finally:
+            _preview.on = False
     if isinstance(value, pa.Table):
         return value
     if isinstance(value, pa.RecordBatch):
@@ -120,6 +140,75 @@ def _as_table(value):
     return None
 
 
+class _NoSpark:
+    """Stands in for `spark` when it is not available; says why when used."""
+
+    def __init__(self, why):
+        self._why = why
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_why":
+            raise AttributeError(name)
+        raise RuntimeError("spark: " + self._why)
+
+    def __repr__(self):
+        return "<spark unavailable: %s>" % self._why
+
+
+class _Preview(threading.local):
+    """Whether this thread is only displaying a result, and whether ucnb cut the last one."""
+
+    on = False
+    cut = False
+
+
+_preview = _Preview()
+
+
+def _spark_sql(query):
+    """What `spark` runs its SQL with: ucnb.sql(), or a capped look when only displaying."""
+    if not _preview.on:
+        return sql(query)
+    info = {}
+    table = pa.ipc.open_stream(_call("/preview", {"sql": str(query)}, info)).read_all()
+    _preview.cut = info["truncated"]
+    return table
+
+
+def _make_spark():
+    if not SPARK:
+        return _NoSpark("not switched on. Set spark = true under [python] in ucnb's config; it runs PySpark-style code as SQL")
+    if SPARK != "1":
+        return _NoSpark(SPARK)
+    try:
+        import ucnb_spark
+
+        return ucnb_spark.session(_spark_sql, MAX_ROWS)
+    except Exception as e:  # a SQLFrame this shim does not fit must not take Python cells down with it
+        return _NoSpark("could not be set up with the installed SQLFrame (%s: %s)" % (type(e).__name__, e))
+
+
+_scope["spark"] = _make_spark()
+_displayed = None
+
+
+def display(value):
+    """Like Databricks: show a table as the cell's result. Anything else is printed."""
+    global _displayed
+    if threading.current_thread() is not threading.main_thread():
+        # A cell's result is set by the cell, not by a thread an earlier cell left running.
+        print(value)
+        return
+    # Each table's own answer: not left over from the one displayed before it.
+    _preview.cut = False
+    table = _as_table(value, shown=True)
+    if table is None:
+        print(value)
+    else:
+        _displayed = (table, _preview.cut)
+
+
+_scope["display"] = display
 _sqldf_rev = None
 
 
@@ -159,8 +248,10 @@ def _load_sqldf(rev):
 
 
 def _run(code, sqldf=None):
+    global _displayed
     reply = {"stdout": "", "error": None, "text": None, "arrow": None, "truncated": False}
     out = io.StringIO()
+    _displayed = None
     try:
         _load_sqldf(sqldf)
         tree = ast.parse(code, "<cell>")
@@ -169,9 +260,15 @@ def _run(code, sqldf=None):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             exec(compile(tree, "<cell>", "exec"), _scope)
             value = eval(compile(ast.Expression(last.value), "<cell>", "eval"), _scope) if last else None
-        table = _as_table(value)
+        _preview.cut = False
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            table = _as_table(value, shown=True)
+        cut = _preview.cut
+        if table is None and _displayed is not None:
+            # The last display() of the cell, when the cell does not end in a table itself.
+            table, cut = _displayed
         if table is not None:
-            reply["truncated"] = table.num_rows > MAX_ROWS
+            reply["truncated"] = cut or table.num_rows > MAX_ROWS
             table = table.slice(0, MAX_ROWS)
             sink = pa.BufferOutputStream()
             with pa.ipc.new_stream(sink, table.schema) as writer:
@@ -184,6 +281,9 @@ def _run(code, sqldf=None):
         # Drop the runner's own frames; keep the cell's.
         reply["error"] = "".join([lines[0]] + [l for l in lines[1:] if "runner.py" not in l]).strip()
     reply["stdout"] = out.getvalue()[:1_000_000]
+    _displayed = None  # not held on to between cells
+    if not isinstance(_scope.get("spark"), _NoSpark) and hasattr(getattr(_scope.get("spark"), "_conn", None), "forget"):
+        _scope["spark"]._conn.forget()
     return reply
 
 

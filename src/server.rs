@@ -653,10 +653,32 @@ impl App {
                     bail!(NOT_ALLOWED);
                 }
                 let cache = crate::extensions::cache_root().with_file_name("python");
-                let python = python::prepare(&cache, &self.cfg.python.packages).await?;
+                let cfg = &self.cfg.python;
+                let (python, spark) = match python::prepare(&cache, &cfg.env_packages()).await {
+                    Ok(python) => (
+                        python,
+                        if cfg.spark {
+                            "1".to_owned()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    // SQLFrame is ucnb's addition: if it cannot be installed (say, a clash with
+                    // the user's own packages), plain Python cells must still work.
+                    Err(e) if cfg.spark => (
+                        python::prepare(&cache, &cfg.packages).await?,
+                        format!("its package (sqlframe) could not be installed: {e:#}"),
+                    ),
+                    Err(e) => return Err(e),
+                };
                 let callback = format!("http://127.0.0.1:{}/py/sql", self.port);
-                let kernel =
-                    python::Kernel::start(&python, &callback, self.cfg.server.max_rows, session)?;
+                let kernel = python::Kernel::start(
+                    &python,
+                    &callback,
+                    self.cfg.server.max_rows,
+                    session,
+                    &spark,
+                )?;
                 let mut calls = self.py.calls.lock().map_err(|_| anyhow!("lock poisoned"))?;
                 calls.token = Some(kernel.token.clone());
                 calls.dir = Some((kernel.dir.clone(), session.to_owned()));
@@ -819,6 +841,28 @@ async fn py_sql(
     })
     .await?;
     Ok(arrow_reply(ipc))
+}
+
+/// A result that is only going to be looked at (a DataFrame shown in the
+/// grid): the first `max_rows` rows, with a header saying whether there
+/// were more. Separate from `/py/sql`, which never returns part of a result.
+async fn py_preview(
+    State(app): S,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<PySqlBody>,
+) -> std::result::Result<Response, ApiError> {
+    let (ipc, truncated) = python_call(&app, &headers, move |app, call| {
+        let result = app
+            .engine
+            .run_stoppable(&b.sql, true, Some(&call.id), call.stop)?;
+        Ok((result.to_ipc()?, result.truncated))
+    })
+    .await?;
+    let cut = [(
+        HeaderName::from_static("x-ucnb-truncated"),
+        HeaderValue::from(u16::from(truncated)),
+    )];
+    Ok((cut, arrow_reply(ipc)).into_response())
 }
 
 /// `_sqldf` for a Python cell: what the last SQL cell of its notebook produced.
@@ -1134,6 +1178,7 @@ pub fn python_router(app: Arc<App>) -> Router {
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
         .route("/py/sqldf", post(py_sqldf))
+        .route("/py/preview", post(py_preview))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(Arc::clone(&app), guard))
         .with_state(app)
@@ -1154,6 +1199,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/py/sql", post(py_sql))
         .route("/py/table", post(py_table))
         .route("/py/sqldf", post(py_sqldf))
+        .route("/py/preview", post(py_preview))
         .route("/api/sources/connect", post(source_connect))
         .route("/api/query", post(query))
         .route("/api/cancel", post(cancel))

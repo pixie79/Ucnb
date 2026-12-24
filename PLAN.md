@@ -77,7 +77,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
   never shown, logged or saved.
 - Python runs with a scrubbed environment (no Databricks or cloud
   credentials) and needs explicit consent for notebooks from elsewhere.
-  `uv` isolates packages, not the process: until phase 15 a Python cell
+  `uv` isolates packages, not the process: a Python cell
   can read the user's files and reach the network.
 
 ## 4. Build phases
@@ -105,9 +105,12 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 13b | **Dependency rules**: 48-hour cool-down, no yanked crates, advisories, licences; MIT licence | Built (v0.4); the CI job itself has not run yet |
 | 13c | **Network allowlist** (`[network] mode = "enforce"`): SQL limited to configured hosts, buckets and folders using DuckDB's own switch | Built (v0.4), off by default. Verified with the real `httpfs` against stand-ins. **Not verified**: Delta table reads through Unity Catalog |
 | 13f | **Archives**: `zip://` and `tar://` with partial downloads over HTTPS and S3 | Built (v0.4). Verified against stand-ins; **S3 request signing not checked by real AWS** |
-| 14 | **Python cells**: translate PySpark DataFrame code to SQL where simple (SQLFrame); otherwise run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out | After 13 |
-| 14a | **Python cells, first step**: Python in a uv environment with state across cells, `ucnb.sql()` as the only data path (with `_sqldf` and `ucnb.table()` so SQL and Python cells mix both ways), consent per notebook, off by default | Built (v0.5). Job mode runs them with `ucnb run --python`. **Not built**: PySpark-to-SQL translation, a sandbox |
-| 15 | OS-level sandbox for Python (bubblewrap/Landlock, `sandbox-exec`), DataFusion spike | Later |
+| 14 | **Python cells**: run in a `uv` child process whose only data path is a scoped callback to ucnb, Arrow in and out; PySpark-style code translated to SQL (SQLFrame) | Built, in steps 14a and 14b |
+| 14a | **Python cells, first step**: Python in a uv environment with state across cells, `ucnb.sql()` as the only data path (with `_sqldf` and `ucnb.table()` so SQL and Python cells mix both ways), consent per notebook, off by default | Built (v0.5). Job mode runs them with `ucnb run --python`. |
+| 14b | **PySpark-style code**: with `python.spark = true`, a `spark` object (SQLFrame) turns DataFrame calls and Spark SQL into DuckDB SQL run through `ucnb.sql()`; `display()` | Built (v0.5) |
+| 15 | DataFusion spike | Later |
+
+Decided against (23 December 2026): an operating-system sandbox for Python cells. Python stays opt-in, consent-gated and never combined with the network allowlist.
 | 16 | Autocomplete, markdown rendering, saved outputs | Later |
 
 ## 5. Test plan

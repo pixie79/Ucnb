@@ -370,8 +370,47 @@ total
   cell prints goes to the terminal; a table result is printed, or with
   `--out-dir` saved as `cell-NN.arrow` (capped by `max_rows`; a longer
   table is an error, so write big results to a file from Python).
-- Not yet: PySpark code is not translated to SQL, there is no sandbox,
-  and there is no `display()` or plotting.
+- `display(x)` shows a table as the cell's result, as in Databricks;
+  anything else is printed. There is no plotting from Python: chart the
+  table in the grid.
+- There is no operating-system sandbox, by decision: the protections are
+  the ones listed above.
+
+### PySpark-style code
+
+```toml
+[python]
+enabled = true
+spark = true
+```
+
+With `spark = true`, Python cells get a `spark` object, so code written
+for Databricks often runs unchanged:
+
+```python
+from sqlframe.duckdb import functions as F
+df = spark.table("prod_main.bets.settled")
+top = df.filter(F.col("stake") > 100).groupBy("sport").agg(F.sum("stake").alias("total"))
+display(top.orderBy(F.col("total").desc()))
+```
+
+- There is no Spark. [SQLFrame](https://github.com/eakmanrq/sqlframe)
+  turns the DataFrame calls, and Spark SQL given to `spark.sql()`, into
+  DuckDB SQL, and ucnb runs it. So it is read-only, it is as fast as the
+  SQL, and ucnb is still the only route to the data.
+- Import functions from `sqlframe.duckdb`, not `pyspark.sql`.
+- What works: `spark.table`, `spark.sql`, select/filter/join/groupBy/
+  window calls, temp views, `collect`, `count`, `show`, `toArrow`, and
+  `toPandas` (add `pandas` to `packages`).
+- What does not: anything that is not SQL underneath (RDDs, Python UDFs,
+  streaming, MLlib), writing tables, and `dbutils`.
+- A DataFrame shown as a cell's result or with `display()` is cut to
+  `max_rows`. `collect()`, `toPandas()` and `ucnb.table()` refuse a
+  result larger than `max_rows` instead of cutting it.
+- Give a temp view a name of its own. One that shares a table's name
+  breaks queries that name that table in full (a SQLFrame limit).
+- It adds the `sqlframe` package to the Python environment, from your
+  package index, the first time it is used.
 - The first run builds a Python environment with uv (it needs your
   package index); later starts reuse it.
 
@@ -450,11 +489,11 @@ each and a `SHA256SUMS` file:
 | `windows-x86_64` | Windows (also runs on Windows arm64, under emulation) |
 
 ```zsh
-git tag v0.4.0
+git tag v0.5.0
 ```
 
 ```zsh
-git push origin v0.4.0
+git push origin v0.5.0
 ```
 
 - Each binary has DuckDB and its `httpfs`, `delta` and `unity_catalog`

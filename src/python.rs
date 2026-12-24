@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const RUNNER: &str = include_str!("runner.py");
+const SPARK: &str = include_str!("spark.py");
 
 /// What a SQL cell produced, kept so Python can read it as `_sqldf`.
 pub enum SqlResult {
@@ -164,7 +165,15 @@ fn random() -> Result<String> {
 impl Kernel {
     /// Start `python` with nothing from ucnb's environment: no Databricks
     /// or cloud credentials, and a home folder of its own.
-    pub fn start(python: &Path, callback: &str, max_rows: usize, session: &str) -> Result<Self> {
+    /// `spark`: `"1"` to give cells a PySpark-style `spark` (the environment must
+    /// have SQLFrame), empty for none, or the reason it could not be set up.
+    pub fn start(
+        python: &Path,
+        callback: &str,
+        max_rows: usize,
+        session: &str,
+        spark: &str,
+    ) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("ucnb-py-{}", &random()?[..16]));
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -173,6 +182,7 @@ impl Kernel {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
         std::fs::write(dir.join("runner.py"), RUNNER)?;
+        std::fs::write(dir.join("ucnb_spark.py"), SPARK)?;
         let token = random()?;
         let mut cmd = Command::new(python);
         cmd.arg("-u")
@@ -191,6 +201,7 @@ impl Kernel {
             .env("UCNB_PY_URL", callback)
             .env("UCNB_PY_TOKEN", &token)
             .env("UCNB_MAX_ROWS", max_rows.to_string())
+            .env("UCNB_SPARK", spark)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

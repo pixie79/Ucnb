@@ -20,6 +20,7 @@ this way.
 | `src/sources.rs` | External sources: secret references, secret stores, scoped DuckDB secrets |
 | `src/archive.rs` | `zip://` and `tar://`: partial downloads, safe unpacking, SQL rewriting |
 | `src/python.rs`, `src/runner.py` | Python cells: the uv environment, the Python process and its protocol |
+| `src/spark.py` | The PySpark-style `spark` (SQLFrame): SQL only, and only through `ucnb.sql()` |
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
@@ -75,6 +76,8 @@ a new ADR.
     only ever creates a table in local memory (`memory.main`), from a
     file in the kernel's own folder under a name ucnb has checked.
     `/py/sqldf` hands over only the owning notebook's last SQL result.
+    `/py/preview` is for results that are only displayed: it may cut at
+    `max_rows` and says when it has; nothing computes from it.
     Every `/py/*` call goes through `python_call`, so ending Python
     cancels it.
 

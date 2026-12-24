@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use ucnb::config::Config;
 use ucnb::server::{App, router};
 
+/// One test at a time: a test here sets an environment variable for the whole
+/// test process, and starting Python reads the environment.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Server {
     base: String,
     http: reqwest::Client,
@@ -55,6 +59,7 @@ impl Server {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python_is_off_unless_configured_and_needs_consent() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let off = Server::start("").await;
     let (status, body) = off
         .post(
@@ -98,6 +103,7 @@ async fn python_is_off_unless_configured_and_needs_consent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     if std::process::Command::new("uv")
         .arg("--version")
         .output()
@@ -107,7 +113,8 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         return;
     }
     // A secret in ucnb's environment that Python must not inherit.
-    // SAFETY: set before any Python is started; the other test in this file starts none.
+    // SAFETY: the tests in this file run one at a time (`ONE_AT_A_TIME`), so nothing else
+    // is reading the environment or starting Python while this is set.
     unsafe { std::env::set_var("DATABRICKS_TOKEN", "dapi-must-not-leak") };
     let s = Server::start("[server]\nmax_rows = 50\n[python]\nenabled = true").await;
 
@@ -238,11 +245,11 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
         .0,
         200
     );
-    assert_eq!(
-        s.run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
-            .await["text"],
-        "[20, 40]"
-    );
+    // (The whole reply is printed on failure: this step failed once on Windows with no reason shown.)
+    let first = s
+        .run("def later():\n    return _sqldf.column('d').to_pylist()\nlater()")
+        .await;
+    assert_eq!(first["text"], "[20, 40]", "{first}");
     // The same SQL run again over new data is a new result, even through an old function.
     s.run("ucnb.table('py_made', pa.table({'n': [5]}))").await;
     assert_eq!(
@@ -548,5 +555,263 @@ async fn python_cells_run_keep_state_and_reach_data_only_through_ucnb() {
             .as_str()
             .is_some_and(|e| e.contains("NameError")),
         "{fresh}"
+    );
+}
+
+/// PySpark-style code, translated by SQLFrame and run as SQL through ucnb.
+#[tokio::test(flavor = "multi_thread")]
+async fn spark_code_runs_as_sql_through_ucnb() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    if std::process::Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    // Without the switch, `spark` says how to get it instead of being a NameError.
+    let plain = Server::start("[python]\nenabled = true").await;
+    let off = plain.run("spark.table('x')").await;
+    assert!(
+        off["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("spark = true")),
+        "{off}"
+    );
+
+    let s = Server::start(
+        "[server]\nmax_rows = 50\nread_only = false\n[python]\nenabled = true\nspark = true",
+    )
+    .await;
+    let q = json!({"sql": "CREATE TABLE bets AS SELECT * FROM (VALUES ('football', 10, DATE '2026-12-01'), ('football', 5, DATE '2026-12-02'), ('tennis', 7, DATE '2026-12-02')) v(sport, stake, day)", "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+
+    // DataFrame calls: a table, a filter, a grouping, an ordering.
+    let grouped = s
+        .run("from sqlframe.duckdb import functions as F\ndf = spark.table('bets')\n[tuple(r) for r in df.filter(F.col('stake') > 4).groupBy('sport').agg(F.sum('stake').alias('total'), F.count('*').alias('n')).orderBy(F.col('total').desc()).collect()]")
+        .await;
+    assert_eq!(
+        grouped["text"], "[('football', 15, 2), ('tennis', 7, 1)]",
+        "{grouped}"
+    );
+    assert_eq!(
+        s.run("df.columns, df.count()").await["text"],
+        "(['sport', 'stake', 'day'], 3)"
+    );
+
+    // Spark SQL is rewritten for DuckDB, and a temp view is usable from it.
+    let sql = s
+        .run("df.filter(\"sport = 'football'\").createOrReplaceTempView('fb')\n[tuple(r) for r in spark.sql(\"SELECT date_format(day, 'yyyy-MM') AS m, collect_list(stake) AS s FROM fb GROUP BY 1\").collect()]")
+        .await;
+    assert_eq!(sql["text"], "[('2026-12', [10, 5])]", "{sql}");
+
+    // A DataFrame as the cell's last line, or passed to display(), is the cell's table.
+    let shown = s.run("df.select('sport', 'stake').orderBy('stake')").await;
+    assert!(
+        shown["arrow"].as_str().is_some_and(|a| a.len() > 100),
+        "{shown}"
+    );
+    let displayed = s.run("display(df.limit(1))\nprint('after')").await;
+    assert!(displayed["arrow"].as_str().is_some(), "{displayed}");
+    assert_eq!(displayed["stdout"], "after\n");
+    assert_eq!(s.run("display('just text')").await["stdout"], "just text\n");
+
+    // The result goes back to SQL cells whole, and there is still no way to write.
+    let back = s
+        .run("ucnb.table('totals', df.groupBy('sport').agg(F.sum('stake').alias('total')))\nucnb.sql('SELECT count(*)::INT AS c FROM totals').to_pylist()")
+        .await;
+    assert_eq!(back["text"], "[{'c': 2}]", "{back}");
+    // A write through spark creates nothing, whether it is refused or ignored.
+    s.run("df.write.mode('overwrite').saveAsTable('copy')")
+        .await;
+    let made = s
+        .run("ucnb.sql(\"SELECT count(*)::INT AS n FROM information_schema.tables WHERE table_name = 'copy'\").to_pylist()")
+        .await;
+    assert_eq!(
+        made["text"], "[{'n': 0}]",
+        "writing through spark must not work: {made}"
+    );
+    // More rows than max_rows is refused loudly when collected. When only shown it is cut,
+    // and says so: that flag is what stops a job saving a short file.
+    let big = s
+        .run("spark.sql('SELECT * FROM range(1000)').collect()")
+        .await;
+    assert!(
+        big["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("more than 50 rows")),
+        "{big}"
+    );
+    for (code, cut) in [
+        ("spark.sql('SELECT * FROM range(1000)')", true),
+        ("display(spark.sql('SELECT * FROM range(1000)'))", true),
+        ("spark.sql('SELECT * FROM range(50)')", false),
+        ("display(spark.sql('SELECT * FROM range(50)'))", false),
+    ] {
+        let shown = s.run(code).await;
+        assert!(
+            shown["error"].is_null() && shown["arrow"].is_string(),
+            "{code}: {shown}"
+        );
+        assert_eq!(shown["truncated"], cut, "{code}");
+    }
+
+    // A table wider than max_rows columns can still be opened, and one that has been
+    // replaced is described again rather than remembered.
+    let wide = (0..120)
+        .map(|i| format!("{i} AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let q = json!({"sql": format!("CREATE TABLE wide AS SELECT {wide}"), "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+    assert_eq!(
+        s.run(
+            "len(spark.table('wide').columns), spark.table('wide').select('c119').collect()[0][0]"
+        )
+        .await["text"],
+        "(120, 119)"
+    );
+    let replaced = s
+        .run("import pyarrow as pa\nucnb.table('totals', pa.table({'z': [1], 'y': [2]}))\nspark.table('totals').columns")
+        .await;
+    assert_eq!(replaced["text"], "['z', 'y']", "{replaced}");
+    // Results belong to the thread that asked: overlapping calls each get their own rows.
+    let own = s
+        .run("import threading\ngot = {}\ndef ask(n):\n    for _ in range(20):\n        rows = spark.sql(f'SELECT {n} AS n FROM range({n})').collect()\n        got.setdefault(n, set()).add((len(rows), rows[0][0]))\nts = [threading.Thread(target=ask, args=(n,)) for n in (3, 7, 11, 19)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nsorted((n, sorted(v)) for n, v in got.items())")
+        .await;
+    assert_eq!(
+        own["text"], "[(3, [(3, 3)]), (7, [(7, 7)]), (11, [(11, 11)]), (19, [(19, 19)])]",
+        "{own}"
+    );
+    // The preview route is the kernel's alone, like the others, and cannot write even
+    // where SQL cells may (this server allows writes).
+    let res = s
+        .http
+        .post(format!("{}/py/preview", s.base))
+        .bearer_auth("session")
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "the browser's token is not the kernel's");
+    let sneaky = s
+        .run(
+            "ucnb.sql.__globals__['_call']('/preview', {'sql': 'CREATE TABLE sneaky AS SELECT 1'})",
+        )
+        .await;
+    assert!(
+        sneaky["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("read-only")),
+        "{sneaky}"
+    );
+    let made = s
+        .run("ucnb.sql(\"SELECT count(*)::INT AS n FROM information_schema.tables WHERE table_name = 'sneaky'\").to_pylist()")
+        .await;
+    assert_eq!(made["text"], "[{'n': 0}]", "{made}");
+    // A catalog is found whatever case it is written in, as DuckDB finds it.
+    assert_eq!(
+        s.run("spark.table('MEMORY.bets').count(), spark.table('Memory.Main.bets').count()")
+            .await["text"],
+        "(3, 3)"
+    );
+    // Whole numbers stay exact past 2**53, maps come back as dictionaries, show() never asks
+    // for more than max_rows, and spark.sql sees a table replaced since it was last looked up.
+    let exact = s
+        .run("spark.sql('SELECT sum(v) AS total FROM (VALUES (9007199254740992), (1)) t(v)').collect()[0][0]")
+        .await;
+    assert_eq!(exact["text"], "9007199254740993", "{exact}");
+    let cents = s
+        .run("spark.sql('SELECT CAST(9007199254740992.01 AS DECIMAL(20, 2)) + 1 AS amount').collect()[0][0]")
+        .await;
+    assert_eq!(cents["text"], "Decimal('9007199254740993.01')", "{cents}");
+    let map = s.run("spark.sql(\"SELECT map('key', 7) AS attributes, map(array(1), 2) AS odd\").collect()[0]['attributes']['key']").await;
+    assert_eq!(map["text"], "7", "{map}");
+    let shown = s.run("spark.range(200).show(100)").await;
+    assert!(
+        shown["error"].is_null()
+            && shown["stdout"]
+                .as_str()
+                .is_some_and(|o| o.contains("| 49 |") && !o.contains("| 50 |")),
+        "{shown}"
+    );
+    let star = s
+        .run("spark.table('memory.main.totals').columns\nucnb.table('totals', pa.table({'k': [1], 'm': [2], 'n': [3]}))\nspark.sql('SELECT * FROM memory.main.totals').columns")
+        .await;
+    assert_eq!(star["text"], "['k', 'm', 'n']", "{star}");
+    // The same when a subquery has a CTE of that name, and the CTE's own columns still win inside it.
+    let scoped = s
+        .run("ucnb.table('totals', pa.table({'p': [5]}))\nspark.sql('SELECT * FROM totals CROSS JOIN (WITH totals AS (SELECT 9 AS inner_only) SELECT inner_only FROM totals) i').collect()[0].asDict()")
+        .await;
+    assert_eq!(scoped["text"], "{'p': 5, 'inner_only': 9}", "{scoped}");
+    s.run("ucnb.table('totals', pa.table({'z': [1], 'y': [2]}))")
+        .await;
+    // spark.range is a query, so a limit applies before any row exists.
+    assert_eq!(
+        s.run(
+            "[r[0] for r in spark.range(2, 10, 3).collect()], spark.range(10**12).limit(2).count()"
+        )
+        .await["text"],
+        "([2, 5, 8], 2)"
+    );
+    // Only the cell itself sets its result: a thread's display() is printed, not kept for later.
+    let stray = s
+        .run("t = threading.Thread(target=display, args=(pa.table({'stray': [1]}),))\nt.start()\nt.join()\n'done'")
+        .await;
+    assert!(
+        stray["arrow"].is_null() && stray["text"] == "'done'",
+        "{stray}"
+    );
+    assert!(s.run("1").await["arrow"].is_null());
+    // A catalog and a schema whose names differ only by a non-ASCII letter's case are different
+    // names to DuckDB, so `étage.orders` is the schema here, not the catalog `Étage`.
+    let q = json!({"sql": "ATTACH ':memory:' AS \"Étage\"; CREATE TABLE \"Étage\".main.orders AS SELECT 'catalog' AS src; CREATE SCHEMA \"étage\"; CREATE TABLE \"étage\".orders AS SELECT 'schema' AS src", "mode": "sql"});
+    let (status, attached) = s.post("/api/query", q).await;
+    assert_eq!(status, 200, "{attached}");
+    assert_eq!(
+        s.run("spark.table('`étage`.orders').collect()[0][0]").await["text"],
+        "'schema'"
+    );
+    // Short and full names mix in either order and are the same table; a column whose
+    // name has a dot in it is one column.
+    let q = json!({"sql": "CREATE TABLE odd AS SELECT 3 AS \"a.b\", 4 AS plain", "mode": "sql"});
+    assert_eq!(s.post("/api/query", q).await.0, 200);
+    let names = s
+        .run("[spark.table(n).count() for n in ('memory.main.totals', 'bets', 'memory.main.bets', 'totals', 'main.odd')], spark.table('odd').columns, spark.table('odd').select('`a.b`').collect()[0][0]")
+        .await;
+    assert_eq!(
+        names["text"], "([1, 3, 3, 1, 1], ['a.b', 'plain'], 3)",
+        "{names}"
+    );
+    // A plain table displayed after an oversized spark result is not marked as cut.
+    let after = s
+        .run("display(spark.sql('SELECT * FROM range(1000)'))\ndisplay(pa.table({'n': [1]}))")
+        .await;
+    assert_eq!(after["truncated"], false, "{after}");
+    // Showing one result does not change what another thread computing at the same time gets.
+    let threads = s
+        .run("import threading\nseen = []\ndef compute():\n    try:\n        seen.append(len(spark.sql('SELECT * FROM range(1000)').collect()))\n    except Exception as e:\n        seen.append(str(e)[:40])\nts = [threading.Thread(target=compute) for _ in range(4)]\n[t.start() for t in ts]\ndisplay(spark.sql('SELECT * FROM range(1000)'))\n[t.join() for t in ts]\nprint(sorted(set(map(str, seen))))")
+        .await;
+    assert_eq!(
+        threads["stdout"], "['this query returns more than 50 rows; ag']\n",
+        "{threads}"
+    );
+    let batches = s
+        .run("sum(b.num_rows for b in df.toArrow(batch_size=2))")
+        .await;
+    assert_eq!(batches["text"], "3", "{batches}");
+
+    // If SQLFrame cannot be installed alongside the user's packages, Python cells still
+    // work and `spark` says why it is missing.
+    let clash =
+        Server::start("[python]\nenabled = true\nspark = true\npackages = ['sqlframe<4.13']").await;
+    assert_eq!(clash.run("1 + 1").await["text"], "2");
+    let why = clash.run("spark.table('x')").await;
+    assert!(
+        why["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("could not be installed")),
+        "{why}"
     );
 }
