@@ -297,10 +297,13 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> R
         let read_only = if write { "" } else { ", READ_ONLY" };
         let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
         // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
+        // The secret is dropped once attached: left behind, an ATTACH of the user's own would
+        // pick it up without the read-only settings, however its address was spelled.
         let sql = format!(
             "CREATE OR REPLACE TEMPORARY SECRET {secret_name} (TYPE postgres, HOST {}, PORT {port}, DATABASE {}, USER {}, PASSWORD {}); \
              DETACH DATABASE IF EXISTS {catalog}; \
-             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only});",
+             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only}); \
+             DROP SECRET {secret_name};",
             quote_lit(host),
             quote_lit(database),
             quote_lit(user),
@@ -442,6 +445,11 @@ mod tests {
                 .contains("AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\", READ_ONLY)")
                 && !attach.contains("p'"),
             "{attach}"
+        );
+        assert!(
+            p.sql.ends_with("DROP SECRET \"src_orders_db\";"),
+            "{}",
+            p.sql
         );
         assert_eq!(p.sensitive, ["p'w"]);
         assert!(
