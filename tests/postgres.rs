@@ -82,8 +82,7 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
     assert!(undo.status.success(), "{}", text(&undo.stderr));
 
     // Without --write there is no other road either: an attach of one's own with the stored
-    // secret, the pass-through functions, or those functions reached through a built-up string,
-    // which gets past ucnb's text check and is stopped by PostgreSQL itself.
+    // secret, the pass-through functions, or those functions reached through a built-up string.
     for sneaky in [
         "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
         "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",

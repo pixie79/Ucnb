@@ -60,6 +60,16 @@ pub fn check_database_access(statement: &str) -> Result<()> {
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .any(|w| w == word)
     };
+    // SQL built from strings could spell either function out of pieces, and in a write-mode
+    // session this read-only request shares a writable attachment.
+    let calls_query = upper.match_indices("QUERY").any(|(at, _)| {
+        let before = upper[..at].chars().next_back();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && upper[at + 5..].trim_start().starts_with('(')
+    });
+    if calls_query || has("QUERY_TABLE") {
+        bail!("query() and query_table() are not available in read-only SQL: write the query out");
+    }
     if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
         bail!(
             "postgres_query and postgres_execute are not available: read a database source through its catalog, e.g. orders_db.public.orders"
@@ -472,11 +482,15 @@ mod tests {
             "ATTACH 'postgresql://db.x.test/orders' AS w",
             "ATTACH 'postgres:dbname=orders' AS w",
             "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
+            "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",
+            "SELECT * FROM Query ('SELECT 1')",
+            "SELECT * FROM query_table('t')",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }
         for fine in [
             "SELECT * FROM orders_db.public.orders",
+            "SELECT query, subquery(1) FROM log",
             "ATTACH 'local.duckdb' AS scratch",
             "CREATE SECRET mine (TYPE s3, KEY_ID 'a', SECRET 'b')",
         ] {
