@@ -71,21 +71,18 @@ pub fn check_database_access(statement: &str) -> Result<()> {
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .any(|w| w == word)
     };
-    if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
+    // In every mode and wherever they appear, so no macro or view can carry them either.
+    if [
+        "POSTGRES_QUERY",
+        "POSTGRES_EXECUTE",
+        "ATHENA_QUERY",
+        "ATHENA_EXECUTE",
+    ]
+    .iter()
+    .any(|f| upper.contains(f))
+    {
         bail!(
-            "postgres_query and postgres_execute are not available: read or write a database source through its catalog, e.g. orders_db.public.orders"
-        );
-    }
-    // Athena's own-SQL functions may be called in write mode, but not wrapped in something a
-    // read-only request could then call by another name.
-    // Only what stands before the first string counts: the SQL sent to Athena may say VIEW itself.
-    let outer = upper.split('\'').next().unwrap_or_default();
-    let makes_wrapper = outer
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|w| matches!(w, "MACRO" | "FUNCTION" | "VIEW"));
-    if (upper.contains("ATHENA_QUERY") || upper.contains("ATHENA_EXECUTE")) && makes_wrapper {
-        bail!(
-            "athena_query and athena_execute cannot be wrapped in a macro or view: call them directly"
+            "postgres_query, postgres_execute, athena_query and athena_execute are not available: read or write a database source through its catalog, e.g. orders_db.public.orders"
         );
     }
     // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
@@ -849,12 +846,11 @@ mod tests {
             let found = athena_target(scope).or_else(|| redshift_target(scope));
             assert_eq!(found.is_some(), ok, "{scope}");
         }
-        // A read-only request may not send Athena its own SQL; Redshift has no other way.
+        // Athena may not be sent its own SQL; Redshift has no other way.
         assert!(
             SQL_AS_TEXT.contains(&"athena_execute") && !SQL_AS_TEXT.contains(&"redshift_query")
         );
         for refused in [
-            "CREATE MACRO gone() AS TABLE SELECT * FROM athena_query('ath', 'DROP TABLE t')",
             "CREATE OR REPLACE VIEW v AS SELECT * FROM Athena_Query('ath', 'SELECT 1')",
             "ATTACH 'athena://eu-west-1/wg' AS w (TYPE athena)",
             "ATTACH '' AS w (TYPE redshift, WORKGROUP 'x')",
@@ -862,13 +858,15 @@ mod tests {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }
         // Called directly, in write mode, it is allowed.
-        for fine in [
+        // Athena is used through its catalog; a comment in front changes nothing.
+        for refused in [
             "SELECT * FROM athena_query('ath', 'SELECT 1')",
-            "SELECT * FROM athena_query('ath', 'SELECT ''view'' AS kind')",
+            "/* Athena's tables */ CREATE MACRO m() AS TABLE SELECT * FROM athena_query('ath', 'DROP TABLE t')",
             "CALL athena_execute('ath', 'CREATE VIEW v AS SELECT 1')",
         ] {
-            assert!(check_database_access(fine).is_ok(), "{fine}");
+            assert!(check_database_access(refused).is_err(), "{refused}");
         }
+        assert!(check_database_access("SELECT 1 AS \"view\" FROM ath.sales.orders").is_ok());
     }
 
     #[test]

@@ -341,11 +341,10 @@ SELECT count(*) FROM ath.sales.orders
   one bucket.
 - Read-only by default, switched like a database (`write = true` on the
   source, or `--write` for a job).
-- `athena_query` and `athena_execute` send Athena SQL as written. Read-only
-  requests may not call them, and they cannot be wrapped in a macro or
-  view. In write mode they are allowed when called directly, and whether
-  they respect a source left read-only is up to the extension: not
-  verified.
+- `athena_query` and `athena_execute`, which send Athena SQL as written,
+  are refused in every mode, as the PostgreSQL ones are: read and write
+  through the catalog, where ucnb's read-only setting applies. A plain
+  query on an attached table already runs in Athena.
 - Joining an Athena table with a local one pulls the Athena table's rows
   first; filter or aggregate in Athena where you can.
 - Not yet run against a real workgroup.
