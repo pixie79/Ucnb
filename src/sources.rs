@@ -27,6 +27,76 @@ pub enum SecretRef {
         scope: String,
         key: String,
     },
+    /// `lakebase:<workspace>/<endpoint>`: a short-lived Lakebase database
+    /// password, asked of the workspace with the user's sign-in.
+    Lakebase { workspace: String, endpoint: String },
+}
+
+/// How long a Lakebase password is used before a new one is asked for;
+/// they last an hour.
+pub const LAKEBASE_RENEW: std::time::Duration = std::time::Duration::from_secs(40 * 60);
+
+/// Whether a source's credential is due to be fetched again: only a
+/// Lakebase password runs out, and only one that was put in place at all.
+/// (A failed renewal leaves `connected` as it was, so it is tried again.)
+pub fn renewal_due(
+    secret: Option<&str>,
+    connected: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    secret.is_some_and(|s| s.starts_with("lakebase:"))
+        && connected.is_some_and(|at| now.saturating_duration_since(at) > LAKEBASE_RENEW)
+}
+
+/// Functions that run SQL handed to them as text; a read-only request may not call them
+/// (checked on DuckDB's parse of the statement, so spelling tricks do not matter).
+pub const SQL_AS_TEXT: [&str; 4] = ["query", "query_table", "postgres_query", "postgres_execute"];
+
+/// In every mode, refuse SQL that would reach a database source other than through
+/// its catalog: an attach of the user's own, or the functions that send a database its
+/// own SQL, which would go round a source that is not switched to writable. Matched
+/// as words anywhere in the statement, so comments in front change nothing and a
+/// mention inside a string is refused too.
+pub fn check_database_access(statement: &str) -> Result<()> {
+    let upper = statement.to_uppercase();
+    let has = |word: &str| {
+        upper
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == word)
+    };
+    if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
+        bail!(
+            "postgres_query and postgres_execute are not available: read or write a database source through its catalog, e.g. orders_db.public.orders"
+        );
+    }
+    // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
+    // a source's stored secret by itself, without the read-only settings.
+    let postgres = ["POSTGRES", "POSTGRESQL", "POSTGRES_SCANNER"]
+        .iter()
+        .any(|w| has(w));
+    if has("ATTACH") && (has("SECRET") || postgres) {
+        bail!(
+            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you"
+        );
+    }
+    Ok(())
+}
+
+/// `postgres://host[:port]/database[/]` as (host, port, database).
+pub fn postgres_address(scope: &str) -> Option<(&str, u16, &str)> {
+    let (address, database) = scope.strip_prefix("postgres://")?.split_once('/')?;
+    let database = database.trim_end_matches('/');
+    let (host, port) = match address.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (address, 5432),
+    };
+    let plain = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    (plain(host, &['.', '-']) && plain(database, &['_', '-', '$']))
+        .then_some((host, port, database))
 }
 
 impl SecretRef {
@@ -57,10 +127,20 @@ impl SecretRef {
                 }),
                 _ => None,
             },
+            "lakebase" => rest.split_once('/').and_then(|(workspace, endpoint)| {
+                let plain = !endpoint.is_empty()
+                    && endpoint
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+                (!workspace.is_empty() && plain).then(|| Self::Lakebase {
+                    workspace: workspace.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                })
+            }),
             _ => None,
         };
         parsed.with_context(|| {
-            format!("secret {text:?} must be env:NAME, aws-sm:<name>[#field] or databricks:<workspace>/<scope>/<key>")
+            format!("secret {text:?} must be env:NAME, aws-sm:<name>[#field], databricks:<workspace>/<scope>/<key> or lakebase:<workspace>/<endpoint>")
         })
     }
 }
@@ -131,6 +211,26 @@ pub async fn fetch(
             )?;
             String::from_utf8(bytes).context("the Databricks secret is not text")
         }
+        SecretRef::Lakebase {
+            workspace,
+            endpoint,
+        } => {
+            let body = serde_json::json!({ "endpoint": endpoint })
+                .to_string()
+                .into_bytes();
+            let res: Value = workspace_api(workspace)?
+                .execute(
+                    Method::POST,
+                    "/api/2.0/postgres/credentials",
+                    &[],
+                    Some(body),
+                )
+                .await?;
+            res["token"]
+                .as_str()
+                .map(str::to_owned)
+                .context("Databricks returned no database credential")
+        }
     }
 }
 
@@ -155,6 +255,8 @@ pub struct Prepared {
     /// The DuckDB extension this kind of source needs.
     pub extension: &'static str,
     pub sql: String,
+    /// Run after `sql` whether it worked or failed: takes away what must not stay.
+    pub after: String,
     /// Values that must never appear in an error message or a log.
     pub sensitive: Vec<String>,
     /// The address prefix the credential is for.
@@ -165,11 +267,59 @@ pub struct Prepared {
 
 /// The statement that hands DuckDB a source's credential, limited to the
 /// source's own URL prefix.
-pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepared> {
+/// `write`: ucnb's write mode is on, so a database source is attached writable.
+pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> Result<Prepared> {
     let mut parts: Vec<String> = Vec::new();
     let mut sensitive = Vec::new();
     let mut fetch = None;
     let needs_secret = || secret.with_context(|| format!("source {name} needs a secret"));
+    if src.kind == SourceKind::Postgres {
+        let (host, port, database) = postgres_address(&src.scope)
+            .context("a postgres source needs postgres://host/database")?;
+        let user = src
+            .username
+            .as_deref()
+            .context("a postgres source needs a username")?;
+        let password = needs_secret()?.to_owned();
+        // Lakebase only accepts encrypted connections; elsewhere the server decides.
+        let lakebase = src
+            .secret
+            .as_deref()
+            .is_some_and(|s| s.starts_with("lakebase:"));
+        // Read-only unless write mode is on: then the server itself is told to refuse
+        // writes on this connection, whatever SQL arrives.
+        let mut options = Vec::new();
+        if !write {
+            options.push("options='-c default_transaction_read_only=on'");
+        }
+        if lakebase {
+            options.push("sslmode=require");
+        }
+        let options = options.join(" ");
+        let read_only = if write { "" } else { ", READ_ONLY" };
+        let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
+        // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
+        // The secret is dropped once attached, or once attaching failed: left behind, an ATTACH of the user's own would
+        // pick it up without the read-only settings, however its address was spelled.
+        let sql = format!(
+            "CREATE OR REPLACE TEMPORARY SECRET {secret_name} (TYPE postgres, HOST {}, PORT {port}, DATABASE {}, USER {}, PASSWORD {}); \
+             DETACH DATABASE IF EXISTS {catalog}; \
+             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only});",
+            quote_lit(host),
+            quote_lit(database),
+            quote_lit(user),
+            quote_lit(&password),
+            quote_lit(&options),
+        );
+        return Ok(Prepared {
+            extension: "postgres_scanner",
+            sql,
+            after: format!("DROP SECRET IF EXISTS {secret_name};"),
+            sensitive: vec![password],
+            scope: src.scope.clone(),
+            fetch: None,
+        });
+    }
     let extension = match src.kind {
         SourceKind::S3 => {
             // No cause attached: a parse error can quote the secret.
@@ -240,10 +390,12 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             }
             "sshfs"
         }
+        SourceKind::Postgres => unreachable!("handled above"),
     };
     parts.push(format!("SCOPE {}", quote_lit(&src.scope)));
     Ok(Prepared {
         extension,
+        after: String::new(),
         sql: format!(
             "CREATE OR REPLACE TEMPORARY SECRET {} ({});",
             quote_ident(&format!("src_{name}")),
@@ -269,7 +421,102 @@ mod tests {
             username: None,
             port: None,
             key_path: None,
+            write: false,
         }
+    }
+
+    #[test]
+    fn postgres_is_attached_read_only_with_its_password_in_a_secret() {
+        let mut src = source(SourceKind::Postgres, "postgres://db.x.test:5433/orders/");
+        src.username = Some("reader".into());
+        src.secret = Some("env:PW".into());
+        let p = prepare("orders_db", &src, Some("p'w"), false).unwrap();
+        assert_eq!(p.extension, "postgres_scanner");
+        assert!(
+            p.sql.contains("TYPE postgres, HOST 'db.x.test', PORT 5433, DATABASE 'orders', USER 'reader', PASSWORD 'p''w'"),
+            "{}",
+            p.sql
+        );
+        // The attach text carries no password, and the catalog cannot be written to.
+        let attach = p.sql.split(';').find(|s| s.contains("ATTACH '")).unwrap();
+        assert!(
+            attach.contains("default_transaction_read_only=on"),
+            "{attach}"
+        );
+        assert!(
+            attach
+                .contains("AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\", READ_ONLY)")
+                && !attach.contains("p'"),
+            "{attach}"
+        );
+        assert_eq!(p.after, "DROP SECRET IF EXISTS \"src_orders_db\";");
+        assert_eq!(p.sensitive, ["p'w"]);
+        assert!(
+            prepare("orders_db", &src, None, false).is_err(),
+            "no password, no attach"
+        );
+
+        // Write mode: no READ_ONLY, and the server is not told to refuse writes.
+        let open = prepare("orders_db", &src, Some("p'w"), true).unwrap();
+        assert!(
+            open.sql
+                .contains("ATTACH '' AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\");"),
+            "{}",
+            open.sql
+        );
+
+        // Lakebase insists on TLS.
+        src.secret = Some("lakebase:prod/projects/p/branches/b/endpoints/e".into());
+        let lake = prepare("lake", &src, Some("token"), false).unwrap();
+        assert!(
+            lake.sql.contains("sslmode=require' AS \"lake\""),
+            "{}",
+            lake.sql
+        );
+
+        // No other way in, in any mode: not the pass-through functions, not an attach of one's own with the secret.
+        for refused in [
+            "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
+            "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
+            "  attach '' AS w (TYPE postgres, secret src_orders_db)",
+            "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
+            "ATTACH '' AS w (TYPE postgres)",
+            "ATTACH 'postgresql://db.x.test/orders' AS w",
+            "ATTACH 'postgres:dbname=orders' AS w",
+            "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
+        ] {
+            assert!(check_database_access(refused).is_err(), "{refused}");
+        }
+        for fine in [
+            "SELECT * FROM orders_db.public.orders",
+            "SELECT query, subquery(1) FROM log",
+            "ATTACH 'local.duckdb' AS scratch",
+            "CREATE SECRET mine (TYPE s3, KEY_ID 'a', SECRET 'b')",
+        ] {
+            assert!(check_database_access(fine).is_ok(), "{fine}");
+        }
+
+        // Only a Lakebase password is renewed, only once it has been in place for a while,
+        // and a failed renewal (which leaves the time unchanged) stays due.
+        let now = std::time::Instant::now() + LAKEBASE_RENEW * 3;
+        let old = now - LAKEBASE_RENEW - std::time::Duration::from_secs(1);
+        let lakebase = Some("lakebase:prod/projects/p");
+        assert!(renewal_due(lakebase, Some(old), now));
+        assert!(!renewal_due(lakebase, Some(now - LAKEBASE_RENEW / 2), now));
+        assert!(
+            !renewal_due(lakebase, None, now),
+            "never connected: left to start-up or a retry by hand"
+        );
+        assert!(!renewal_due(Some("env:PW"), Some(old), now));
+        assert_eq!(postgres_address("postgres://h/d/"), Some(("h", 5432, "d")));
+        assert_eq!(postgres_address("postgres://h:x/d"), None);
+        assert!(matches!(
+            SecretRef::parse("lakebase:prod/projects/p/branches/b/endpoints/e").unwrap(),
+            SecretRef::Lakebase { workspace, endpoint }
+                if workspace == "prod" && endpoint == "projects/p/branches/b/endpoints/e"
+        ));
+        assert!(SecretRef::parse("lakebase:prod/").is_err());
+        assert!(SecretRef::parse("lakebase:prod/a b").is_err());
     }
 
     #[test]
@@ -334,6 +581,7 @@ mod tests {
             "ref",
             &src,
             Some(r#"{"AccessKeyId": "AKID", "SecretAccessKey": "s3cr'et", "Token": "tok"}"#),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -351,6 +599,7 @@ mod tests {
             "ref",
             &src,
             Some(r#"{"access_key_id": "a", "secret_access_key": "b"}"#),
+            false,
         )
         .unwrap();
         assert!(
@@ -364,13 +613,16 @@ mod tests {
             "\"hunter2-the-secret\"",
             "{\"access_key_id\": \"hunter2-the-secret\"}",
         ] {
-            let err = format!("{:#}", prepare("ref", &src, Some(wrong)).err().unwrap());
+            let err = format!(
+                "{:#}",
+                prepare("ref", &src, Some(wrong), false).err().unwrap()
+            );
             assert!(
                 !err.contains("hunter2") && !err.contains("just-a-string"),
                 "{err}"
             );
         }
-        assert!(prepare("ref", &src, None).is_err());
+        assert!(prepare("ref", &src, None, false).is_err());
     }
 
     #[test]
@@ -379,6 +631,7 @@ mod tests {
             "api",
             &source(SourceKind::Http, "https://api.example.com/"),
             Some(" tok'en\n"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -390,7 +643,7 @@ mod tests {
         let mut sftp = source(SourceKind::Sftp, "sshfs://files.example.com");
         sftp.username = Some("etl".into());
         sftp.port = Some(2222);
-        let p = prepare("drop", &sftp, Some("pw")).unwrap();
+        let p = prepare("drop", &sftp, Some("pw"), false).unwrap();
         assert_eq!(
             p.sql,
             "CREATE OR REPLACE TEMPORARY SECRET \"src_drop\" (TYPE ssh, USERNAME 'etl', PASSWORD 'pw', PORT 2222, SCOPE 'sshfs://files.example.com');"
@@ -398,9 +651,9 @@ mod tests {
         assert_eq!((p.extension, p.sensitive), ("sshfs", vec!["pw".to_owned()]));
         // A key file needs no secret, and nothing is sensitive.
         sftp.key_path = Some("/home/me/.ssh/id_ed25519".into());
-        let p = prepare("drop", &sftp, None).unwrap();
+        let p = prepare("drop", &sftp, None, false).unwrap();
         assert!(p.sql.contains("KEY_PATH '/home/me/.ssh/id_ed25519'") && p.sensitive.is_empty());
         sftp.key_path = None;
-        assert!(prepare("drop", &sftp, None).is_err());
+        assert!(prepare("drop", &sftp, None, false).is_err());
     }
 }

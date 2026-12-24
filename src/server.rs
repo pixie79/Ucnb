@@ -63,6 +63,8 @@ pub struct Src {
     pub cfg: Source,
     ready: AtomicBool,
     error: Mutex<Option<String>>,
+    /// When its credential was last put in place, for ones that run out.
+    connected: Mutex<Option<std::time::Instant>>,
 }
 
 pub struct App {
@@ -149,6 +151,7 @@ impl App {
                     cfg: src.clone(),
                     ready: AtomicBool::new(false),
                     error: Mutex::new(None),
+                    connected: Mutex::new(None),
                 };
                 (name.clone(), state)
             })
@@ -179,12 +182,20 @@ impl App {
                 }
                 None => None,
             };
-            let prepared = sources::prepare(name, &src.cfg, secret.as_deref())?;
+            let prepared = sources::prepare(
+                name,
+                &src.cfg,
+                secret.as_deref(),
+                !self.cfg.server.read_only && src.cfg.write,
+            )?;
             let engine = Arc::clone(&self.engine);
             tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?
         }
         .await;
         src.ready.store(outcome.is_ok(), Ordering::Relaxed);
+        if let (Ok(()), Ok(mut at)) = (&outcome, src.connected.lock()) {
+            *at = Some(std::time::Instant::now());
+        }
         if let Ok(mut slot) = src.error.lock() {
             // Status says only that it failed: where a credential is kept stays in the log.
             *slot = outcome.as_ref().err().map(|_| SOURCE_FAILED.to_owned());
@@ -260,6 +271,17 @@ impl App {
                         Err(e) => {
                             tracing::warn!("{name}: token refresh failed: {e:#}");
                             ws.set_error(Some(format!("{e:#}")));
+                        }
+                    }
+                }
+                // A Lakebase password lasts an hour: put a new one in place well before.
+                for (name, src) in &app.sources {
+                    let connected = src.connected.lock().ok().and_then(|at| *at);
+                    let now = std::time::Instant::now();
+                    if sources::renewal_due(src.cfg.secret.as_deref(), connected, now) {
+                        match app.connect_source(name).await {
+                            Ok(()) => tracing::info!("source {name}: password renewed"),
+                            Err(e) => tracing::warn!("source {name}: password not renewed: {e:#}"),
                         }
                     }
                 }
@@ -410,6 +432,8 @@ async fn status(State(app): S) -> Json<Value> {
         "sources": app.sources.iter().map(|(name, src)| json!({
             "name": name,
             "kind": src.cfg.kind,
+            // Read as a catalog in the tree, not by its address.
+            "database": src.cfg.kind.is_database(),
             "scope": src.cfg.scope,
             "ready": src.ready.load(Ordering::Relaxed),
             "error": src.error.lock().ok().and_then(|e| e.clone()),

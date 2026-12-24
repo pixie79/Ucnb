@@ -234,6 +234,61 @@ SELECT * FROM read_json('https://api.partner.example/v1/fixtures');
   notebook it shows as not ready, with **Look up its credential again**
   in the connection dialog (use that after a credential is rotated).
 
+### Databases: PostgreSQL and Lakebase
+
+A database source is attached as a catalog named after the source, so
+you read it like any other table, in the notebook UI and in `ucnb sql`
+and `ucnb run` alike:
+
+```toml
+[sources.orders_db]
+kind = "postgres"
+scope = "postgres://db.example.com:5432/orders"
+username = "reader"
+secret = "env:ORDERS_DB_PASSWORD"
+```
+
+```sql
+SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
+```
+
+- It is read-only by default. In the notebook each database is switched
+  separately: it is writable only if the source says `write = true` and
+  the config has `read_only = false`. For `ucnb sql` and `ucnb run`,
+  `--write` is the one switch and makes every database writable.
+- While read-only, the connection tells PostgreSQL to refuse writes.
+  Writable, the catalog takes INSERT, UPDATE, DELETE and CREATE TABLE as
+  far as the database role allows; a role that can only read keeps it
+  read-only regardless.
+- In every mode ucnb refuses the SQL that would go round the catalog:
+  `postgres_query`, `postgres_execute` and an `ATTACH` of your own to
+  PostgreSQL. Read-only requests (Build and Ask cells, `ucnb.sql()`)
+  also cannot call `query()` or `query_table()`, which run SQL from text.
+- The password comes from the same places as other secrets. It is given
+  to DuckDB only for the moment of attaching and is not in the attach
+  text or left in a DuckDB secret afterwards.
+- Queries with filters are pushed to PostgreSQL where DuckDB can; big
+  joins and aggregates run in ucnb on rows it fetches.
+- **Lakebase** is the same kind with a different secret. ucnb asks the
+  workspace for a database token with your sign-in and renews it while
+  it runs:
+
+  ```toml
+  [sources.lake]
+  kind = "postgres"
+  scope = "postgres://ep-example.database.eu-west-1.databricks.com/databricks_postgres"
+  username = "you@example.com"
+  secret = "lakebase:prod/projects/my-project/branches/production/endpoints/my-compute"
+  ```
+
+  The host, database and endpoint name are on the Lakebase **Connect**
+  dialog. Not yet tried against a real Lakebase.
+- A database source cannot be combined with `network.mode = "enforce"`
+  yet.
+- Redshift does not work this way (it is not PostgreSQL underneath as
+  far as DuckDB is concerned); it, Athena, Glue and Delta Sharing are
+  planned as their own source kinds.
+
 ## Files inside archives
 
 Put `zip://` or `tar://` in front of an archive's address and the file

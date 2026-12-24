@@ -40,6 +40,42 @@ jobs:
       - run: pipx install uv
       - run: cargo test --locked --features bundled
 
+  # A real PostgreSQL, read through the embedded extension as a release build would.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ucnb
+          POSTGRES_PASSWORD: not-a-secret
+          POSTGRES_DB: orders
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ucnb" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: postgres
+      - name: Embed the postgres extension
+        run: |
+          # The duckdb crate version encodes DuckDB's: 1.20001.x is v2.0.1.
+          crate="$(grep -A1 '^name = "duckdb"$' Cargo.lock | grep -m1 version | cut -d'"' -f2 | cut -d. -f2)"
+          duckdb="v$((10#$crate / 10000)).$((10#$crate / 100 % 100)).$((10#$crate % 100))"
+          scripts/fetch-extensions.sh "$duckdb" linux_amd64 postgres_scanner
+      - name: Some rows to read
+        env:
+          PGPASSWORD: not-a-secret
+        run: |
+          psql -h localhost -U ucnb -d orders -v ON_ERROR_STOP=1 -c "CREATE TABLE orders (id int PRIMARY KEY, sport text, stake numeric(12,2)); INSERT INTO orders VALUES (1, 'football', 10.50), (2, 'tennis', 7.25), (3, 'football', 5.00);"
+      - run: cargo test --locked --features bundled --test postgres
+        env:
+          UCNB_TEST_POSTGRES: postgres://localhost:5432/orders
+          UCNB_TEST_POSTGRES_USER: ucnb
+          UCNB_TEST_POSTGRES_PASSWORD: not-a-secret
+
   # Dependency rules: see AGENTS.md "Dependencies" and ADR-0014.
   supply-chain:
     runs-on: ubuntu-latest

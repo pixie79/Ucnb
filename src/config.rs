@@ -50,6 +50,24 @@ prefix = "prod_"
 # kind = "http"
 # scope = "https://api.partner.example/"
 # secret = "databricks:prod/etl/partner-token"
+#
+# A PostgreSQL database is attached as a catalog named after the source:
+# FROM orders_db.public.orders. Read-only unless it says write = true and
+# read_only is false; a job's --write makes every database writable.
+# [sources.orders_db]
+# kind = "postgres"
+# scope = "postgres://db.example.com:5432/orders"
+# username = "reader"
+# secret = "env:ORDERS_DB_PASSWORD"
+# write = true
+#
+# Lakebase is Postgres too. Its password is a token that ucnb asks the
+# workspace for, with your sign-in, and renews while it runs.
+# [sources.lake]
+# kind = "postgres"
+# scope = "postgres://ep-example.database.eu-west-1.databricks.com/databricks_postgres"
+# username = "you@example.com"
+# secret = "lakebase:prod/projects/my-project/branches/production/endpoints/my-compute"
 
 # Limit what SQL can reach. With "enforce", SQL can only read from the
 # workspaces and sources in this file plus the entries in `allow`, cannot
@@ -183,6 +201,16 @@ pub enum SourceKind {
     S3,
     Http,
     Sftp,
+    /// A PostgreSQL database (Lakebase included), attached (read-only unless write mode is on) as a
+    /// catalog named after the source.
+    Postgres,
+}
+
+impl SourceKind {
+    /// Whether this source is a database attached as a catalog, not files read by address.
+    pub fn is_database(self) -> bool {
+        self == Self::Postgres
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,9 +218,11 @@ pub enum SourceKind {
 pub struct Source {
     pub kind: SourceKind,
     /// The URL prefix the credential is valid for, e.g. `s3://bucket/path/`.
+    /// For a database, its address: `postgres://host:5432/database`.
     pub scope: String,
-    /// Where the credential is kept: `env:NAME`, `aws-sm:<name>[#field]` or
-    /// `databricks:<workspace>/<scope>/<key>`. Never the credential itself.
+    /// Where the credential is kept: `env:NAME`, `aws-sm:<name>[#field]`,
+    /// `databricks:<workspace>/<scope>/<key>`, or for Lakebase
+    /// `lakebase:<workspace>/<endpoint>`. Never the credential itself.
     #[serde(default)]
     pub secret: Option<String>,
     /// S3: the bucket's region.
@@ -201,13 +231,18 @@ pub struct Source {
     /// S3-compatible stores: `host:port`, with `http://` in front for no TLS.
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// SFTP: the account, its port and, instead of a password, a key file.
+    /// SFTP and Postgres: the account. SFTP: its port and, instead of a
+    /// password, a key file.
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
     pub key_path: Option<PathBuf>,
+    /// A database: writable when the notebook is not read-only. A job's
+    /// `--write` makes every database source writable without it.
+    #[serde(default)]
+    pub write: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -394,6 +429,8 @@ impl Config {
                 None => bail!("set genie.{name}.workspace to the workspace that holds the space"),
             }
         }
+        // DuckDB matches catalog names whatever their case.
+        let mut catalogs: BTreeSet<String> = aliases.iter().map(|a| a.to_lowercase()).collect();
         for (name, src) in &mut cfg.sources {
             // A scope is matched as a prefix: end it at a boundary, so
             // `https://host` cannot also cover `https://host.evil.test`.
@@ -415,11 +452,32 @@ impl Config {
                 // A bearer token must not travel in clear text.
                 SourceKind::Http => src.scope.starts_with("https://") || loopback,
                 SourceKind::Sftp => src.scope.starts_with("sshfs://"),
+                SourceKind::Postgres => crate::sources::postgres_address(&src.scope).is_some(),
             };
             if !scheme_ok {
                 bail!(
-                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind"
+                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, or for postgres be postgres://host[:port]/database"
                 );
+            }
+            if src.write && !src.kind.is_database() {
+                bail!("sources.{name}: write = true is for database sources");
+            }
+            if src.kind.is_database() {
+                // It is attached under its own name, beside the workspaces' catalogs.
+                let lower = name.to_lowercase();
+                if RESERVED.contains(&lower.as_str()) {
+                    bail!("sources.{name}: DuckDB already uses the name {name:?}; pick another");
+                }
+                if !catalogs.insert(lower) {
+                    bail!(
+                        "sources.{name}: a workspace catalog or another source is already called {name:?}; pick another name"
+                    );
+                }
+                if cfg.network.mode == NetworkMode::Enforce {
+                    bail!(
+                        "sources.{name} is a database, which cannot be used with network.mode = \"enforce\" yet"
+                    );
+                }
             }
             if let Some(e) = &src.endpoint
                 && !e
@@ -436,7 +494,14 @@ impl Config {
                 Some(text) => {
                     let parsed = crate::sources::SecretRef::parse(text)
                         .with_context(|| format!("sources.{name}.secret"))?;
-                    if let crate::sources::SecretRef::Databricks { workspace, .. } = &parsed
+                    use crate::sources::SecretRef;
+                    if matches!(parsed, SecretRef::Lakebase { .. })
+                        && src.kind != SourceKind::Postgres
+                    {
+                        bail!("sources.{name}.secret: lakebase: is for a postgres source");
+                    }
+                    if let SecretRef::Databricks { workspace, .. }
+                    | SecretRef::Lakebase { workspace, .. } = &parsed
                         && !cfg.workspaces.contains_key(workspace)
                     {
                         bail!(
@@ -447,7 +512,8 @@ impl Config {
                 None if src.kind == SourceKind::Sftp && src.key_path.is_some() => {}
                 None => bail!("sources.{name} needs a secret (where its credential is kept)"),
             }
-            if src.kind == SourceKind::Sftp && src.username.is_none() {
+            if matches!(src.kind, SourceKind::Sftp | SourceKind::Postgres) && src.username.is_none()
+            {
                 bail!("sources.{name} needs a username");
             }
         }
@@ -644,6 +710,79 @@ mod tests {
         }
         // Python is not covered by the network allowlist, so the two cannot be combined.
         assert!(Config::parse("[python]\nenabled=true\n[network]\nmode='enforce'").is_err());
+    }
+
+    #[test]
+    fn postgres_sources_are_validated() {
+        let ws = "[workspaces.prod]\nhost='https://x.cloud.databricks.com'\ncatalogs=['sales']\n";
+        let pg = |extra: &str| {
+            Config::parse(&format!(
+                "{ws}[sources.orders_db]\nkind='postgres'\nscope='postgres://db.x.test:5433/orders'\n{extra}"
+            ))
+        };
+        let c = pg("username='reader'\nsecret='env:PW'").unwrap();
+        assert!(c.sources["orders_db"].kind.is_database());
+        assert!(!c.sources["orders_db"].write, "read-only unless it says so");
+        let open = pg("username='reader'\nsecret='env:PW'\nwrite=true").unwrap();
+        assert!(open.sources["orders_db"].write);
+        assert!(
+            Config::parse("[sources.a]\nkind='s3'\nscope='s3://b/'\nwrite=true").is_err(),
+            "write is for database sources"
+        );
+        let lake =
+            pg("username='me@x.test'\nsecret='lakebase:prod/projects/p/branches/b/endpoints/e'");
+        assert!(lake.is_ok(), "{lake:?}");
+        for (bad, why) in [
+            ("secret='env:PW'", "needs a username"),
+            ("username='u'", "needs a secret"),
+            (
+                "username='u'\nsecret='lakebase:other/projects/p'",
+                "not configured",
+            ),
+            (
+                "username='u'\nsecret='env:PW'\n[network]\nmode='enforce'",
+                "enforce",
+            ),
+        ] {
+            let err = pg(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        for scope in [
+            "postgres://db.x.test/",
+            "postgres:///orders",
+            "https://db.x.test/orders",
+            "postgres://db.x.test/a/b",
+        ] {
+            let text = format!(
+                "[sources.a]\nkind='postgres'\nscope='{scope}'\nusername='u'\nsecret='env:PW'"
+            );
+            assert!(Config::parse(&text).is_err(), "{scope}");
+        }
+        let named = |name: &str| {
+            Config::parse(&format!(
+                "{ws}[sources.{name}]\nkind='postgres'\nscope='postgres://h/d'\nusername='u'\nsecret='env:PW'"
+            ))
+        };
+        for name in ["memory", "Main", "TEMP", "system"] {
+            let err = named(name).unwrap_err().to_string();
+            assert!(err.contains("already uses"), "{name}: {err}");
+        }
+        // Not a workspace's catalog, in any case, nor another database source's name.
+        assert!(
+            named("Sales")
+                .unwrap_err()
+                .to_string()
+                .contains("already called")
+        );
+        let twice = Config::parse(
+            "[sources.db]\nkind='postgres'\nscope='postgres://h/d'\nusername='u'\nsecret='env:PW'\n\
+             [sources.DB]\nkind='postgres'\nscope='postgres://h/e'\nusername='u'\nsecret='env:PW'",
+        );
+        assert!(twice.unwrap_err().to_string().contains("already called"));
+        let wrong = Config::parse(&format!(
+            "{ws}[sources.a]\nkind='http'\nscope='https://a.test/'\nsecret='lakebase:prod/projects/p'"
+        ));
+        assert!(wrong.unwrap_err().to_string().contains("postgres source"));
     }
 
     #[test]

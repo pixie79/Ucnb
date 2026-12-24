@@ -159,8 +159,8 @@ impl Engine {
         Ok(conn)
     }
 
-    /// Fails unless `stmt` is a single SELECT, judged by DuckDB's own parser.
-    pub fn check_select(&self, conn: &Connection, stmt: &str) -> Result<()> {
+    /// DuckDB's own parse of `stmt`; an error unless it is a single SELECT.
+    fn parse_select(&self, conn: &Connection, stmt: &str) -> Result<Value> {
         let parsed: String =
             conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [stmt], |r| {
                 r.get(0)
@@ -169,6 +169,31 @@ impl Engine {
         if parsed["error"] == json!(true) {
             let why = parsed["error_message"].as_str().unwrap_or("not a SELECT");
             bail!("read-only mode allows SELECT queries only ({why})");
+        }
+        Ok(parsed)
+    }
+
+    /// Fails unless `stmt` is a single SELECT that a read-only request may run.
+    pub fn check_select(&self, conn: &Connection, stmt: &str) -> Result<()> {
+        // SQL run from text could do anything, through a source that write mode made writable.
+        fn calls(v: &Value) -> Option<&str> {
+            match v {
+                Value::Object(map) => map
+                    .get("function_name")
+                    .and_then(Value::as_str)
+                    .filter(|f| {
+                        crate::sources::SQL_AS_TEXT
+                            .iter()
+                            .any(|banned| f.eq_ignore_ascii_case(banned))
+                    })
+                    .or_else(|| map.values().find_map(calls)),
+                Value::Array(items) => items.iter().find_map(calls),
+                _ => None,
+            }
+        }
+        let parsed = self.parse_select(conn, stmt)?;
+        if let Some(function) = calls(&parsed) {
+            bail!("{function}() is not available in read-only SQL: write the query out");
         }
         Ok(())
     }
@@ -192,6 +217,9 @@ impl Engine {
     /// Check and run everything but the last statement; return the last.
     fn lead_in(&self, conn: &Connection, text: &str, read_only: bool) -> Result<String> {
         let mut statements = sql::split_statements(text);
+        for s in &statements {
+            crate::sources::check_database_access(s)?;
+        }
         if read_only {
             for s in &statements {
                 self.check_select(conn, s)?;
@@ -353,7 +381,7 @@ impl Engine {
         let target = path.to_str().context("output path is not valid UTF-8")?;
         let conn = self.conn()?;
         let last = self.lead_in(&conn, text, read_only)?;
-        if self.check_select(&conn, &last).is_err() {
+        if self.parse_select(&conn, &last).is_err() {
             conn.execute_batch(&last)?;
             return Ok(false);
         }
@@ -514,15 +542,17 @@ impl Engine {
             .fetchers
             .lock()
             .map_err(|_| anyhow!("engine lock poisoned"))?;
-        self.conn()?
-            .execute_batch(&format!("{load}{}", prepared.sql))
-            .map_err(|e| {
-                let scrubbed = prepared
-                    .sensitive
-                    .iter()
-                    .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
-                anyhow!("{scrubbed}")
-            })?;
+        let conn = self.conn()?;
+        let applied = conn.execute_batch(&format!("{load}{}", prepared.sql));
+        // Also after a failure, which would otherwise leave a credential behind.
+        let tidied = conn.execute_batch(&prepared.after);
+        applied.and(tidied).map_err(|e| {
+            let scrubbed = prepared
+                .sensitive
+                .iter()
+                .fold(e.to_string(), |text, secret| sql::scrub(&text, secret));
+            anyhow!("{scrubbed}")
+        })?;
         all.retain(|(scope, _)| *scope != prepared.scope);
         if let Some(cred) = &prepared.fetch {
             all.push((prepared.scope.clone(), cred.clone()));
@@ -756,6 +786,12 @@ mod tests {
         // A statement with no rows still runs; it just writes nothing.
         let none = dir.path().join("none.csv");
         assert!(!e.export("CREATE TABLE made(i INT)", false, &none).unwrap());
+        // query() is allowed when writing is, and still exports; a read-only export refuses it.
+        let dynamic = dir.path().join("dynamic.csv");
+        let sql = "SELECT * FROM query('SELECT 42 AS n')";
+        assert!(e.export(sql, false, &dynamic).unwrap());
+        assert!(std::fs::read_to_string(&dynamic).unwrap().contains("42"));
+        assert!(e.export(sql, true, &dynamic).is_err());
         assert!(!none.exists() && e.run("FROM made", true, None).is_ok());
     }
 
@@ -906,6 +942,33 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_fails_to_attach_leaves_no_credential_behind() {
+        let e = Engine::open(10).unwrap();
+        let secrets = || -> i64 {
+            e.conn()
+                .unwrap()
+                .query_row("SELECT count(*) FROM duckdb_secrets()", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Load only: core_functions is part of DuckDB, and INSTALL would go to the network.
+        e.enforced.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut source = crate::sources::Prepared {
+            extension: "core_functions",
+            sql: "CREATE TEMPORARY SECRET left_over (TYPE http, BEARER_TOKEN 'tok'); ATTACH '/no/such/dir/x.duckdb' AS gone (READ_ONLY);".into(),
+            after: "DROP SECRET IF EXISTS left_over;".into(),
+            sensitive: vec!["tok".into()],
+            scope: "x".into(),
+            fetch: None,
+        };
+        assert!(e.apply_source(&source).is_err());
+        assert_eq!(secrets(), 0);
+        // And after a success just the same.
+        source.sql = "CREATE TEMPORARY SECRET left_over (TYPE http, BEARER_TOKEN 'tok');".into();
+        e.apply_source(&source).unwrap();
+        assert_eq!(secrets(), 0);
+    }
+
+    #[test]
     fn read_only_blocks_everything_but_select() {
         let e = Engine::open(10).unwrap();
         e.run("CREATE TABLE t(i INT)", false, None).unwrap();
@@ -917,12 +980,20 @@ mod tests {
             "SHOW TABLES",
             "SUMMARIZE t",
             "SELECT 1; SELECT 2",
+            // A column or schema called query is not a call.
+            "SELECT query FROM (SELECT 1 AS query)",
         ] {
             e.run(ok, true, None)
                 .unwrap_or_else(|err| panic!("{ok}: {err}"));
         }
         for bad in [
             "INSERT INTO t VALUES (1)",
+            // SQL run from text, however the call is spelled.
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM \"query\"('SELECT 1')",
+            "SELECT * FROM Query/*a /*nested*/ a*/ -- b\n ('SELECT ' || '1')",
+            "SELECT * FROM main.query_table('t')",
+            "WITH a AS (SELECT * FROM query('SELECT 1')) SELECT (SELECT count(*) FROM a)",
             "DROP TABLE t",
             "COPY t TO '/tmp/ucnb-should-not-exist.csv'",
             "ATTACH ':memory:' AS x",

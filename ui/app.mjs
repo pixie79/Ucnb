@@ -748,7 +748,9 @@ function renderExtras(s) {
   $('extras').replaceChildren();
   put($('extras'),
     s.sources.length && h('h2', {}, 'Sources'),
-    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`, quoteLit(x.scope))),
+    s.sources.map((x) => item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`,
+      // A file source is read by its address; a database by its catalog, whose tables are in the tree.
+      x.database ? `${quoteIdent(x.name)}.` : quoteLit(x.scope))),
     s.functions.length && h('h2', {}, 'Functions'),
     s.functions.map(([name, help]) => item(name, help, `${name}(`)));
 }
