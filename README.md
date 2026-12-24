@@ -389,7 +389,9 @@ build fetches them and AWS's key file at build time and carries both; at
 start-up ucnb sets up a private local repository from them, so DuckDB
 still verifies AWS's signature and nothing is downloaded. A build without
 them (a plain `cargo build`) registers `aws.amazon.com` and downloads on
-first use.
+first use. Because of how DuckDB trusts that private
+repository, a user in write mode can still register an extension
+repository of their own; read-only requests cannot.
 
 ## Files inside archives
 
