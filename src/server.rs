@@ -63,6 +63,8 @@ pub struct Src {
     pub cfg: Source,
     ready: AtomicBool,
     error: Mutex<Option<String>>,
+    /// When its credential was last put in place, for ones that run out.
+    connected: Mutex<Option<std::time::Instant>>,
 }
 
 pub struct App {
@@ -149,6 +151,7 @@ impl App {
                     cfg: src.clone(),
                     ready: AtomicBool::new(false),
                     error: Mutex::new(None),
+                    connected: Mutex::new(None),
                 };
                 (name.clone(), state)
             })
@@ -185,6 +188,9 @@ impl App {
         }
         .await;
         src.ready.store(outcome.is_ok(), Ordering::Relaxed);
+        if let (Ok(()), Ok(mut at)) = (&outcome, src.connected.lock()) {
+            *at = Some(std::time::Instant::now());
+        }
         if let Ok(mut slot) = src.error.lock() {
             // Status says only that it failed: where a credential is kept stays in the log.
             *slot = outcome.as_ref().err().map(|_| SOURCE_FAILED.to_owned());
@@ -260,6 +266,26 @@ impl App {
                         Err(e) => {
                             tracing::warn!("{name}: token refresh failed: {e:#}");
                             ws.set_error(Some(format!("{e:#}")));
+                        }
+                    }
+                }
+                // A Lakebase password lasts an hour: put a new one in place well before.
+                for (name, src) in &app.sources {
+                    let lakebase = src
+                        .cfg
+                        .secret
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("lakebase:"));
+                    let due = src
+                        .connected
+                        .lock()
+                        .ok()
+                        .and_then(|at| *at)
+                        .is_some_and(|at| at.elapsed() > sources::LAKEBASE_RENEW);
+                    if lakebase && due {
+                        match app.connect_source(name).await {
+                            Ok(()) => tracing::info!("source {name}: password renewed"),
+                            Err(e) => tracing::warn!("source {name}: password not renewed: {e:#}"),
                         }
                     }
                 }

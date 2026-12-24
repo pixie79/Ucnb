@@ -234,6 +234,49 @@ SELECT * FROM read_json('https://api.partner.example/v1/fixtures');
   notebook it shows as not ready, with **Look up its credential again**
   in the connection dialog (use that after a credential is rotated).
 
+### Databases: PostgreSQL and Lakebase
+
+A database source is attached as a catalog named after the source, so
+you read it like any other table, in the notebook UI and in `ucnb sql`
+and `ucnb run` alike:
+
+```toml
+[sources.orders_db]
+kind = "postgres"
+scope = "postgres://db.example.com:5432/orders"
+username = "reader"
+secret = "env:ORDERS_DB_PASSWORD"
+```
+
+```sql
+SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
+```
+
+- It is always read-only, even with `--write`.
+- The password comes from the same places as other secrets and is held
+  in a DuckDB secret, not in the attach text.
+- Queries with filters are pushed to PostgreSQL where DuckDB can; big
+  joins and aggregates run in ucnb on rows it fetches.
+- **Lakebase** is the same kind with a different secret. ucnb asks the
+  workspace for a database token with your sign-in and renews it while
+  it runs:
+
+  ```toml
+  [sources.lake]
+  kind = "postgres"
+  scope = "postgres://ep-example.database.eu-west-1.databricks.com/databricks_postgres"
+  username = "you@example.com"
+  secret = "lakebase:prod/projects/my-project/branches/production/endpoints/my-compute"
+  ```
+
+  The host, database and endpoint name are on the Lakebase **Connect**
+  dialog. Not yet tried against a real Lakebase.
+- A database source cannot be combined with `network.mode = "enforce"`
+  yet.
+- Redshift does not work this way (it is not PostgreSQL underneath as
+  far as DuckDB is concerned); it, Glue and Delta Sharing are planned
+  as their own source kinds.
+
 ## Files inside archives
 
 Put `zip://` or `tar://` in front of an archive's address and the file

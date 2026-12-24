@@ -55,7 +55,7 @@ jobs:
             exit 1
           fi
       - name: Fetch DuckDB extensions to embed
-        # Every platform built here has all three; a failure fails the job.
+        # Every platform built here has all of them; a failure fails the job.
         run: scripts/fetch-extensions.sh "${{ steps.version.outputs.duckdb }}" "${{ matrix.duckdb }}"
       - name: Build
         run: cargo build --release --locked --features bundled
@@ -68,15 +68,15 @@ jobs:
           grep -q "42" out.txt
           grep -q "3.5" out.txt
           # Loaded from the binary: this must work with no download.
-          "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog')" | tee ext.txt
-          grep -q "| 3 " ext.txt
+          "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD postgres_scanner; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'postgres_scanner')" | tee ext.txt
+          grep -q "| 4 " ext.txt
       - name: Package
         id: package
         run: |
           name="ucnb-v${{ steps.version.outputs.ucnb }}-${{ matrix.name }}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
-          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: httpfs, delta, unity_catalog" > "$name/BUILD.txt"
+          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: httpfs, delta, unity_catalog, postgres_scanner" > "$name/BUILD.txt"
           if [ -f target/release/ucnb.exe ]; then
             cp target/release/ucnb.exe "$name/"
             7z a -bso0 "$name.zip" "$name"
@@ -119,4 +119,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "ucnb $GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "Single-file builds with DuckDB and its httpfs, delta and unity_catalog extensions built in. The binaries are not code-signed: on macOS, clear the quarantine flag after downloading; on Windows, SmartScreen will ask before the first run. Check your download against SHA256SUMS."
+            --notes "Single-file builds with DuckDB and its httpfs, delta, unity_catalog and postgres extensions built in. The binaries are not code-signed: on macOS, clear the quarantine flag after downloading; on Windows, SmartScreen will ask before the first run. Check your download against SHA256SUMS."

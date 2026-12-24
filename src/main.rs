@@ -133,9 +133,9 @@ async fn main() -> Result<()> {
         });
         cfg.sources.retain(|name, src| {
             let keep = match src.secret.as_deref().map(SecretRef::parse) {
-                Some(Ok(SecretRef::Databricks { workspace, .. })) => {
-                    workspaces.contains_key(&workspace)
-                }
+                Some(Ok(
+                    SecretRef::Databricks { workspace, .. } | SecretRef::Lakebase { workspace, .. },
+                )) => workspaces.contains_key(&workspace),
                 _ => true,
             };
             if !keep {
@@ -276,7 +276,15 @@ async fn main() -> Result<()> {
         if let Some(l) = python_listener {
             let router = server::python_router(Arc::clone(&app));
             tokio::spawn(async move { axum::serve(l, router).await });
-            // Python can run long past a token's life; keep the sign-in fresh as the UI does.
+        }
+        let lakebase = app.cfg.sources.values().any(|s| {
+            s.secret
+                .as_deref()
+                .is_some_and(|s| s.starts_with("lakebase:"))
+        });
+        if python || lakebase {
+            // Python can run long past a token's life, and a Lakebase password lasts an
+            // hour: keep both fresh as the UI does.
             app.spawn_refresher();
         }
         let job = Arc::clone(&app);

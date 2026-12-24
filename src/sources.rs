@@ -27,6 +27,30 @@ pub enum SecretRef {
         scope: String,
         key: String,
     },
+    /// `lakebase:<workspace>/<endpoint>`: a short-lived Lakebase database
+    /// password, asked of the workspace with the user's sign-in.
+    Lakebase { workspace: String, endpoint: String },
+}
+
+/// How long a Lakebase password is used before a new one is asked for;
+/// they last an hour.
+pub const LAKEBASE_RENEW: std::time::Duration = std::time::Duration::from_secs(40 * 60);
+
+/// `postgres://host[:port]/database[/]` as (host, port, database).
+pub fn postgres_address(scope: &str) -> Option<(&str, u16, &str)> {
+    let (address, database) = scope.strip_prefix("postgres://")?.split_once('/')?;
+    let database = database.trim_end_matches('/');
+    let (host, port) = match address.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (address, 5432),
+    };
+    let plain = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    (plain(host, &['.', '-']) && plain(database, &['_', '-', '$']))
+        .then_some((host, port, database))
 }
 
 impl SecretRef {
@@ -57,10 +81,20 @@ impl SecretRef {
                 }),
                 _ => None,
             },
+            "lakebase" => rest.split_once('/').and_then(|(workspace, endpoint)| {
+                let plain = !endpoint.is_empty()
+                    && endpoint
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+                (!workspace.is_empty() && plain).then(|| Self::Lakebase {
+                    workspace: workspace.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                })
+            }),
             _ => None,
         };
         parsed.with_context(|| {
-            format!("secret {text:?} must be env:NAME, aws-sm:<name>[#field] or databricks:<workspace>/<scope>/<key>")
+            format!("secret {text:?} must be env:NAME, aws-sm:<name>[#field], databricks:<workspace>/<scope>/<key> or lakebase:<workspace>/<endpoint>")
         })
     }
 }
@@ -131,6 +165,26 @@ pub async fn fetch(
             )?;
             String::from_utf8(bytes).context("the Databricks secret is not text")
         }
+        SecretRef::Lakebase {
+            workspace,
+            endpoint,
+        } => {
+            let body = serde_json::json!({ "endpoint": endpoint })
+                .to_string()
+                .into_bytes();
+            let res: Value = workspace_api(workspace)?
+                .execute(
+                    Method::POST,
+                    "/api/2.0/postgres/credentials",
+                    &[],
+                    Some(body),
+                )
+                .await?;
+            res["token"]
+                .as_str()
+                .map(str::to_owned)
+                .context("Databricks returned no database credential")
+        }
     }
 }
 
@@ -170,6 +224,40 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
     let mut sensitive = Vec::new();
     let mut fetch = None;
     let needs_secret = || secret.with_context(|| format!("source {name} needs a secret"));
+    if src.kind == SourceKind::Postgres {
+        let (host, port, database) = postgres_address(&src.scope)
+            .context("a postgres source needs postgres://host/database")?;
+        let user = src
+            .username
+            .as_deref()
+            .context("a postgres source needs a username")?;
+        let password = needs_secret()?.to_owned();
+        // Lakebase only accepts encrypted connections; elsewhere the server decides.
+        let lakebase = src
+            .secret
+            .as_deref()
+            .is_some_and(|s| s.starts_with("lakebase:"));
+        let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
+        // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
+        // Read-only always: ucnb's write mode is for local tables, not someone's database.
+        let sql = format!(
+            "CREATE OR REPLACE TEMPORARY SECRET {secret_name} (TYPE postgres, HOST {}, PORT {port}, DATABASE {}, USER {}, PASSWORD {}); \
+             DETACH DATABASE IF EXISTS {catalog}; \
+             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}, READ_ONLY);",
+            quote_lit(host),
+            quote_lit(database),
+            quote_lit(user),
+            quote_lit(&password),
+            quote_lit(if lakebase { "sslmode=require" } else { "" }),
+        );
+        return Ok(Prepared {
+            extension: "postgres_scanner",
+            sql,
+            sensitive: vec![password],
+            scope: src.scope.clone(),
+            fetch: None,
+        });
+    }
     let extension = match src.kind {
         SourceKind::S3 => {
             // No cause attached: a parse error can quote the secret.
@@ -240,6 +328,7 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             }
             "sshfs"
         }
+        SourceKind::Postgres => unreachable!("handled above"),
     };
     parts.push(format!("SCOPE {}", quote_lit(&src.scope)));
     Ok(Prepared {
@@ -270,6 +359,51 @@ mod tests {
             port: None,
             key_path: None,
         }
+    }
+
+    #[test]
+    fn postgres_is_attached_read_only_with_its_password_in_a_secret() {
+        let mut src = source(SourceKind::Postgres, "postgres://db.x.test:5433/orders/");
+        src.username = Some("reader".into());
+        src.secret = Some("env:PW".into());
+        let p = prepare("orders_db", &src, Some("p'w")).unwrap();
+        assert_eq!(p.extension, "postgres_scanner");
+        assert!(
+            p.sql.contains("TYPE postgres, HOST 'db.x.test', PORT 5433, DATABASE 'orders', USER 'reader', PASSWORD 'p''w'"),
+            "{}",
+            p.sql
+        );
+        // The attach text carries no password, and the catalog cannot be written to.
+        let attach = p.sql.split(';').find(|s| s.contains("ATTACH ''")).unwrap();
+        assert!(
+            attach
+                .contains("AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\", READ_ONLY)")
+                && !attach.contains("p'"),
+            "{attach}"
+        );
+        assert_eq!(p.sensitive, ["p'w"]);
+        assert!(
+            prepare("orders_db", &src, None).is_err(),
+            "no password, no attach"
+        );
+
+        // Lakebase insists on TLS.
+        src.secret = Some("lakebase:prod/projects/p/branches/b/endpoints/e".into());
+        let lake = prepare("lake", &src, Some("token")).unwrap();
+        assert!(
+            lake.sql.contains("ATTACH 'sslmode=require' AS \"lake\""),
+            "{}",
+            lake.sql
+        );
+        assert_eq!(postgres_address("postgres://h/d/"), Some(("h", 5432, "d")));
+        assert_eq!(postgres_address("postgres://h:x/d"), None);
+        assert!(matches!(
+            SecretRef::parse("lakebase:prod/projects/p/branches/b/endpoints/e").unwrap(),
+            SecretRef::Lakebase { workspace, endpoint }
+                if workspace == "prod" && endpoint == "projects/p/branches/b/endpoints/e"
+        ));
+        assert!(SecretRef::parse("lakebase:prod/").is_err());
+        assert!(SecretRef::parse("lakebase:prod/a b").is_err());
     }
 
     #[test]
