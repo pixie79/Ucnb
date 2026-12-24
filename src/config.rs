@@ -51,8 +51,8 @@ prefix = "prod_"
 # scope = "https://api.partner.example/"
 # secret = "databricks:prod/etl/partner-token"
 #
-# A PostgreSQL database is attached read-only as a catalog named after the
-# source: FROM orders_db.public.orders.
+# A PostgreSQL database is attached as a catalog named after the source:
+# FROM orders_db.public.orders. Read-only unless read_only = false or --write.
 # [sources.orders_db]
 # kind = "postgres"
 # scope = "postgres://db.example.com:5432/orders"
@@ -199,7 +199,7 @@ pub enum SourceKind {
     S3,
     Http,
     Sftp,
-    /// A PostgreSQL database (Lakebase included), attached read-only as a
+    /// A PostgreSQL database (Lakebase included), attached (read-only unless write mode is on) as a
     /// catalog named after the source.
     Postgres,
 }

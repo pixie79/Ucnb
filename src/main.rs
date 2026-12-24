@@ -100,6 +100,10 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if args.write && args.command.is_some() {
+        // Before sources are attached: a database source is writable only in write mode.
+        cfg.server.read_only = false;
+    }
     if args.local {
         cfg.workspaces.clear();
     }

@@ -48,8 +48,8 @@ pub fn renewal_due(
         && connected.is_some_and(|at| now.saturating_duration_since(at) > LAKEBASE_RENEW)
 }
 
-/// Refuse SQL that would reach a database source other than through its
-/// read-only catalog: an attach of the user's own with a stored secret, or
+/// In read-only mode, refuse SQL that would reach a database source other than
+/// through its read-only catalog: an attach of the user's own with a stored secret, or
 /// the functions that send a database its own SQL. Matched as words
 /// anywhere in the statement, so comments in front change nothing and a
 /// mention inside a string is refused too.
@@ -72,7 +72,7 @@ pub fn check_database_access(statement: &str) -> Result<()> {
         .any(|w| has(w));
     if has("ATTACH") && (has("SECRET") || postgres) {
         bail!(
-            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you, read-only"
+            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you (writable only in write mode)"
         );
     }
     Ok(())
@@ -261,7 +261,8 @@ pub struct Prepared {
 
 /// The statement that hands DuckDB a source's credential, limited to the
 /// source's own URL prefix.
-pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepared> {
+/// `write`: ucnb's write mode is on, so a database source is attached writable.
+pub fn prepare(name: &str, src: &Source, secret: Option<&str>, write: bool) -> Result<Prepared> {
     let mut parts: Vec<String> = Vec::new();
     let mut sensitive = Vec::new();
     let mut fetch = None;
@@ -279,18 +280,23 @@ pub fn prepare(name: &str, src: &Source, secret: Option<&str>) -> Result<Prepare
             .secret
             .as_deref()
             .is_some_and(|s| s.starts_with("lakebase:"));
-        // The server itself is told to refuse writes on this connection, whatever SQL arrives.
-        let mut options = String::from("options='-c default_transaction_read_only=on'");
-        if lakebase {
-            options.push_str(" sslmode=require");
+        // Read-only unless write mode is on: then the server itself is told to refuse
+        // writes on this connection, whatever SQL arrives.
+        let mut options = Vec::new();
+        if !write {
+            options.push("options='-c default_transaction_read_only=on'");
         }
+        if lakebase {
+            options.push("sslmode=require");
+        }
+        let options = options.join(" ");
+        let read_only = if write { "" } else { ", READ_ONLY" };
         let (secret_name, catalog) = (quote_ident(&format!("src_{name}")), quote_ident(name));
         // The password lives in a DuckDB secret, never in the attach text, which DuckDB shows.
-        // Read-only always: ucnb's write mode is for local tables, not someone's database.
         let sql = format!(
             "CREATE OR REPLACE TEMPORARY SECRET {secret_name} (TYPE postgres, HOST {}, PORT {port}, DATABASE {}, USER {}, PASSWORD {}); \
              DETACH DATABASE IF EXISTS {catalog}; \
-             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}, READ_ONLY);",
+             ATTACH {} AS {catalog} (TYPE postgres, SECRET {secret_name}{read_only});",
             quote_lit(host),
             quote_lit(database),
             quote_lit(user),
@@ -413,7 +419,7 @@ mod tests {
         let mut src = source(SourceKind::Postgres, "postgres://db.x.test:5433/orders/");
         src.username = Some("reader".into());
         src.secret = Some("env:PW".into());
-        let p = prepare("orders_db", &src, Some("p'w")).unwrap();
+        let p = prepare("orders_db", &src, Some("p'w"), false).unwrap();
         assert_eq!(p.extension, "postgres_scanner");
         assert!(
             p.sql.contains("TYPE postgres, HOST 'db.x.test', PORT 5433, DATABASE 'orders', USER 'reader', PASSWORD 'p''w'"),
@@ -434,20 +440,29 @@ mod tests {
         );
         assert_eq!(p.sensitive, ["p'w"]);
         assert!(
-            prepare("orders_db", &src, None).is_err(),
+            prepare("orders_db", &src, None, false).is_err(),
             "no password, no attach"
+        );
+
+        // Write mode: no READ_ONLY, and the server is not told to refuse writes.
+        let open = prepare("orders_db", &src, Some("p'w"), true).unwrap();
+        assert!(
+            open.sql
+                .contains("ATTACH '' AS \"orders_db\" (TYPE postgres, SECRET \"src_orders_db\");"),
+            "{}",
+            open.sql
         );
 
         // Lakebase insists on TLS.
         src.secret = Some("lakebase:prod/projects/p/branches/b/endpoints/e".into());
-        let lake = prepare("lake", &src, Some("token")).unwrap();
+        let lake = prepare("lake", &src, Some("token"), false).unwrap();
         assert!(
             lake.sql.contains("sslmode=require' AS \"lake\""),
             "{}",
             lake.sql
         );
 
-        // No other way in: not the pass-through functions, not an attach of one's own with the secret.
+        // In read-only mode, no other way in: not the pass-through functions, not an attach of one's own with the secret.
         for refused in [
             "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
             "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
@@ -553,6 +568,7 @@ mod tests {
             "ref",
             &src,
             Some(r#"{"AccessKeyId": "AKID", "SecretAccessKey": "s3cr'et", "Token": "tok"}"#),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -570,6 +586,7 @@ mod tests {
             "ref",
             &src,
             Some(r#"{"access_key_id": "a", "secret_access_key": "b"}"#),
+            false,
         )
         .unwrap();
         assert!(
@@ -583,13 +600,16 @@ mod tests {
             "\"hunter2-the-secret\"",
             "{\"access_key_id\": \"hunter2-the-secret\"}",
         ] {
-            let err = format!("{:#}", prepare("ref", &src, Some(wrong)).err().unwrap());
+            let err = format!(
+                "{:#}",
+                prepare("ref", &src, Some(wrong), false).err().unwrap()
+            );
             assert!(
                 !err.contains("hunter2") && !err.contains("just-a-string"),
                 "{err}"
             );
         }
-        assert!(prepare("ref", &src, None).is_err());
+        assert!(prepare("ref", &src, None, false).is_err());
     }
 
     #[test]
@@ -598,6 +618,7 @@ mod tests {
             "api",
             &source(SourceKind::Http, "https://api.example.com/"),
             Some(" tok'en\n"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -609,7 +630,7 @@ mod tests {
         let mut sftp = source(SourceKind::Sftp, "sshfs://files.example.com");
         sftp.username = Some("etl".into());
         sftp.port = Some(2222);
-        let p = prepare("drop", &sftp, Some("pw")).unwrap();
+        let p = prepare("drop", &sftp, Some("pw"), false).unwrap();
         assert_eq!(
             p.sql,
             "CREATE OR REPLACE TEMPORARY SECRET \"src_drop\" (TYPE ssh, USERNAME 'etl', PASSWORD 'pw', PORT 2222, SCOPE 'sshfs://files.example.com');"
@@ -617,9 +638,9 @@ mod tests {
         assert_eq!((p.extension, p.sensitive), ("sshfs", vec!["pw".to_owned()]));
         // A key file needs no secret, and nothing is sensitive.
         sftp.key_path = Some("/home/me/.ssh/id_ed25519".into());
-        let p = prepare("drop", &sftp, None).unwrap();
+        let p = prepare("drop", &sftp, None, false).unwrap();
         assert!(p.sql.contains("KEY_PATH '/home/me/.ssh/id_ed25519'") && p.sensitive.is_empty());
         sftp.key_path = None;
-        assert!(prepare("drop", &sftp, None).is_err());
+        assert!(prepare("drop", &sftp, None, false).is_err());
     }
 }

@@ -50,33 +50,40 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
         "{out}"
     );
 
-    // Never written to, even with --write: the attach is read-only.
-    let write = ucnb(
+    // Read-only by default: the write is refused and nothing changes.
+    let insert = "INSERT INTO orders_db.public.orders VALUES (9, 'x', 1)";
+    let refused = ucnb(&password, &["sql", insert]);
+    assert!(
+        !refused.status.success(),
+        "a write went through without --write: {}",
+        text(&refused.stdout)
+    );
+    let count = |want: &str| {
+        let out = ucnb(
+            &password,
+            &["sql", "SELECT count(*) AS n FROM orders_db.public.orders"],
+        );
+        assert!(text(&out.stdout).contains(want), "{}", text(&out.stdout));
+    };
+    count("| 3 ");
+
+    // With --write the same source is writable; put the table back afterwards.
+    let wrote = ucnb(&password, &["--write", "sql", insert]);
+    assert!(wrote.status.success(), "{}", text(&wrote.stderr));
+    count("| 4 ");
+    let undo = ucnb(
         &password,
         &[
             "--write",
             "sql",
-            "INSERT INTO orders_db.public.orders VALUES (9, 'x', 1)",
+            "DELETE FROM orders_db.public.orders WHERE id = 9",
         ],
     );
-    assert!(
-        !write.status.success(),
-        "a write went through: {}",
-        text(&write.stdout)
-    );
-    let still = ucnb(
-        &password,
-        &["sql", "SELECT count(*) AS n FROM orders_db.public.orders"],
-    );
-    assert!(
-        text(&still.stdout).contains("| 3 "),
-        "{}",
-        text(&still.stdout)
-    );
+    assert!(undo.status.success(), "{}", text(&undo.stderr));
 
-    // Nor by any other road, with --write on: an attach of one's own with the stored secret,
-    // the pass-through functions, or those functions reached through a built-up string, which
-    // gets past ucnb's text check and is stopped by PostgreSQL itself.
+    // Without --write there is no other road either: an attach of one's own with the stored
+    // secret, the pass-through functions, or those functions reached through a built-up string,
+    // which gets past ucnb's text check and is stopped by PostgreSQL itself.
     for sneaky in [
         "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
         "/* note */ ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
@@ -86,7 +93,7 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
         "CALL postgres_execute('orders_db', 'DELETE FROM orders')",
         "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",
     ] {
-        let out = ucnb(&password, &["--write", "sql", sneaky]);
+        let out = ucnb(&password, &["sql", sneaky]);
         assert!(!out.status.success(), "{sneaky}: {}", text(&out.stdout));
     }
     let still = ucnb(

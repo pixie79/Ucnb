@@ -1,5 +1,5 @@
 ---
-Title: Attach other databases and catalogs as read-only sources
+Title: Attach other databases and catalogs as sources, read-only by default
 Space: ARCH
 Parent: ADRs
 Layout: article
@@ -16,7 +16,7 @@ last-modified: 2026-12-23
 confluence-url:
 ---
 
-# ADR-0018: Attach other databases and catalogs as read-only sources
+# ADR-0018: Attach other databases and catalogs as sources, read-only by default
 
 | | |
 |---|---|
@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached read-only as a catalog named after the source, with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL and Lakebase.
+PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless write mode is on (`--write` or `read_only = false`), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL and Lakebase.
 
 ## Context
 
@@ -45,17 +45,17 @@ Checked against DuckDB 2.0: the core `postgres` extension attaches PostgreSQL bu
 
 ## Recommended option
 
-Option 1, with the choices the owner made on 24 December 2026: Glue as Iceberg only, Athena and Redshift through AWS's extensions, Delta Sharing written into ucnb.
+Option 1, with the choices the owner made on 24 December 2026: Glue as Iceberg only, Athena and Redshift through AWS's extensions, Delta Sharing written into ucnb; and every source able to take writes, read-only until write mode is switched on.
 
 ## Options considered + consequences
 
-### Option 1: One source kind per system, each attached read-only, extensions embedded
+### Option 1: One source kind per system, read-only by default, extensions embedded
 
-**Description:** `kind = "postgres"` with `scope = "postgres://host/database"`; the password sits in a DuckDB secret, not the attach text; the connection asks the server to refuse writes, and SQL that could get round the read-only catalog (`postgres_query`, `postgres_execute`, an attach with a stored secret) is refused. Lakebase is the same kind with `secret = "lakebase:<workspace>/<endpoint>"`, a token ucnb asks the workspace for and renews. Glue, Athena, Redshift and Delta Sharing follow as their own kinds.
+**Description:** `kind = "postgres"` with `scope = "postgres://host/database"`; the password sits in a DuckDB secret, not the attach text; while read-only, the connection asks the server to refuse writes and SQL that could get round the catalog (`postgres_query`, `postgres_execute`, an attach of the user's own) is refused; in write mode the same catalog is attached writable. Lakebase is the same kind with `secret = "lakebase:<workspace>/<endpoint>"`, a token ucnb asks the workspace for and renews. Glue, Athena, Redshift and Delta Sharing follow as their own kinds.
 
 **Consequences:**
-- Pros: tables read like any other (`orders_db.public.orders`), from the UI, `ucnb sql` and `ucnb run`; no download at run time; no write path to someone else's database.
-- Cons: one more embedded extension per system, each to be re-fetched when DuckDB changes; database sources cannot yet be combined with the network allowlist; Lakebase is **not verified against a real instance**.
+- Pros: tables read like any other (`orders_db.public.orders`), from the UI, `ucnb sql` and `ucnb run`; no download at run time; no write reaches a database unless write mode was asked for.
+- Cons: one more embedded extension per system, each to be re-fetched when DuckDB changes; database sources cannot yet be combined with the network allowlist; Lakebase is **not verified against a real instance**; write mode is one switch for local tables and every source together.
 
 ### Option 2: Let users attach by hand in SQL
 
