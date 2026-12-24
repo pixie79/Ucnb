@@ -286,8 +286,8 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
 - A database source cannot be combined with `network.mode = "enforce"`
   yet.
 - Redshift does not work this way (it is not PostgreSQL underneath as
-  far as DuckDB is concerned); it, Athena and Delta Sharing are planned
-  as their own source kinds.
+  far as DuckDB is concerned); it has its own kind below. Delta Sharing
+  is planned.
 
 ### AWS Glue (Iceberg tables)
 
@@ -318,6 +318,80 @@ SELECT count(*) FROM lake.sales.orders
 - Not yet run against a real Glue catalog: there is none to test with in
   CI. DuckDB itself calls its Glue support experimental. China regions
   are not supported (their address differs).
+
+### Amazon Athena
+
+An Athena workgroup becomes a catalog named after the source, through
+AWS's own `athena` extension (built in; see below).
+
+```toml
+[sources.ath]
+kind = "athena"
+scope = "athena://eu-west-1/my-duckdb-workgroup"
+secret = "aws-sm:prod/ucnb/athena-reader"
+```
+
+```sql
+SELECT count(*) FROM ath.sales.orders
+```
+
+- The workgroup must be one that runs Athena's DuckDB engine; the
+  extension refuses others. Queries are billed by Athena.
+- The secret is the same JSON as for an S3 source, and is not tied to
+  one bucket.
+- Read-only by default, switched like a database (`write = true` on the
+  source, or `--write` for a job).
+- `athena_query` and `athena_execute`, which send Athena SQL as written,
+  are refused in every mode, as the PostgreSQL ones are: read and write
+  through the catalog, where ucnb's read-only setting applies. A plain
+  query on an attached table already runs in Athena.
+- Joining an Athena table with a local one pulls the Athena table's rows
+  first; filter or aggregate in Athena where you can.
+- Not yet run against a real workgroup.
+
+### Amazon Redshift
+
+Redshift does not list tables. It is sent Redshift SQL through
+`redshift_query`, with AWS's own `redshift` extension (built in), for a
+provisioned cluster or a serverless workgroup:
+
+```toml
+[sources.rs]
+kind = "redshift"
+scope = "redshift://my-wg.123456789012.eu-west-1.redshift-serverless.amazonaws.com/dev"
+secret = "aws-sm:prod/ucnb/redshift-reader"
+```
+
+```sql
+SELECT * FROM redshift_query('rs', 'SELECT sport, sum(stake) FROM public.orders GROUP BY 1')
+```
+
+> **Warning: ucnb's read-only mode does not apply to Redshift.** The SQL
+> inside `redshift_query` goes to Redshift as written, from any cell,
+> including Build and Ask cells and `ucnb.sql()`. Redshift's extension
+> has no read-only option, so the only limit is what the keys in the
+> secret may do in Redshift. Give them SELECT only. ucnb says so in the
+> log when the source connects and beside the source in the notebook.
+
+- Sign-in is by IAM only (the same JSON keys as an S3 source); there is
+  no database user or password.
+- `write = true` is refused on a Redshift source, since it would change
+  nothing.
+- The extension unpacks an ODBC driver to disk the first time it
+  attaches.
+- Not yet run against a real Redshift.
+
+### AWS's extensions and how they are built in
+
+`athena` and `redshift` are published by AWS in its own repository
+(`aws.amazon.com`) and signed with AWS's keys, not DuckDB's. A release
+build fetches them and AWS's key file at build time and carries both; at
+start-up ucnb sets up a private local repository from them, so DuckDB
+still verifies AWS's signature and nothing is downloaded. A build without
+them (a plain `cargo build`) registers `aws.amazon.com` and downloads on
+first use. Because of how DuckDB trusts that private
+repository, a user in write mode can still register an extension
+repository of their own; read-only requests cannot.
 
 ## Files inside archives
 

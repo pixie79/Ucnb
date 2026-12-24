@@ -26,6 +26,7 @@ header { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding:
 #nb-name { width: 220px; }
 .grow { flex: 1; }
 #conn.ok { border-color: #2e7d32; }
+.hint.warn { color: var(--bad); }
 #conn.bad { border-color: var(--bad); color: var(--bad); }
 #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
   padding: 8px 14px; border-radius: 8px; max-width: 80vw; z-index: 20; }

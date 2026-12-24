@@ -90,7 +90,19 @@ impl Drop for Registered<'_> {
 
 impl Engine {
     pub fn open(max_rows: usize) -> Result<Self> {
-        let root = Connection::open_in_memory()?;
+        // Repository definitions (for AWS's extensions) stay in ucnb's own folder, not ~/.duckdb.
+        // DuckDB takes this setting only as it opens.
+        let definitions = crate::extensions::cache_root().join("repositories");
+        std::fs::create_dir_all(&definitions)?;
+        let root = Connection::open_with_flags(
+            ":memory:",
+            duckdb::Config::default().with(
+                "extension_repository_directory",
+                definitions
+                    .to_str()
+                    .context("cache folder path is not valid UTF-8")?,
+            )?,
+        )?;
         // ucnb only ever makes temporary secrets; nothing is read from or
         // written to DuckDB's on-disk secret store.
         root.execute_batch("SET allow_persistent_secrets = false;")?;
@@ -459,7 +471,15 @@ impl Engine {
     /// while that is still allowed.
     fn load_sql(&self, ext: &str) -> String {
         let enforced = self.enforced.load(std::sync::atomic::Ordering::Relaxed);
+        use crate::extensions::{AWS_EXTENSIONS, AWS_REPOSITORY};
         match (self.embedded.contains(&ext) || enforced, ext) {
+            (true, _) if AWS_EXTENSIONS.contains(&ext) => {
+                format!("LOAD {ext} FROM {AWS_REPOSITORY};\n")
+            }
+            // A build without them fetches AWS's extensions from AWS, which signs them.
+            (false, _) if AWS_EXTENSIONS.contains(&ext) => format!(
+                "CREATE EXTENSION REPOSITORY IF NOT EXISTS aws.amazon.com; INSTALL {ext} FROM aws.amazon.com; LOAD {ext} FROM aws.amazon.com;\n"
+            ),
             (true, _) => format!("LOAD {ext};\n"),
             // sshfs is a community extension, so it has its own repository.
             (false, "sshfs") => "INSTALL sshfs FROM community; LOAD sshfs;\n".to_owned(),

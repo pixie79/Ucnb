@@ -68,15 +68,16 @@ jobs:
           grep -q "42" out.txt
           grep -q "3.5" out.txt
           # Loaded from the binary: this must work with no download.
-          "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD postgres_scanner; LOAD avro; LOAD iceberg; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'postgres_scanner', 'avro', 'iceberg')" | tee ext.txt
-          grep -q "| 6 " ext.txt
+          "$bin" --local sql "SELECT repository_name, prefix, key_fingerprints FROM duckdb_extension_repositories() WHERE repository_name LIKE 'ucnb%'" || true
+          "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD postgres_scanner; LOAD avro; LOAD iceberg; LOAD athena FROM ucnb_aws; LOAD redshift FROM ucnb_aws; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'postgres_scanner', 'avro', 'iceberg', 'athena', 'redshift')" | tee ext.txt
+          grep -q "| 8 " ext.txt
       - name: Package
         id: package
         run: |
           name="ucnb-v${{ steps.version.outputs.ucnb }}-${{ matrix.name }}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
-          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: httpfs, delta, unity_catalog, postgres_scanner, avro, iceberg" > "$name/BUILD.txt"
+          echo "ucnb ${{ steps.version.outputs.ucnb }}, DuckDB ${{ steps.version.outputs.duckdb }}, extensions embedded: httpfs, delta, unity_catalog, postgres_scanner, avro, iceberg, and from AWS's repository athena, redshift" > "$name/BUILD.txt"
           if [ -f target/release/ucnb.exe ]; then
             cp target/release/ucnb.exe "$name/"
             7z a -bso0 "$name.zip" "$name"

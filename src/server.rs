@@ -193,6 +193,12 @@ impl App {
         }
         .await;
         src.ready.store(outcome.is_ok(), Ordering::Relaxed);
+        // Said at every connection, the first or a later one from the notebook.
+        if outcome.is_ok() && src.cfg.kind == crate::config::SourceKind::Redshift {
+            tracing::warn!(
+                "source {name}: read-only mode does not apply to Redshift; redshift_query runs whatever SQL it is given with the Redshift permissions of this source's keys"
+            );
+        }
         if let (Ok(()), Ok(mut at)) = (&outcome, src.connected.lock()) {
             *at = Some(std::time::Instant::now());
         }
