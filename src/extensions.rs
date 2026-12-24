@@ -66,7 +66,10 @@ fn publish(target: &Path, bytes: &[u8]) -> Result<()> {
     if fs::read(target).is_ok_and(|have| have == bytes) {
         return Ok(());
     }
-    let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+    // Unique per process and per call: engines opened side by side in one process too.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_extension(format!("tmp{}-{call}", std::process::id()));
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, target)?;
     Ok(())
