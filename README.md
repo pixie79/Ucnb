@@ -264,8 +264,9 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
   `postgres_query`, `postgres_execute` and an `ATTACH` of your own to
   PostgreSQL. Read-only requests (Build and Ask cells, `ucnb.sql()`)
   also cannot call `query()` or `query_table()`, which run SQL from text.
-- The password comes from the same places as other secrets and is held
-  in a DuckDB secret, not in the attach text.
+- The password comes from the same places as other secrets. It is given
+  to DuckDB only for the moment of attaching and is not in the attach
+  text or left in a DuckDB secret afterwards.
 - Queries with filters are pushed to PostgreSQL where DuckDB can; big
   joins and aggregates run in ucnb on rows it fetches.
 - **Lakebase** is the same kind with a different secret. ucnb asks the
