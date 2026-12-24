@@ -48,10 +48,14 @@ pub fn renewal_due(
         && connected.is_some_and(|at| now.saturating_duration_since(at) > LAKEBASE_RENEW)
 }
 
-/// In read-only mode, refuse SQL that would reach a database source other than
-/// through its read-only catalog: an attach of the user's own with a stored secret, or
-/// the functions that send a database its own SQL. Matched as words
-/// anywhere in the statement, so comments in front change nothing and a
+/// Functions that run SQL handed to them as text; a read-only request may not call them
+/// (checked on DuckDB's parse of the statement, so spelling tricks do not matter).
+pub const SQL_AS_TEXT: [&str; 4] = ["query", "query_table", "postgres_query", "postgres_execute"];
+
+/// In every mode, refuse SQL that would reach a database source other than through
+/// its catalog: an attach of the user's own, or the functions that send a database its
+/// own SQL, which would go round a source that is not switched to writable. Matched
+/// as words anywhere in the statement, so comments in front change nothing and a
 /// mention inside a string is refused too.
 pub fn check_database_access(statement: &str) -> Result<()> {
     let upper = statement.to_uppercase();
@@ -60,30 +64,9 @@ pub fn check_database_access(statement: &str) -> Result<()> {
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .any(|w| w == word)
     };
-    // SQL built from strings could spell either function out of pieces, and in a write-mode
-    // session this read-only request shares a writable attachment.
-    // The name may be quoted, and comments or spaces may sit before the bracket.
-    let calls_query = upper.match_indices("QUERY").any(|(at, _)| {
-        let before = upper[..at].chars().next_back();
-        let mut rest = upper[at + 5..].trim_start_matches('"').trim_start();
-        loop {
-            rest = if let Some(block) = rest.strip_prefix("/*") {
-                block.split_once("*/").map_or("", |(_, after)| after)
-            } else if let Some(line) = rest.strip_prefix("--") {
-                line.split_once('\n').map_or("", |(_, after)| after)
-            } else {
-                break;
-            }
-            .trim_start();
-        }
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && rest.starts_with('(')
-    });
-    if calls_query || has("QUERY_TABLE") {
-        bail!("query() and query_table() are not available in read-only SQL: write the query out");
-    }
     if upper.contains("POSTGRES_QUERY") || upper.contains("POSTGRES_EXECUTE") {
         bail!(
-            "postgres_query and postgres_execute are not available: read a database source through its catalog, e.g. orders_db.public.orders"
+            "postgres_query and postgres_execute are not available: read or write a database source through its catalog, e.g. orders_db.public.orders"
         );
     }
     // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
@@ -93,7 +76,7 @@ pub fn check_database_access(statement: &str) -> Result<()> {
         .any(|w| has(w));
     if has("ATTACH") && (has("SECRET") || postgres) {
         bail!(
-            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you (writable only in write mode)"
+            "this ATTACH is not allowed: a PostgreSQL database is added as a source in the config, and is attached for you"
         );
     }
     Ok(())
@@ -518,7 +501,7 @@ mod tests {
             lake.sql
         );
 
-        // In read-only mode, no other way in: not the pass-through functions, not an attach of one's own with the secret.
+        // No other way in, in any mode: not the pass-through functions, not an attach of one's own with the secret.
         for refused in [
             "SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id')",
             "CALL Postgres_Execute('orders_db', 'DROP TABLE orders')",
@@ -528,13 +511,6 @@ mod tests {
             "ATTACH 'postgresql://db.x.test/orders' AS w",
             "ATTACH 'postgres:dbname=orders' AS w",
             "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
-            "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",
-            "SELECT * FROM Query ('SELECT 1')",
-            "SELECT * FROM \"query\"('SELECT 1')",
-            "SELECT * FROM query/**/('SELECT 1')",
-            "SELECT * FROM main.\"query\" /* a */ -- b\n /* c */ ('SELECT 1')",
-            "SELECT * FROM \"query_table\"('t')",
-            "SELECT * FROM query_table('t')",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }

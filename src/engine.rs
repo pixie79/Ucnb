@@ -170,6 +170,25 @@ impl Engine {
             let why = parsed["error_message"].as_str().unwrap_or("not a SELECT");
             bail!("read-only mode allows SELECT queries only ({why})");
         }
+        // SQL run from text could do anything, through a source that write mode made writable.
+        fn calls(v: &Value) -> Option<&str> {
+            match v {
+                Value::Object(map) => map
+                    .get("function_name")
+                    .and_then(Value::as_str)
+                    .filter(|f| {
+                        crate::sources::SQL_AS_TEXT
+                            .iter()
+                            .any(|banned| f.eq_ignore_ascii_case(banned))
+                    })
+                    .or_else(|| map.values().find_map(calls)),
+                Value::Array(items) => items.iter().find_map(calls),
+                _ => None,
+            }
+        }
+        if let Some(function) = calls(&parsed) {
+            bail!("{function}() is not available in read-only SQL: write the query out");
+        }
         Ok(())
     }
 
@@ -192,10 +211,10 @@ impl Engine {
     /// Check and run everything but the last statement; return the last.
     fn lead_in(&self, conn: &Connection, text: &str, read_only: bool) -> Result<String> {
         let mut statements = sql::split_statements(text);
+        for s in &statements {
+            crate::sources::check_database_access(s)?;
+        }
         if read_only {
-            for s in &statements {
-                crate::sources::check_database_access(s)?;
-            }
             for s in &statements {
                 self.check_select(conn, s)?;
             }
@@ -924,12 +943,20 @@ mod tests {
             "SHOW TABLES",
             "SUMMARIZE t",
             "SELECT 1; SELECT 2",
+            // A column or schema called query is not a call.
+            "SELECT query FROM (SELECT 1 AS query)",
         ] {
             e.run(ok, true, None)
                 .unwrap_or_else(|err| panic!("{ok}: {err}"));
         }
         for bad in [
             "INSERT INTO t VALUES (1)",
+            // SQL run from text, however the call is spelled.
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM \"query\"('SELECT 1')",
+            "SELECT * FROM Query/*a /*nested*/ a*/ -- b\n ('SELECT ' || '1')",
+            "SELECT * FROM main.query_table('t')",
+            "WITH a AS (SELECT * FROM query('SELECT 1')) SELECT (SELECT count(*) FROM a)",
             "DROP TABLE t",
             "COPY t TO '/tmp/ucnb-should-not-exist.csv'",
             "ATTACH ':memory:' AS x",
