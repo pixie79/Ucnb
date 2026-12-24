@@ -76,6 +76,15 @@ pub fn check_database_access(statement: &str) -> Result<()> {
             "postgres_query and postgres_execute are not available: read or write a database source through its catalog, e.g. orders_db.public.orders"
         );
     }
+    // Athena's own-SQL functions may be called in write mode, but not wrapped in something a
+    // read-only request could then call by another name.
+    if (upper.contains("ATHENA_QUERY") || upper.contains("ATHENA_EXECUTE"))
+        && ["MACRO", "FUNCTION", "VIEW"].iter().any(|w| has(w))
+    {
+        bail!(
+            "athena_query and athena_execute cannot be wrapped in a macro or view: call them directly"
+        );
+    }
     // Any PostgreSQL attach of the user's own, named secret or not: DuckDB would pick up
     // a source's stored secret by itself, without the read-only settings.
     let postgres = [
@@ -842,11 +851,15 @@ mod tests {
             SQL_AS_TEXT.contains(&"athena_execute") && !SQL_AS_TEXT.contains(&"redshift_query")
         );
         for refused in [
+            "CREATE MACRO gone() AS TABLE SELECT * FROM athena_query('ath', 'DROP TABLE t')",
+            "CREATE OR REPLACE VIEW v AS SELECT * FROM Athena_Query('ath', 'SELECT 1')",
             "ATTACH 'athena://eu-west-1/wg' AS w (TYPE athena)",
             "ATTACH '' AS w (TYPE redshift, WORKGROUP 'x')",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
         }
+        // Called directly, in write mode, it is allowed.
+        assert!(check_database_access("SELECT * FROM athena_query('ath', 'SELECT 1')").is_ok());
     }
 
     #[test]
