@@ -62,10 +62,21 @@ pub fn check_database_access(statement: &str) -> Result<()> {
     };
     // SQL built from strings could spell either function out of pieces, and in a write-mode
     // session this read-only request shares a writable attachment.
+    // The name may be quoted, and comments or spaces may sit before the bracket.
     let calls_query = upper.match_indices("QUERY").any(|(at, _)| {
         let before = upper[..at].chars().next_back();
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-            && upper[at + 5..].trim_start().starts_with('(')
+        let mut rest = upper[at + 5..].trim_start_matches('"').trim_start();
+        loop {
+            rest = if let Some(block) = rest.strip_prefix("/*") {
+                block.split_once("*/").map_or("", |(_, after)| after)
+            } else if let Some(line) = rest.strip_prefix("--") {
+                line.split_once('\n').map_or("", |(_, after)| after)
+            } else {
+                break;
+            }
+            .trim_start();
+        }
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && rest.starts_with('(')
     });
     if calls_query || has("QUERY_TABLE") {
         bail!("query() and query_table() are not available in read-only SQL: write the query out");
@@ -485,6 +496,10 @@ mod tests {
             "-- note\nATTACH '' AS w (TYPE postgres, SECRET src_orders_db)",
             "SELECT * FROM query('SELECT * FROM postgres_' || 'query(''orders_db'', ''DELETE FROM orders RETURNING id'')')",
             "SELECT * FROM Query ('SELECT 1')",
+            "SELECT * FROM \"query\"('SELECT 1')",
+            "SELECT * FROM query/**/('SELECT 1')",
+            "SELECT * FROM main.\"query\" /* a */ -- b\n /* c */ ('SELECT 1')",
+            "SELECT * FROM \"query_table\"('t')",
             "SELECT * FROM query_table('t')",
         ] {
             assert!(check_database_access(refused).is_err(), "{refused}");
