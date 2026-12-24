@@ -744,3 +744,127 @@ async fn workspace_features_explain_themselves_when_not_configured() {
         assert!(b["error"].as_str().is_some_and(|e| !e.is_empty()), "{path}");
     }
 }
+
+/// A stand-in for a model server: OpenAI's chat API and Bedrock's Converse on one port.
+async fn mock_models() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let (s1, s2) = (seen.clone(), seen.clone());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| async move {
+            let auth = h.get(header::AUTHORIZATION).map(|v| v.to_str().unwrap().to_owned());
+            if auth.as_deref() == Some("Bearer wrong-key-999") {
+                // A server that repeats the key it was sent.
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key wrong-key-999"})));
+            }
+            s1.lock().unwrap().push((format!("openai auth={auth:?}"), b));
+            (StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant",
+                "content": "```sql\nSELECT count(*) AS n FROM \"memory\".\"main\".\"t\";\n```"}}]})))
+        }))
+        .route("/model/{id}/converse", post(move |axum::extract::Path(id): axum::extract::Path<String>, h: axum::http::HeaderMap, Json(b): Json<Value>| async move {
+            let auth = h[header::AUTHORIZATION].to_str().unwrap().to_owned();
+            let dated = h.contains_key("x-amz-date");
+            let session = h.get("x-amz-security-token").is_some();
+            s2.lock().unwrap().push((format!("bedrock model={id} dated={dated} session={session} auth={auth}"), b));
+            Json(json!({"output": {"message": {"role": "assistant", "content": [
+                {"text": "SELECT sum(amount) AS total FROM \"memory\".\"main\".\"t\""}]}}}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (host, seen)
+}
+
+#[tokio::test]
+async fn ask_goes_to_an_openai_style_server_or_bedrock_with_no_workspace() {
+    let (host, seen) = mock_models().await;
+    // SAFETY: set before these values are read; no other test uses these names.
+    unsafe {
+        std::env::set_var("UCNB_TEST_MODEL_KEY", "sk-test-123");
+        std::env::set_var("UCNB_TEST_WRONG_KEY", "wrong-key-999");
+        std::env::set_var(
+            "UCNB_TEST_BEDROCK_KEYS",
+            r#"{"access_key_id": "AKIDTEST", "secret_access_key": "bedrock-secret-456", "session_token": "tok"}"#,
+        );
+    }
+    let ask = |app: Arc<App>| async move {
+        Call::new("POST", "/api/query")
+            .body(json!({"sql": "CREATE TABLE t(region VARCHAR, amount INT)"}))
+            .send(&app)
+            .await;
+        let asked = Call::new("POST", "/api/ask")
+            .body(json!({"prompt": "how many rows?", "tables": [{"catalog": "memory", "schema": "main", "table": "t"}]}))
+            .send(&app)
+            .await;
+        let (_, status) = Call::new("GET", "/api/status").send(&app).await;
+        (asked, status)
+    };
+    let open = "[server]\nread_only = false\n";
+
+    // A keyed OpenAI-style server.
+    let ((s, asked), status) = ask(app(&format!(
+        "{open}[ai]\nprovider = 'openai'\nurl = '{host}/v1/'\nmodel = 'llama3.1'\nsecret = 'env:UCNB_TEST_MODEL_KEY'"
+    )))
+    .await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(
+        asked["sql"],
+        "SELECT count(*) AS n FROM \"memory\".\"main\".\"t\""
+    );
+    assert_eq!(status["ai"], "openai: llama3.1");
+    // A model on this machine, with no key at all.
+    let ((s, asked), _) = ask(app(&format!(
+        "{open}[ai]\nprovider = 'openai'\nurl = '{host}/v1'\nmodel = 'local'"
+    )))
+    .await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    // A refused key is not repeated in the error, though the server repeated it.
+    let ((s, refused), _) = ask(app(&format!(
+        "{open}[ai]\nprovider = 'openai'\nurl = '{host}/v1'\nmodel = 'm'\nsecret = 'env:UCNB_TEST_WRONG_KEY'"
+    )))
+    .await;
+    assert_ne!(s, StatusCode::OK);
+    let said = refused.to_string();
+    assert!(
+        said.contains("401") && !said.contains("wrong-key-999"),
+        "{said}"
+    );
+
+    // Bedrock, at a stand-in address, signed with the keys from the secret.
+    let ((s, asked), status) = ask(app(&format!(
+        "{open}[ai]\nprovider = 'bedrock'\nregion = 'eu-west-1'\nurl = '{host}'\nmodel = 'eu.anthropic.claude-x-v1:0'\nsecret = 'env:UCNB_TEST_BEDROCK_KEYS'"
+    )))
+    .await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(
+        asked["sql"],
+        "SELECT sum(amount) AS total FROM \"memory\".\"main\".\"t\""
+    );
+    assert_eq!(status["ai"], "bedrock: eu.anthropic.claude-x-v1:0");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].0, "openai auth=Some(\"Bearer sk-test-123\")");
+    assert_eq!(seen[0].1["model"], "llama3.1");
+    assert_eq!(seen[1].0, "openai auth=None");
+    for (_, body) in seen.iter().take(2) {
+        // Column names and types, and the question: never rows.
+        let said = body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            said.contains("\"region\" VARCHAR") && said.contains("how many rows?"),
+            "{said}"
+        );
+    }
+    let (how, body) = &seen[2];
+    assert!(
+        how.starts_with("bedrock model=eu.anthropic.claude-x-v1:0 dated=true session=true auth=AWS4-HMAC-SHA256 Credential=AKIDTEST/")
+            && how.contains("/eu-west-1/bedrock/aws4_request")
+            && !how.contains("bedrock-secret-456"),
+        "{how}"
+    );
+    assert!(
+        body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"amount\" INTEGER")
+    );
+}

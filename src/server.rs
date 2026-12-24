@@ -444,7 +444,12 @@ async fn status(State(app): S) -> Json<Value> {
         "workspaces": workspaces,
         "read_only": app.cfg.server.read_only,
         "max_rows": app.cfg.server.max_rows,
-        "ai": app.cfg.ai.as_ref().and_then(|a| a.workspace.as_ref()),
+        // Shown beside Ask: the workspace that serves the model, or who else does.
+        "ai": app.cfg.ai.as_ref().map(|a| match a.provider {
+            crate::config::Provider::Databricks => a.workspace.clone().unwrap_or_default(),
+            crate::config::Provider::Openai => format!("openai: {}", a.model.clone().unwrap_or_default()),
+            crate::config::Provider::Bedrock => format!("bedrock: {}", a.model.clone().unwrap_or_default()),
+        }),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
         "python": app.cfg.python.enabled,
         "network": json!({"mode": app.cfg.network.mode, "allowed": app.cfg.allowed()}),
@@ -996,15 +1001,7 @@ struct AskBody {
 }
 
 async fn ask(State(app): S, Json(b): Json<AskBody>) -> Api {
-    let ai = app
-        .cfg
-        .ai
-        .as_ref()
-        .context("no [ai] endpoint in the config")?;
-    let (_, ws) = app
-        .workspace(ai.workspace.as_deref())
-        .context("Ask needs a workspace")?;
-    let api = ws.auth.api()?;
+    let ai = app.cfg.ai.as_ref().context("no [ai] model in the config")?;
     if b.prompt.trim().is_empty() {
         return Err(anyhow!("type a question first").into());
     }
@@ -1028,7 +1025,25 @@ async fn ask(State(app): S, Json(b): Json<AskBody>) -> Api {
         Ok(out)
     })
     .await??;
-    let sql = dbx::ask(&api, &ai.endpoint, b.prompt.trim(), &schema).await?;
+    let sql = match ai.provider {
+        crate::config::Provider::Databricks => {
+            let (_, ws) = app
+                .workspace(ai.workspace.as_deref())
+                .context("Ask needs a workspace")?;
+            let endpoint = ai.endpoint.as_deref().context("ai.endpoint")?;
+            dbx::ask(&ws.auth.api()?, endpoint, b.prompt.trim(), &schema).await?
+        }
+        _ => {
+            let secret = match &ai.secret {
+                Some(text) => {
+                    let api = |w: &str| app.workspace(Some(w))?.1.auth.api();
+                    Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
+                }
+                None => None,
+            };
+            crate::ai::ask(ai, secret.as_deref(), b.prompt.trim(), &schema).await?
+        }
+    };
     Ok(Json(json!({"sql": sql})))
 }
 

@@ -12,7 +12,7 @@ Working name only. Rename freely.
 |---|---|---|
 | Power data engineer | Free-form SQL, multi-statement cells, keyboard-driven, writes when allowed | **SQL** cell mode with a SQL editor, `Ctrl/Cmd+Enter`, `read_only = false` in config |
 | Data-literate end user, no SQL | Pick a table, drag fields, see a chart | **Build** cell mode: drag columns from the catalog tree into Group by / Measures / Filters |
-| Data-literate end user, prompt style | Ask a question in English | **Ask** cell mode: prompt to SQL via a Databricks model serving endpoint |
+| Data-literate end user, prompt style | Ask a question in English | **Ask** cell mode: prompt to SQL via a model of your choice (Databricks serving, an OpenAI-style server or one on this machine, or Bedrock) |
 
 All three modes produce plain SQL that is shown in the cell, so an end
 user's cell can be handed to an engineer and edited as SQL. One notebook
@@ -93,6 +93,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 6 | UI: cells, SQL editor, results grid, Vega-Lite chart builder | Built |
 | 7 | Build mode (drag and drop to SQL) | Built |
 | 8 | Ask mode (prompt to SQL) | Built, tested against a mock |
+| 8a | A choice of model for Ask: Databricks serving, any OpenAI-style server (a model on this machine included), or Amazon Bedrock | Built (v0.5), tested against stand-in servers; **not run against a real one** |
 | 9 | Release: static (`bundled`) builds for Linux (x86-64, arm64), macOS (arm64) and Windows (x86-64), published from a tag; tests on all three systems | Built (v0.5). **Not done**: code signing |
 | 10 | Arrow IPC to the browser, query cancel, several workspaces with separate sign-ins | Built (v0.2); multi-workspace attach verified against stand-ins |
 | 11 | **Job mode**: `ucnb sql` and `ucnb run notebook.ipynb` with no web server, file output, parameters, exit codes | Built (v0.3) |

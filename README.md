@@ -107,6 +107,7 @@ A single `[workspace]` block still works and is named `default`.
 | `workspaces.<name>.extensions` | Extra DuckDB extensions, e.g. `["azure"]` on Azure. |
 | `workspaces.<name>.reattach_on_refresh` | Default `true`. The extension keeps the token a catalog was attached with, so catalogs are re-attached when the token rotates. |
 | `ai.endpoint`, `ai.workspace` | Model serving endpoint (chat) used by Ask, and the workspace that serves it. |
+| `ai.provider` | Who runs Ask's model: `databricks` (the default), `openai` or `bedrock`. See "The model behind Ask". |
 | `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
 | `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
 | `network.mode`, `network.allow` | `"enforce"` limits SQL to the configured workspaces and sources plus the hosts, buckets and folders in `allow`. Default `"off"`. See "Limiting what SQL can reach". |
@@ -455,6 +456,53 @@ first use. Because of how DuckDB trusts that private
 repository, a user in write mode can still register an extension
 repository of their own; read-only requests cannot.
 
+## The model behind Ask
+
+Ask turns a question into SQL with a model you choose. Whichever it is,
+it is sent the question and the names and types of the chosen tables'
+columns, never rows, and its reply runs read-only.
+
+A Databricks model serving endpoint, through a signed-in workspace:
+
+```toml
+[ai]
+endpoint = "<serving-endpoint-name>"
+workspace = "prod"
+```
+
+Any server that speaks the OpenAI chat API: OpenAI itself, a gateway, or
+a model running on your own machine (Ollama, LM Studio, llama.cpp, vLLM).
+No workspace is needed, and a local model usually needs no key:
+
+```toml
+[ai]
+provider = "openai"
+url = "http://localhost:11434/v1"
+model = "llama3.1"
+# secret = "env:OPENAI_API_KEY"
+```
+
+Amazon Bedrock:
+
+```toml
+[ai]
+provider = "bedrock"
+region = "eu-west-1"
+model = "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+secret = "aws-sm:prod/ucnb/bedrock"
+```
+
+- The secret is looked up in the same stores as a source's. For Bedrock
+  it is the same JSON keys as an S3 source; leave it out and AWS's usual
+  places are tried (environment, profile, instance role).
+- `url` must be `https://`, or `http://` on this machine only, so a key
+  never travels in clear text. For Bedrock `url` is optional and replaces
+  AWS's own address (a VPC endpoint, say).
+- With a model on this machine nothing leaves it. With any other
+  provider, your table and column names go to that provider.
+- Tested against stand-in servers for all three. Not yet run against a
+  real OpenAI-style server, a local model or Bedrock.
+
 ## Files inside archives
 
 Put `zip://` or `tar://` in front of an archive's address and the file
@@ -519,8 +567,8 @@ Things to know:
   `allow`.** Whether Delta table reads obey the list at all is **not yet
   verified**: test on a real workspace before relying on it.
 - Ask, Genie, notebook import/export and secret lookups are made by ucnb
-  itself, not by SQL, and only ever go to the configured workspaces and
-  AWS.
+  itself, not by SQL, and only ever go to the configured workspaces, AWS
+  and, for Ask, the model server named in `[ai]`.
 - If the list cannot be switched on, ucnb stops rather than run without it.
 
 ## Python cells
