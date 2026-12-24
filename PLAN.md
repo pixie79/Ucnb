@@ -109,8 +109,8 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 14a | **Python cells, first step**: Python in a uv environment with state across cells, `ucnb.sql()` as the only data path (with `_sqldf` and `ucnb.table()` so SQL and Python cells mix both ways), consent per notebook, off by default | Built (v0.5). Job mode runs them with `ucnb run --python`. |
 | 14b | **PySpark-style code**: with `python.spark = true`, a `spark` object (SQLFrame) turns DataFrame calls and Spark SQL into DuckDB SQL run through `ucnb.sql()`; `display()` | Built (v0.5) |
 | 13a | **More sources**, all usable from the UI and the CLI with their extensions built in: PostgreSQL and Lakebase (a catalog, read-only unless write mode is on) | Built (v0.5); tested against a real PostgreSQL in CI; **not run against a real Lakebase** |
-| 13b | AWS Glue (Iceberg tables, DuckDB's `iceberg` extension) | Next |
-| 13c | Amazon Athena and Amazon Redshift (AWS's own DuckDB extensions: Athena's lists schemas and tables, Redshift's runs `redshift_query`) | After 13b |
+| 13b | AWS Glue (Iceberg tables, DuckDB's `iceberg` extension) | Built (v0.5); attach SQL unit-tested and the extensions load in the release smoke test; **not run against a real Glue catalog** |
+| 13c | Amazon Athena and Amazon Redshift (AWS's own DuckDB extensions: Athena's lists schemas and tables, Redshift's runs `redshift_query`) | Next |
 | 13d | Delta Sharing open sharing (`.share` profile), spoken by ucnb itself in Rust | After 13c |
 | 15 | DataFusion spike | Later |
 

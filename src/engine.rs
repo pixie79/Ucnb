@@ -535,7 +535,11 @@ impl Engine {
 
     /// Give DuckDB an external source's credential. Errors never contain it.
     pub fn apply_source(&self, prepared: &crate::sources::Prepared) -> Result<()> {
-        let load = self.load_sql(prepared.extension);
+        let load: String = prepared
+            .extensions
+            .iter()
+            .map(|e| self.load_sql(e))
+            .collect();
         // Held across the DuckDB update, so the two copies of a credential
         // change together and a failed update changes neither.
         let mut all = self
@@ -953,7 +957,7 @@ mod tests {
         // Load only: core_functions is part of DuckDB, and INSTALL would go to the network.
         e.enforced.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut source = crate::sources::Prepared {
-            extension: "core_functions",
+            extensions: &["core_functions"],
             sql: "CREATE TEMPORARY SECRET left_over (TYPE http, BEARER_TOKEN 'tok'); ATTACH '/no/such/dir/x.duckdb' AS gone (READ_ONLY);".into(),
             after: "DROP SECRET IF EXISTS left_over;".into(),
             sensitive: vec!["tok".into()],

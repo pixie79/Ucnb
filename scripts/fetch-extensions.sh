@@ -16,7 +16,7 @@ platform="${2:?platform, e.g. linux_amd64}"
 shift 2
 names=("$@")
 if [ "${#names[@]}" -eq 0 ]; then
-  names=(unity_catalog delta httpfs postgres_scanner)
+  names=(unity_catalog delta httpfs postgres_scanner avro iceberg)
 fi
 
 dir="$(dirname "$0")/../extensions/${version}/${platform}"

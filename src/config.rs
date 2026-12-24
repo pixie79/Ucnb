@@ -61,6 +61,14 @@ prefix = "prod_"
 # secret = "env:ORDERS_DB_PASSWORD"
 # write = true
 #
+# An AWS Glue catalog (Iceberg tables only), attached the same way:
+# FROM lake.sales.orders. The secret is the same JSON as for kind = "s3".
+# [sources.lake]
+# kind = "glue"
+# scope = "glue://123456789012"
+# region = "eu-west-1"
+# secret = "aws-sm:prod/ucnb/glue-reader"
+#
 # Lakebase is Postgres too. Its password is a token that ucnb asks the
 # workspace for, with your sign-in, and renews while it runs.
 # [sources.lake]
@@ -204,12 +212,14 @@ pub enum SourceKind {
     /// A PostgreSQL database (Lakebase included), attached (read-only unless write mode is on) as a
     /// catalog named after the source.
     Postgres,
+    /// An AWS Glue catalog of Iceberg tables, attached the same way.
+    Glue,
 }
 
 impl SourceKind {
     /// Whether this source is a database attached as a catalog, not files read by address.
     pub fn is_database(self) -> bool {
-        self == Self::Postgres
+        matches!(self, Self::Postgres | Self::Glue)
     }
 }
 
@@ -453,10 +463,11 @@ impl Config {
                 SourceKind::Http => src.scope.starts_with("https://") || loopback,
                 SourceKind::Sftp => src.scope.starts_with("sshfs://"),
                 SourceKind::Postgres => crate::sources::postgres_address(&src.scope).is_some(),
+                SourceKind::Glue => crate::sources::glue_warehouse(&src.scope).is_some(),
             };
             if !scheme_ok {
                 bail!(
-                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, or for postgres be postgres://host[:port]/database"
+                    "sources.{name}.scope must start with s3://, https:// or sshfs:// to match its kind, for postgres be postgres://host[:port]/database, or for glue be glue://<account id>[:catalog]"
                 );
             }
             if src.write && !src.kind.is_database() {
@@ -511,6 +522,9 @@ impl Config {
                 }
                 None if src.kind == SourceKind::Sftp && src.key_path.is_some() => {}
                 None => bail!("sources.{name} needs a secret (where its credential is kept)"),
+            }
+            if src.kind == SourceKind::Glue && src.region.is_none() {
+                bail!("sources.{name} needs a region, e.g. region = \"eu-west-1\"");
             }
             if matches!(src.kind, SourceKind::Sftp | SourceKind::Postgres) && src.username.is_none()
             {
@@ -723,6 +737,22 @@ mod tests {
         let c = pg("username='reader'\nsecret='env:PW'").unwrap();
         assert!(c.sources["orders_db"].kind.is_database());
         assert!(!c.sources["orders_db"].write, "read-only unless it says so");
+        let glue = |scope: &str, extra: &str| {
+            Config::parse(&format!(
+                "{ws}[sources.lake]\nkind='glue'\nscope='{scope}'\nsecret='env:K'\n{extra}"
+            ))
+        };
+        assert!(glue("glue://123456789012", "region='eu-west-1'\nwrite=true").is_ok());
+        assert!(
+            glue(
+                "glue://123456789012:s3tablescatalog/b",
+                "region='eu-west-1'"
+            )
+            .is_ok()
+        );
+        assert!(glue("glue://123456789012", "").is_err(), "needs a region");
+        assert!(glue("glue://12345", "region='eu-west-1'").is_err());
+        assert!(glue("glue://123456789012:x' OR", "region='eu-west-1'").is_err());
         let open = pg("username='reader'\nsecret='env:PW'\nwrite=true").unwrap();
         assert!(open.sources["orders_db"].write);
         assert!(
