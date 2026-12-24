@@ -11,7 +11,7 @@ architectural-significance: MEDIUM
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "0.3"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | MEDIUM |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 0.3 |
 
 ## Reference
 
@@ -78,3 +78,5 @@ Option 1, with the choices the owner made on 24 December 2026: Glue as Iceberg o
 | Version | Date | Notes |
 |---------|------|-------|
 | 0.1 | 2026-12-23 | Initial draft, written from the working implementation. |
+| 0.2 | 2026-12-23 | Sources are read-only by default and switched to writable per source (notebook) or by --write (jobs); Glue built. |
+| 0.3 | 2026-12-23 | Athena and Redshift built on AWS's own extensions. Redshift is outside read-only mode by the owner's decision, with a warning. |

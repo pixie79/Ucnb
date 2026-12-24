@@ -60,6 +60,18 @@ fn unpack(gz: &[u8], target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Put `bytes` at `target` unless they are there already. Another ucnb starting at the
+/// same moment shares this folder, so the file appears whole or not at all.
+fn publish(target: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::read(target).is_ok_and(|have| have == bytes) {
+        return Ok(());
+    }
+    let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
 /// Make the embedded extensions for this DuckDB available offline, using
 /// `root` as the extension folder. Returns their names; empty in a build
 /// that embeds none (DuckDB then downloads on demand, as usual).
@@ -118,7 +130,10 @@ pub fn install_from(
         let files = repo.join(&version).join(&platform);
         fs::create_dir_all(&files)?;
         fs::create_dir_all(repo.join(".well-known"))?;
-        fs::write(repo.join(".well-known/duckdb-extension-repo.json"), keys)?;
+        publish(
+            &repo.join(".well-known/duckdb-extension-repo.json"),
+            keys.as_bytes(),
+        )?;
         let mut batch = format!(
             "SET allow_extension_repositories = 'allowed'; \
              CREATE OR REPLACE EXTENSION REPOSITORY {AWS_REPOSITORY} WITH PREFIX {};",
@@ -128,7 +143,7 @@ pub fn install_from(
             )
         );
         for e in &theirs {
-            fs::write(files.join(format!("{}.duckdb_extension.gz", e.name)), e.gz)?;
+            publish(&files.join(format!("{}.duckdb_extension.gz", e.name)), e.gz)?;
             batch.push_str(&format!(" INSTALL {} FROM {AWS_REPOSITORY};", e.name));
         }
         // shortcut: the setting stays 'allowed', because DuckDB stops trusting this repository's
