@@ -139,6 +139,17 @@ fn a_postgres_database_is_read_as_a_catalog_and_cannot_be_written() {
         "written without write = true: {}",
         text(&refused.stdout)
     );
+    // Nor does write mode let SQL go round a source that is not switched on.
+    for sneaky in [
+        "ATTACH '' AS w (TYPE postgres, SECRET src_orders_db); DELETE FROM w.public.orders",
+        "ATTACH '' AS w (TYPE postgres); DELETE FROM w.public.orders",
+        "CALL postgres_execute('orders_db', 'DELETE FROM orders')",
+        "CREATE MACRO gone() AS TABLE SELECT * FROM postgres_query('orders_db', 'DELETE FROM orders RETURNING id'); SELECT * FROM gone()",
+    ] {
+        let out = ucnb(&password, &["sql", sneaky]);
+        assert!(!out.status.success(), "{sneaky}: {}", text(&out.stdout));
+    }
+    count("| 3 ");
     std::fs::write(&config, format!("{open}{source}write = true\n")).unwrap();
     let wrote = ucnb(&password, &["sql", insert]);
     assert!(wrote.status.success(), "{}", text(&wrote.stderr));

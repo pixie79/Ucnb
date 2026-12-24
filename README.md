@@ -256,11 +256,14 @@ SELECT sport, sum(stake) FROM orders_db.public.orders GROUP BY sport
   separately: it is writable only if the source says `write = true` and
   the config has `read_only = false`. For `ucnb sql` and `ucnb run`,
   `--write` is the one switch and makes every database writable.
-- While read-only, the connection tells PostgreSQL to refuse writes, and
-  ucnb refuses the SQL that could get round the catalog (`postgres_query`,
-  `postgres_execute`, an `ATTACH` of your own). Writable, the catalog
-  takes INSERT, UPDATE, DELETE and CREATE TABLE as far as the database
-  role allows; a role that can only read keeps it read-only regardless.
+- While read-only, the connection tells PostgreSQL to refuse writes.
+  Writable, the catalog takes INSERT, UPDATE, DELETE and CREATE TABLE as
+  far as the database role allows; a role that can only read keeps it
+  read-only regardless.
+- In every mode ucnb refuses the SQL that would go round the catalog:
+  `postgres_query`, `postgres_execute` and an `ATTACH` of your own to
+  PostgreSQL. Read-only requests (Build and Ask cells, `ucnb.sql()`)
+  also cannot call `query()` or `query_table()`, which run SQL from text.
 - The password comes from the same places as other secrets and is held
   in a DuckDB secret, not in the attach text.
 - Queries with filters are pushed to PostgreSQL where DuckDB can; big
