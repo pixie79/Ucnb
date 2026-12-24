@@ -94,18 +94,17 @@ jobs:
       - name: A catalog and a store to read
         run: |
           docker network create lake
-          docker run -d --name store --network lake -p 9000:9000 \
-            -e MINIO_ROOT_USER=ucnbtest -e MINIO_ROOT_PASSWORD=not-a-secret \
-            quay.io/minio/minio server /data
+          # An S3 stand-in that takes any keys and starts with the bucket made.
+          docker run -d --name store --network lake -p 9000:9090 \
+            -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=warehouse -e initialBuckets=warehouse \
+            adobe/s3mock
           docker run -d --name catalog --network lake -p 8181:8181 \
             -e AWS_ACCESS_KEY_ID=ucnbtest -e AWS_SECRET_ACCESS_KEY=not-a-secret -e AWS_REGION=us-east-1 \
             -e CATALOG_WAREHOUSE=s3://warehouse/ \
             -e CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO \
-            -e CATALOG_S3_ENDPOINT=http://store:9000 -e CATALOG_S3_PATH__STYLE__ACCESS=true \
+            -e CATALOG_S3_ENDPOINT=http://store:9090 -e CATALOG_S3_PATH__STYLE__ACCESS=true \
             apache/iceberg-rest-fixture
-          for i in $(seq 1 30); do curl -fs http://localhost:9000/minio/health/ready && break; sleep 2; done
-          docker run --rm --network lake --entrypoint sh quay.io/minio/mc -c \
-            "mc alias set s http://store:9000 ucnbtest not-a-secret && mc mb s/warehouse"
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://localhost:9000/warehouse && break; sleep 2; done
           for i in $(seq 1 30); do curl -fs http://localhost:8181/v1/config && break; sleep 2; done
       - run: cargo test --locked --features bundled --test iceberg -- --nocapture
         env:
@@ -114,7 +113,9 @@ jobs:
           UCNB_TEST_ICEBERG_KEYS: '{"access_key_id": "ucnbtest", "secret_access_key": "not-a-secret"}'
       - name: What the catalog said, if that failed
         if: failure()
-        run: docker logs catalog 2>&1 | tail -60
+        run: |
+          docker logs catalog 2>&1 | tail -60
+          docker logs store 2>&1 | tail -30
 
   # Dependency rules: see AGENTS.md "Dependencies" and ADR-0014.
   supply-chain:
