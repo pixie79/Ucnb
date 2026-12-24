@@ -68,6 +68,7 @@ jobs:
           grep -q "42" out.txt
           grep -q "3.5" out.txt
           # Loaded from the binary: this must work with no download.
+          "$bin" --local sql "SELECT repository_name, prefix, key_fingerprints FROM duckdb_extension_repositories() WHERE repository_name LIKE 'ucnb%'" || true
           "$bin" --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD postgres_scanner; LOAD avro; LOAD iceberg; LOAD athena FROM ucnb_aws; LOAD redshift FROM ucnb_aws; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'postgres_scanner', 'avro', 'iceberg', 'athena', 'redshift')" | tee ext.txt
           grep -q "| 8 " ext.txt
       - name: Package

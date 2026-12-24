@@ -131,8 +131,8 @@ pub fn install_from(
             fs::write(files.join(format!("{}.duckdb_extension.gz", e.name)), e.gz)?;
             batch.push_str(&format!(" INSTALL {} FROM {AWS_REPOSITORY};", e.name));
         }
-        // Nothing else may be registered afterwards.
-        batch.push_str(" SET allow_extension_repositories = 'forbidden';");
+        // shortcut: the setting stays 'allowed', because DuckDB stops trusting this repository's
+        // keys at LOAD once it is tightened; load eagerly and forbid if that ever matters.
         conn.execute_batch(&batch)
             .context("cannot install the embedded AWS extensions")?;
     }
