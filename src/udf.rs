@@ -32,17 +32,17 @@ pub fn odds_to_decimal(text: &str) -> Option<f64> {
     let s = text.trim();
     let decimal = if let Some((num, den)) = s.split_once('/') {
         let (num, den): (f64, f64) = (num.trim().parse().ok()?, den.trim().parse().ok()?);
-        (num >= 0.0 && den > 0.0).then(|| num / den + 1.0)?
+        (num >= 0.0 && den > 0.0).then_some(num / den + 1.0)?
     } else if matches!(s.to_ascii_lowercase().as_str(), "evens" | "even" | "evs") {
         2.0
     } else if let Some(stake) = s.strip_prefix('-') {
         // American favourite: stake this much to win 100.
         let stake: f64 = stake.parse().ok()?;
-        (stake >= 100.0).then(|| 100.0 / stake + 1.0)?
+        (stake >= 100.0).then_some(100.0 / stake + 1.0)?
     } else if let Some(win) = s.strip_prefix('+') {
         // American outsider: win this much for a stake of 100.
         let win: f64 = win.parse().ok()?;
-        (win >= 100.0).then(|| win / 100.0 + 1.0)?
+        (win >= 100.0).then_some(win / 100.0 + 1.0)?
     } else {
         s.parse().ok()?
     };

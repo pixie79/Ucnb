@@ -10,6 +10,7 @@ pub mod ipynb;
 pub mod job;
 pub mod python;
 pub mod server;
+pub mod sharing;
 pub mod sources;
 pub mod sql;
 pub mod udf;

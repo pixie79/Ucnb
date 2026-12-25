@@ -65,6 +65,9 @@ pub struct Src {
     error: Mutex<Option<String>>,
     /// When its credential was last put in place, for ones that run out.
     connected: Mutex<Option<std::time::Instant>>,
+    /// One connection of a source at a time: the notebook's reconnect and the refresher
+    /// must not both work from the same picture of what is there.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 pub struct App {
@@ -151,6 +154,7 @@ impl App {
                     cfg: src.clone(),
                     ready: AtomicBool::new(false),
                     error: Mutex::new(None),
+                    connecting: tokio::sync::Mutex::new(()),
                     connected: Mutex::new(None),
                 };
                 (name.clone(), state)
@@ -174,6 +178,7 @@ impl App {
             .sources
             .get(name)
             .with_context(|| format!("no source named {name:?}"))?;
+        let _one_at_a_time = src.connecting.lock().await;
         let outcome = async {
             let secret = match &src.cfg.secret {
                 Some(text) => {
@@ -182,12 +187,20 @@ impl App {
                 }
                 None => None,
             };
-            let prepared = sources::prepare(
-                name,
-                &src.cfg,
-                secret.as_deref(),
-                !self.cfg.server.read_only && src.cfg.write,
-            )?;
+            let prepared = if src.cfg.kind == crate::config::SourceKind::DeltaSharing {
+                // Views of tables no longer shared are dropped on a refresh.
+                let (engine, catalog) = (Arc::clone(&self.engine), name.to_owned());
+                let existing =
+                    tokio::task::spawn_blocking(move || engine.views_in(&catalog)).await??;
+                crate::sharing::prepare(name, &src.cfg, secret.as_deref(), &existing).await?
+            } else {
+                sources::prepare(
+                    name,
+                    &src.cfg,
+                    secret.as_deref(),
+                    !self.cfg.server.read_only && src.cfg.write,
+                )?
+            };
             let engine = Arc::clone(&self.engine);
             tokio::task::spawn_blocking(move || engine.apply_source(&prepared)).await?
         }
@@ -280,14 +293,15 @@ impl App {
                         }
                     }
                 }
-                // A Lakebase password lasts an hour: put a new one in place well before.
+                // A Lakebase password and a share's file addresses last about an hour: put
+                // new ones in place well before.
                 for (name, src) in &app.sources {
                     let connected = src.connected.lock().ok().and_then(|at| *at);
                     let now = std::time::Instant::now();
-                    if sources::renewal_due(src.cfg.secret.as_deref(), connected, now) {
+                    if sources::renewal_due(&src.cfg, connected, now) {
                         match app.connect_source(name).await {
-                            Ok(()) => tracing::info!("source {name}: password renewed"),
-                            Err(e) => tracing::warn!("source {name}: password not renewed: {e:#}"),
+                            Ok(()) => tracing::info!("source {name}: renewed"),
+                            Err(e) => tracing::warn!("source {name}: not renewed: {e:#}"),
                         }
                     }
                 }

@@ -11,7 +11,7 @@ architectural-significance: MEDIUM
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.3"
+version: "0.4"
 last-modified: 2026-12-23
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | For Review |
 | **Architectural Significance** | MEDIUM |
 | **Domain** | ucnb |
-| **Document version** | 0.3 |
+| **Document version** | 0.4 |
 
 ## Reference
 
@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless switched to writable (per source in the notebook, one `--write` switch for CLI jobs), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built so far: PostgreSQL, Lakebase, Glue, Athena and Redshift (the AWS ones **not run against real services**; their keys are not tied to one bucket). Redshift is the exception to read-only: the owner chose on 24 December 2026 to let `redshift_query` run in every mode and rely on Redshift permissions, with a warning in the docs, the log and the notebook. The per-source write switch guards against accidents, not against the user, who holds the credentials anyway; read-only requests (generated SQL) are the boundary ucnb enforces.
+PostgreSQL, Lakebase, AWS Glue, Amazon Athena, Amazon Redshift and Delta Sharing become source kinds beside files. A database is attached as a catalog named after the source, read-only unless switched to writable (per source in the notebook, one `--write` switch for CLI jobs), with its credential from the same secret stores; every extension needed is built into the binary; the same config serves the notebook UI and the CLI. Built: PostgreSQL, Lakebase, Glue, Athena, Redshift, Iceberg REST catalogs and Delta Sharing (the last as views over the files the sharing server names, refreshed before their addresses run out). Of these, PostgreSQL and Iceberg REST are tested in CI against real servers. Details of the first five: PostgreSQL, Lakebase, Glue, Athena and Redshift (the AWS ones **not run against real services**; their keys are not tied to one bucket). Redshift is the exception to read-only: the owner chose on 24 December 2026 to let `redshift_query` run in every mode and rely on Redshift permissions, with a warning in the docs, the log and the notebook. The per-source write switch guards against accidents, not against the user, who holds the credentials anyway; read-only requests (generated SQL) are the boundary ucnb enforces.
 
 ## Context
 
@@ -80,3 +80,4 @@ Option 1, with the choices the owner made on 24 December 2026: Glue as Iceberg o
 | 0.1 | 2026-12-23 | Initial draft, written from the working implementation. |
 | 0.2 | 2026-12-23 | Sources are read-only by default and switched to writable per source (notebook) or by --write (jobs); Glue built. |
 | 0.3 | 2026-12-23 | Athena and Redshift built on AWS's own extensions. Redshift is outside read-only mode by the owner's decision, with a warning. |
+| 0.4 | 2026-12-23 | Open sharing built both ways, by the owner's choice: Iceberg REST catalogs, and a Delta Sharing client in Rust. |

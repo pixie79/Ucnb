@@ -111,7 +111,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 13a | **More sources**, all usable from the UI and the CLI with their extensions built in: PostgreSQL and Lakebase (a catalog, read-only unless write mode is on) | Built (v0.5); tested against a real PostgreSQL in CI; **not run against a real Lakebase** |
 | 13b | AWS Glue (Iceberg tables, DuckDB's `iceberg` extension) | Built (v0.5); attach SQL unit-tested and the extensions load in the release smoke test; **not run against a real Glue catalog** |
 | 13c | Amazon Athena and Amazon Redshift (AWS's own DuckDB extensions, embedded with AWS's signing keys: Athena is a catalog; Redshift runs `redshift_query`, outside read-only mode, with a warning) | Built (v0.5); attach SQL unit-tested; the release smoke test loads both; **not run against real Athena or Redshift** |
-| 13d | Delta Sharing open sharing (`.share` profile), spoken by ucnb itself in Rust | After 13c |
+| 13d | Open sharing two ways: any Iceberg REST catalog (a Databricks share read as Iceberg, Polaris, ...) through DuckDB's `iceberg` extension, and Delta Sharing spoken by ucnb itself in Rust | Built (v0.5); Iceberg REST tested in CI against a real catalog and store, Delta Sharing against a stand-in server; **neither run against a Databricks share** |
 | 15 | DataFusion spike | Later |
 
 Decided against (23 December 2026): an operating-system sandbox for Python cells. Python stays opt-in, consent-gated and never combined with the network allowlist.

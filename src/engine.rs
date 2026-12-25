@@ -584,6 +584,19 @@ impl Engine {
         Ok(())
     }
 
+    /// The views in an attached catalog, as (schema, view).
+    pub fn views_in(&self, catalog: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.list(
+            "SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = ? AND NOT internal",
+            &[catalog],
+            2,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|mut r| (r.remove(0), r.remove(0)))
+            .collect())
+    }
+
     fn list(&self, query: &str, params: &[&str], width: usize) -> Result<Vec<Vec<String>>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(query)?;
