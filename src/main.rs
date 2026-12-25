@@ -75,6 +75,19 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Ask the [ai] model a question about some tables; print its SQL and the rows
+    Ask {
+        question: String,
+        /// A table the question is about, as catalog.schema.table (repeat for more)
+        #[arg(short, long = "table", required = true)]
+        tables: Vec<String>,
+        /// Print the SQL and stop, without running it
+        #[arg(long)]
+        sql_only: bool,
+        /// Write the whole result to a .csv, .parquet or .json file
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Run a notebook's SQL cells in order
     Run {
         notebook: PathBuf,
@@ -277,6 +290,40 @@ async fn main() -> Result<()> {
         if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
             return ask_genie(&app, &name, &g, question, out.clone()).await;
         }
+        if let Command::Ask {
+            question,
+            tables,
+            sql_only,
+            out,
+        } = &command
+        {
+            let tables = tables
+                .iter()
+                .map(|t| {
+                    ucnb::sql::TableRef::parse(t)
+                        .with_context(|| format!("--table {t:?} must be catalog.schema.table"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let sql = app.ask_sql(question, tables).await?;
+            if *sql_only {
+                println!("{sql}");
+                return Ok(());
+            }
+            // On stderr, so the rows can be piped.
+            eprintln!("The model wrote:\n{sql}\n");
+            let (job, out) = (Arc::clone(&app), out.clone());
+            // Whatever the model wrote runs read-only, --write or not.
+            return tokio::task::spawn_blocking(move || {
+                job::run_sql(
+                    &job.engine,
+                    &sql,
+                    true,
+                    out.as_deref(),
+                    &mut std::io::stdout().lock(),
+                )
+            })
+            .await?;
+        }
         let python = python_listener.is_some();
         if let Some(l) = python_listener {
             let router = server::python_router(Arc::clone(&app));
@@ -418,7 +465,7 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
-        Command::Genie { .. } => unreachable!("handled before run_job"),
+        Command::Genie { .. } | Command::Ask { .. } => unreachable!("handled before run_job"),
         Command::Run {
             notebook,
             out_dir,

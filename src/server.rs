@@ -1001,50 +1001,63 @@ struct AskBody {
 }
 
 async fn ask(State(app): S, Json(b): Json<AskBody>) -> Api {
-    let ai = app.cfg.ai.as_ref().context("no [ai] model in the config")?;
-    if b.prompt.trim().is_empty() {
-        return Err(anyhow!("type a question first").into());
-    }
-    if b.tables.is_empty() || b.tables.len() > MAX_ASK_TABLES {
-        return Err(anyhow!("choose between 1 and {MAX_ASK_TABLES} tables to ask about").into());
-    }
-    let engine = Arc::clone(&app.engine);
-    let schema = tokio::task::spawn_blocking(move || -> Result<String> {
-        let mut out = String::new();
-        for t in &b.tables {
-            let cols = engine.columns(t)?;
-            if cols.is_empty() {
-                bail!("table {} was not found", t.sql());
-            }
-            let cols: Vec<_> = cols
-                .iter()
-                .map(|c| format!("{} {}", sql::quote_ident(&c[0]), c[1]))
-                .collect();
-            out.push_str(&format!("{} ({})\n", t.sql(), cols.join(", ")));
-        }
-        Ok(out)
-    })
-    .await??;
-    let sql = match ai.provider {
-        crate::config::Provider::Databricks => {
-            let (_, ws) = app
-                .workspace(ai.workspace.as_deref())
-                .context("Ask needs a workspace")?;
-            let endpoint = ai.endpoint.as_deref().context("ai.endpoint")?;
-            dbx::ask(&ws.auth.api()?, endpoint, b.prompt.trim(), &schema).await?
-        }
-        _ => {
-            let secret = match &ai.secret {
-                Some(text) => {
-                    let api = |w: &str| app.workspace(Some(w))?.1.auth.api();
-                    Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
-                }
-                None => None,
-            };
-            crate::ai::ask(ai, secret.as_deref(), b.prompt.trim(), &schema).await?
-        }
-    };
+    let sql = app.ask_sql(&b.prompt, b.tables).await?;
     Ok(Json(json!({"sql": sql})))
+}
+
+impl App {
+    /// Ask the configured model for SQL that answers `prompt` from `tables`. The model is
+    /// sent the question and the tables' column names and types, never rows.
+    pub async fn ask_sql(&self, prompt: &str, tables: Vec<TableRef>) -> Result<String> {
+        let ai = self
+            .cfg
+            .ai
+            .as_ref()
+            .context("no [ai] model in the config")?;
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            bail!("type a question first");
+        }
+        if tables.is_empty() || tables.len() > MAX_ASK_TABLES {
+            bail!("choose between 1 and {MAX_ASK_TABLES} tables to ask about");
+        }
+        let engine = Arc::clone(&self.engine);
+        let schema = tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut out = String::new();
+            for t in &tables {
+                let cols = engine.columns(t)?;
+                if cols.is_empty() {
+                    bail!("table {} was not found", t.sql());
+                }
+                let cols: Vec<_> = cols
+                    .iter()
+                    .map(|c| format!("{} {}", sql::quote_ident(&c[0]), c[1]))
+                    .collect();
+                out.push_str(&format!("{} ({})\n", t.sql(), cols.join(", ")));
+            }
+            Ok(out)
+        })
+        .await??;
+        match ai.provider {
+            crate::config::Provider::Databricks => {
+                let (_, ws) = self
+                    .workspace(ai.workspace.as_deref())
+                    .context("Ask needs a workspace")?;
+                let endpoint = ai.endpoint.as_deref().context("ai.endpoint")?;
+                dbx::ask(&ws.auth.api()?, endpoint, prompt, &schema).await
+            }
+            _ => {
+                let secret = match &ai.secret {
+                    Some(text) => {
+                        let api = |w: &str| self.workspace(Some(w))?.1.auth.api();
+                        Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
+                    }
+                    None => None,
+                };
+                crate::ai::ask(ai, secret.as_deref(), prompt, &schema).await
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

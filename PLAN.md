@@ -93,6 +93,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 6 | UI: cells, SQL editor, results grid, Vega-Lite chart builder | Built |
 | 7 | Build mode (drag and drop to SQL) | Built |
 | 8 | Ask mode (prompt to SQL) | Built, tested against a mock |
+| 8b | `ucnb ask "<question>" --table <catalog.schema.table>`: Ask from the command line | Built (v0.5), tested through the binary against a stand-in model |
 | 8a | A choice of model for Ask: Databricks serving, any OpenAI-style server (a model on this machine included), or Amazon Bedrock | Built (v0.5), tested against stand-in servers; **not run against a real one** |
 | 9 | Release: static (`bundled`) builds for Linux (x86-64, arm64), macOS (arm64) and Windows (x86-64), published from a tag; tests on all three systems | Built (v0.5). **Not done**: code signing |
 | 10 | Arrow IPC to the browser, query cancel, several workspaces with separate sign-ins | Built (v0.2); multi-workspace attach verified against stand-ins |

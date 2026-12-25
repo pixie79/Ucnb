@@ -160,6 +160,40 @@ pub struct TableRef {
 }
 
 impl TableRef {
+    /// `catalog.schema.table` as typed on a command line. Each part may be in double
+    /// quotes, which is how a name with a dot in it is given.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = Vec::new();
+        let mut rest = text.trim();
+        loop {
+            let (part, after) = match rest.strip_prefix('"') {
+                Some(quoted) => {
+                    let end = quoted.find('"')?;
+                    (&quoted[..end], &quoted[end + 1..])
+                }
+                None => {
+                    let end = rest.find('.').unwrap_or(rest.len());
+                    (&rest[..end], &rest[end..])
+                }
+            };
+            if part.is_empty() {
+                return None;
+            }
+            parts.push(part.to_owned());
+            match after.strip_prefix('.') {
+                Some(more) => rest = more,
+                None if after.is_empty() => break,
+                None => return None,
+            }
+        }
+        let [catalog, schema, table] = <[String; 3]>::try_from(parts).ok()?;
+        Some(Self {
+            catalog,
+            schema,
+            table,
+        })
+    }
+
     pub fn sql(&self) -> String {
         format!(
             "{}.{}.{}",
@@ -310,6 +344,29 @@ pub fn build_sql(spec: &BuildSpec) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_table_typed_on_the_command_line() {
+        let t = TableRef::parse("main.sales.orders").unwrap();
+        assert_eq!(
+            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+            ("main", "sales", "orders")
+        );
+        let t = TableRef::parse(" \"my.cat\".sales.\"o rders\" ").unwrap();
+        assert_eq!(t.sql(), "\"my.cat\".\"sales\".\"o rders\"");
+        for bad in [
+            "orders",
+            "sales.orders",
+            "a.b.c.d",
+            "a..c",
+            "a.b.",
+            "\"a.b.c",
+            "a.\"b\"x.c",
+            "",
+        ] {
+            assert!(TableRef::parse(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn genie_table_names_are_confined() {
