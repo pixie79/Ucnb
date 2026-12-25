@@ -632,10 +632,12 @@ impl Engine {
         )
     }
 
+    /// Names match in any case, as they do in DuckDB's own SQL.
     pub fn columns(&self, t: &sql::TableRef) -> Result<Vec<Vec<String>>> {
         self.list(
             "SELECT column_name, data_type FROM information_schema.columns \
-             WHERE table_catalog = ? AND table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+             WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) \
+             AND lower(table_name) = lower(?) ORDER BY ordinal_position",
             &[&t.catalog, &t.schema, &t.table],
             2,
         )

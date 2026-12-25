@@ -162,7 +162,8 @@ async fn ask_prints_the_models_sql_and_runs_it_read_only() {
     );
 
     // --sql-only prints the SQL and runs nothing.
-    let out = ask(&["ask", "x", "-t", "partner.sales.orders", "--sql-only"])
+    // A table name is found in any case, as DuckDB finds it.
+    let out = ask(&["ask", "x", "-t", "PARTNER.sales.Orders", "--sql-only"])
         .await
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
