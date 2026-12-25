@@ -314,18 +314,18 @@ pub async fn fetch(
 /// S3 keys as stored in a secret. Both the snake_case and the AWS
 /// credential-file spellings are accepted.
 #[derive(Deserialize)]
-struct S3Keys {
+pub struct S3Keys {
     #[serde(alias = "AccessKeyId", alias = "aws_access_key_id")]
-    access_key_id: String,
+    pub access_key_id: String,
     #[serde(alias = "SecretAccessKey", alias = "aws_secret_access_key")]
-    secret_access_key: String,
+    pub secret_access_key: String,
     #[serde(
         default,
         alias = "SessionToken",
         alias = "Token",
         alias = "aws_session_token"
     )]
-    session_token: Option<String>,
+    pub session_token: Option<String>,
 }
 
 pub struct Prepared {

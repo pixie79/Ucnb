@@ -44,22 +44,10 @@ pub async fn import_notebook(
     Ok(())
 }
 
-const SYSTEM: &str = "You write DuckDB SQL for a business user. Reply with one SELECT \
-statement and nothing else. Use only the tables and columns listed, with fully qualified, \
-double-quoted names exactly as given. Never modify data. If the question cannot be \
-answered from these tables, reply with a SQL comment explaining why.";
-
 /// Ask a serving endpoint for SQL. Only table and column names and types
 /// are sent, never rows.
 pub async fn ask(api: &ApiClient, endpoint: &str, prompt: &str, schema: &str) -> Result<String> {
-    let body = json!({
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": format!("Tables:\n{schema}\n\nQuestion: {prompt}")}
-        ],
-        "max_tokens": 1024,
-        "temperature": 0.0
-    });
+    let body = crate::ai::chat_body(None, prompt, schema);
     let res: Value = api
         .json(
             Method::POST,
@@ -67,30 +55,7 @@ pub async fn ask(api: &ApiClient, endpoint: &str, prompt: &str, schema: &str) ->
             &body,
         )
         .await?;
-    let content = &res["choices"][0]["message"]["content"];
-    let text = match content {
-        Value::String(s) => s.clone(),
-        // Some models reply with a list of typed parts.
-        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
-        _ => bail!("the model returned no text"),
-    };
-    Ok(extract_sql(&text))
-}
-
-/// The SQL inside the first code fence, or the whole reply.
-pub fn extract_sql(reply: &str) -> String {
-    let body = match reply.split_once("```") {
-        Some((_, rest)) => {
-            let inner = rest.split_once("```").map_or(rest, |(inner, _)| inner);
-            // Drop a language tag such as `sql` on the fence line.
-            match inner.split_once('\n') {
-                Some((tag, sql)) if tag.trim().chars().all(char::is_alphanumeric) => sql,
-                _ => inner,
-            }
-        }
-        None => reply,
-    };
-    body.trim().trim_end_matches(';').trim().to_owned()
+    Ok(crate::ai::extract_sql(&crate::ai::chat_text(&res)?))
 }
 
 // ---- Genie ----------------------------------------------------------------
@@ -451,14 +416,14 @@ mod tests {
 
     #[test]
     fn extracts_sql_from_model_replies() {
-        assert_eq!(extract_sql("SELECT 1;"), "SELECT 1");
+        assert_eq!(crate::ai::extract_sql("SELECT 1;"), "SELECT 1");
         assert_eq!(
-            extract_sql("Here you go:\n```sql\nSELECT a\nFROM t;\n```\nEnjoy"),
+            crate::ai::extract_sql("Here you go:\n```sql\nSELECT a\nFROM t;\n```\nEnjoy"),
             "SELECT a\nFROM t"
         );
-        assert_eq!(extract_sql("```\nSELECT 2\n```"), "SELECT 2");
-        assert_eq!(extract_sql("```SELECT 3```"), "SELECT 3");
-        assert_eq!(extract_sql("```sql\nSELECT 4"), "SELECT 4");
+        assert_eq!(crate::ai::extract_sql("```\nSELECT 2\n```"), "SELECT 2");
+        assert_eq!(crate::ai::extract_sql("```SELECT 3```"), "SELECT 3");
+        assert_eq!(crate::ai::extract_sql("```sql\nSELECT 4"), "SELECT 4");
     }
 
     #[test]

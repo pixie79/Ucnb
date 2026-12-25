@@ -33,9 +33,25 @@ prefix = "prod_"
 # this one's `main` is then queried as `uat_main`.
 # prefix = "uat_"
 
+# The model behind Ask. It is sent the question and column names and types, never rows.
+# A Databricks serving endpoint:
 # [ai]
 # endpoint = "<serving-endpoint-name>"
 # workspace = "prod"
+# Or any server that speaks the OpenAI chat API, a model on this machine included
+# (leave the secret out if it wants no key):
+# [ai]
+# provider = "openai"
+# url = "http://localhost:11434/v1"
+# model = "llama3.1"
+# secret = "env:OPENAI_API_KEY"
+# Or Amazon Bedrock (the secret is the same JSON keys as an S3 source; without one,
+# AWS's usual places are tried):
+# [ai]
+# provider = "bedrock"
+# region = "eu-west-1"
+# model = "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+# secret = "aws-sm:prod/ucnb/bedrock"
 
 # Data outside Unity Catalog. The credential is looked up when ucnb starts;
 # only where to find it goes here. Then read it in SQL by its address,
@@ -372,13 +388,45 @@ impl Workspace {
     }
 }
 
+/// Who runs the model that Ask sends questions to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    /// A Databricks model serving endpoint, through a signed-in workspace.
+    #[default]
+    Databricks,
+    /// Any server that speaks the OpenAI chat API: OpenAI, a gateway, or a model running
+    /// on this machine (Ollama, LM Studio, llama.cpp, vLLM).
+    Openai,
+    /// Amazon Bedrock.
+    Bedrock,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ai {
-    pub endpoint: String,
-    /// Which workspace serves the model. Optional when there is only one.
+    #[serde(default)]
+    pub provider: Provider,
+    /// Databricks: the serving endpoint's name.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Databricks: which workspace serves the model. Optional when there is only one.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// OpenAI-style: the API's base address, e.g. `http://localhost:11434/v1`.
+    /// Bedrock: an address to use in place of AWS's own for the region (optional).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// OpenAI-style and Bedrock: the model to ask.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Bedrock: the AWS region.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Where the credential is kept, as for a source. OpenAI-style: an API key (none for
+    /// most models on this machine). Bedrock: AWS keys as JSON (none: AWS's usual places).
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 fn is_name(s: &str) -> bool {
@@ -655,18 +703,95 @@ impl Config {
             }
         }
         if let Some(ai) = &mut cfg.ai {
-            if !is_name(&ai.endpoint) {
-                bail!("ai.endpoint must be a serving endpoint name");
+            let model_ok = |extra: &str| {
+                ai.model.as_deref().is_some_and(|m| {
+                    !m.is_empty()
+                        && m.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+                })
+            };
+            let unused = |fields: &[(&str, bool)]| -> Result<()> {
+                match fields.iter().find(|(_, set)| *set) {
+                    Some((field, _)) => {
+                        bail!("ai.{field} does not apply to this ai.provider")
+                    }
+                    None => Ok(()),
+                }
+            };
+            if let Some(secret) = &ai.secret {
+                let parsed = crate::sources::SecretRef::parse(secret)?;
+                if matches!(parsed, crate::sources::SecretRef::Lakebase { .. }) {
+                    bail!("ai.secret cannot be a lakebase: secret");
+                }
+                if let crate::sources::SecretRef::Databricks { workspace, .. } = &parsed
+                    && !cfg.workspaces.contains_key(workspace)
+                {
+                    bail!("ai.secret names workspace {workspace:?}, which is not configured");
+                }
             }
-            match (&ai.workspace, cfg.workspaces.len()) {
-                (Some(w), _) if !cfg.workspaces.contains_key(w) => {
-                    bail!("ai.workspace {w:?} is not one of the configured workspaces")
+            match ai.provider {
+                Provider::Databricks => {
+                    if !ai.endpoint.as_deref().is_some_and(is_name) {
+                        bail!("ai.endpoint must be a serving endpoint name");
+                    }
+                    unused(&[
+                        ("url", ai.url.is_some()),
+                        ("model", ai.model.is_some()),
+                        ("region", ai.region.is_some()),
+                        ("secret", ai.secret.is_some()),
+                    ])?;
                 }
-                (None, 1) => ai.workspace = cfg.workspaces.keys().next().cloned(),
-                (None, n) if n > 1 => {
-                    bail!("set ai.workspace to the workspace that serves the model")
+                Provider::Openai => {
+                    // A key must not travel in clear text, except to a model on this machine.
+                    let url = ai.url.as_deref().unwrap_or_default();
+                    if !(url.starts_with("https://") || is_loopback_http(url)) {
+                        bail!(
+                            "ai.url must be the API's https:// address, or http:// on this machine (localhost or 127.0.0.1)"
+                        );
+                    }
+                    if !model_ok("._-:/") {
+                        bail!("ai.model must name the model to ask");
+                    }
+                    unused(&[
+                        ("endpoint", ai.endpoint.is_some()),
+                        ("workspace", ai.workspace.is_some()),
+                        ("region", ai.region.is_some()),
+                    ])?;
                 }
-                _ => {}
+                Provider::Bedrock => {
+                    let region_ok = ai.region.as_deref().is_some_and(|r| {
+                        !r.is_empty()
+                            && r.chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    });
+                    if !region_ok {
+                        bail!("ai.region must be the AWS region, e.g. \"eu-west-1\"");
+                    }
+                    if !model_ok("._-:/") {
+                        bail!("ai.model must be a Bedrock model id or inference profile");
+                    }
+                    if let Some(url) = &ai.url
+                        && !(url.starts_with("https://") || is_loopback_http(url))
+                    {
+                        bail!("ai.url must be an https:// address");
+                    }
+                    unused(&[
+                        ("endpoint", ai.endpoint.is_some()),
+                        ("workspace", ai.workspace.is_some()),
+                    ])?;
+                }
+            }
+            if ai.provider == Provider::Databricks {
+                match (&ai.workspace, cfg.workspaces.len()) {
+                    (Some(w), _) if !cfg.workspaces.contains_key(w) => {
+                        bail!("ai.workspace {w:?} is not one of the configured workspaces")
+                    }
+                    (None, 1) => ai.workspace = cfg.workspaces.keys().next().cloned(),
+                    (None, n) if n > 1 => {
+                        bail!("set ai.workspace to the workspace that serves the model")
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(cfg)
@@ -741,6 +866,45 @@ mod tests {
         assert_eq!(c.workspaces["prod"].alias("sales"), "sales");
         // With two workspaces the model's home must be named.
         assert!(Config::parse(&format!("{TWO}prefix='uat_'\n[ai]\nendpoint='m'")).is_err());
+        // Other providers need no workspace at all.
+        let ai = |body: &str| Config::parse(&format!("[ai]\n{body}"));
+        let local =
+            ai("provider='openai'\nurl='http://localhost:11434/v1'\nmodel='llama3.1'").unwrap();
+        assert_eq!(local.ai.as_ref().unwrap().provider, Provider::Openai);
+        assert!(
+            ai("provider='openai'\nurl='https://api.x.test/v1'\nmodel='gpt-x'\nsecret='env:K'")
+                .is_ok()
+        );
+        assert!(
+            ai("provider='openai'\nurl='http://api.x.test/v1'\nmodel='m'").is_err(),
+            "a key in clear text"
+        );
+        assert!(
+            ai("provider='openai'\nurl='https://api.x.test/v1'").is_err(),
+            "needs a model"
+        );
+        assert!(
+            ai("provider='openai'\nurl='https://api.x.test/v1'\nmodel='m'\nendpoint='e'").is_err()
+        );
+        assert!(
+            ai("provider='bedrock'\nregion='eu-west-1'\nmodel='eu.anthropic.claude-x-v1:0'")
+                .is_ok()
+        );
+        assert!(
+            ai("provider='bedrock'\nmodel='m'").is_err(),
+            "needs a region"
+        );
+        assert!(
+            ai("provider='bedrock'\nregion='eu-west-1'\nmodel='m'\nsecret='lakebase:w/e'").is_err()
+        );
+        assert!(
+            ai("provider='bedrock'\nregion='eu-west-1'\nmodel='m'\nsecret='databricks:nope/s/k'")
+                .is_err()
+        );
+        assert!(
+            ai("endpoint='m'\nmodel='x'").is_err(),
+            "model is not for Databricks"
+        );
         let c = Config::parse(&format!(
             "{TWO}prefix='uat_'\n[ai]\nendpoint='m'\nworkspace='uat'"
         ))
