@@ -18,7 +18,11 @@ async fn ask_prints_the_models_sql_and_runs_it_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let run = |config: Option<&std::path::Path>, args: &[&str]| -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_ucnb"));
-        c.arg("--local").env("XDG_CACHE_HOME", dir.path());
+        // No user config or Databricks profile may leak into the test.
+        c.arg("--local")
+            .env_remove("UCNB_CONFIG")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("XDG_CACHE_HOME", dir.path());
         if let Some(config) = config {
             c.args(["--config", config.to_str().unwrap()]);
         }
@@ -94,6 +98,8 @@ async fn ask_prints_the_models_sql_and_runs_it_read_only() {
         tokio::task::spawn_blocking(move || {
             Command::new(env!("CARGO_BIN_EXE_ucnb"))
                 .arg("--local")
+                .env_remove("UCNB_CONFIG")
+                .env("XDG_CONFIG_HOME", "/nonexistent")
                 .env("XDG_CACHE_HOME", dir)
                 .args(["--config", config.unwrap().to_str().unwrap()])
                 .args(args)
@@ -135,6 +141,25 @@ async fn ask_prints_the_models_sql_and_runs_it_read_only() {
             "{said}"
         );
     }
+
+    // --out takes the whole result.
+    let saved = dir.path().join("answer.csv");
+    let out = ask(&[
+        "ask",
+        "per sport?",
+        "-t",
+        "partner.sales.orders",
+        "--out",
+        saved.to_str().unwrap(),
+    ])
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        std::fs::read_to_string(&saved)
+            .unwrap()
+            .contains("football,2")
+    );
 
     // --sql-only prints the SQL and runs nothing.
     let out = ask(&["ask", "x", "-t", "partner.sales.orders", "--sql-only"])

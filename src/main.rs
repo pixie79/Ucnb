@@ -244,7 +244,9 @@ async fn main() -> Result<()> {
         let mut files = Vec::new();
         // A job may write where it was told to, and nowhere else.
         match &args.command {
-            Some(Command::Sql { out: Some(out), .. }) => files.push(out.display().to_string()),
+            Some(Command::Sql { out: Some(out), .. } | Command::Ask { out: Some(out), .. }) => {
+                files.push(out.display().to_string())
+            }
             Some(Command::Run {
                 out_dir: Some(dir), ..
             }) => {
@@ -290,6 +292,22 @@ async fn main() -> Result<()> {
         if let (Some((name, g)), Command::Genie { question, out, .. }) = (genie, &command) {
             return ask_genie(&app, &name, &g, question, out.clone()).await;
         }
+        let python = python_listener.is_some();
+        if let Some(l) = python_listener {
+            let router = server::python_router(Arc::clone(&app));
+            tokio::spawn(async move { axum::serve(l, router).await });
+        }
+        let runs_out = app.cfg.sources.values().any(|s| {
+            s.kind == SourceKind::DeltaSharing
+                || s.secret
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("lakebase:"))
+        });
+        if python || runs_out {
+            // Python can run long past a token's life, and a Lakebase password or a share's
+            // file addresses last about an hour: keep them fresh as the UI does.
+            app.spawn_refresher();
+        }
         if let Command::Ask {
             question,
             tables,
@@ -323,22 +341,6 @@ async fn main() -> Result<()> {
                 )
             })
             .await?;
-        }
-        let python = python_listener.is_some();
-        if let Some(l) = python_listener {
-            let router = server::python_router(Arc::clone(&app));
-            tokio::spawn(async move { axum::serve(l, router).await });
-        }
-        let runs_out = app.cfg.sources.values().any(|s| {
-            s.kind == SourceKind::DeltaSharing
-                || s.secret
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("lakebase:"))
-        });
-        if python || runs_out {
-            // Python can run long past a token's life, and a Lakebase password or a share's
-            // file addresses last about an hour: keep them fresh as the UI does.
-            app.spawn_refresher();
         }
         let job = Arc::clone(&app);
         let done = tokio::task::spawn_blocking(move || run_job(&job, command, read_only)).await;

@@ -161,25 +161,37 @@ pub struct TableRef {
 
 impl TableRef {
     /// `catalog.schema.table` as typed on a command line. Each part may be in double
-    /// quotes, which is how a name with a dot in it is given.
+    /// quotes, which is how a name with a dot in it is given; a quote inside is doubled,
+    /// as `sql()` writes it.
     pub fn parse(text: &str) -> Option<Self> {
         let mut parts = Vec::new();
         let mut rest = text.trim();
         loop {
             let (part, after) = match rest.strip_prefix('"') {
                 Some(quoted) => {
-                    let end = quoted.find('"')?;
-                    (&quoted[..end], &quoted[end + 1..])
+                    let mut part = String::new();
+                    let mut chars = quoted.char_indices().peekable();
+                    let end = loop {
+                        match chars.next()? {
+                            (_, '"') if chars.peek().is_some_and(|(_, c)| *c == '"') => {
+                                chars.next();
+                                part.push('"');
+                            }
+                            (at, '"') => break at,
+                            (_, c) => part.push(c),
+                        }
+                    };
+                    (part, &quoted[end + 1..])
                 }
                 None => {
                     let end = rest.find('.').unwrap_or(rest.len());
-                    (&rest[..end], &rest[end..])
+                    (rest[..end].to_owned(), &rest[end..])
                 }
             };
             if part.is_empty() {
                 return None;
             }
-            parts.push(part.to_owned());
+            parts.push(part);
             match after.strip_prefix('.') {
                 Some(more) => rest = more,
                 None if after.is_empty() => break,
@@ -354,6 +366,14 @@ mod tests {
         );
         let t = TableRef::parse(" \"my.cat\".sales.\"o rders\" ").unwrap();
         assert_eq!(t.sql(), "\"my.cat\".\"sales\".\"o rders\"");
+        // Whatever sql() writes, parse() reads back.
+        let odd = TableRef {
+            catalog: "c".into(),
+            schema: "s.t".into(),
+            table: "say\"hi\"".into(),
+        };
+        assert_eq!(odd.sql(), "\"c\".\"s.t\".\"say\"\"hi\"\"\"");
+        assert_eq!(TableRef::parse(&odd.sql()), Some(odd));
         for bad in [
             "orders",
             "sales.orders",
