@@ -3772,6 +3772,7 @@ dependencies = [
  "duckdb",
  "flate2",
  "getrandom 0.4.4",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

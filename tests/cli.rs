@@ -394,4 +394,13 @@ fn the_python_environment_can_be_built_ahead_of_time() {
     assert_eq!(text(&build().stdout).trim(), python);
     std::fs::write(&pinned, "six==1.16.0\n").unwrap();
     assert_ne!(text(&build().stdout).trim(), python);
+    // A file that pulls in another is refused: a change there would go unseen.
+    std::fs::write(&pinned, "-r more.txt\nsix\n").unwrap();
+    let nested = build();
+    assert!(!nested.status.success());
+    assert!(
+        text(&nested.stderr).contains("pulls in another file"),
+        "{}",
+        text(&nested.stderr)
+    );
 }

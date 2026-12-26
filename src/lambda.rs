@@ -124,7 +124,27 @@ async fn invoke(
         )
     })?;
     child.env("TMPDIR", &scratch);
-    let status = child.status().await;
+    // Its own process group, so that whatever the job started can be ended with it.
+    #[cfg(unix)]
+    child.process_group(0);
+    let status = match child.spawn() {
+        Ok(mut running) => {
+            let group = running.id();
+            let status = running.wait().await;
+            // Lambda keeps this container for the next event: nothing a job started may
+            // outlive it. ucnb's own Python ends itself, but what a cell started would not.
+            #[cfg(unix)]
+            if let Some(group) = group.and_then(|id| i32::try_from(id).ok()) {
+                // SAFETY: killpg only sends a signal; the group is the one made above, which
+                // nothing else joins, and a group with no members left is a harmless error.
+                unsafe { libc::killpg(group, libc::SIGKILL) };
+            }
+            #[cfg(not(unix))]
+            let _ = group;
+            status
+        }
+        Err(e) => Err(e),
+    };
     std::fs::remove_dir_all(&scratch).ok();
     let status = status.map_err(|e| ("ucnb.error", format!("could not start the job: {e}")))?;
     match status.code().map(u8::try_from) {

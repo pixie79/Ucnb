@@ -113,9 +113,23 @@ pub async fn prepare(
     let mut hasher = DefaultHasher::new();
     packages.hash(&mut hasher);
     if let Some(file) = requirements {
-        std::fs::read(file)
-            .with_context(|| format!("python.requirements: cannot read {}", file.display()))?
-            .hash(&mut hasher);
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("python.requirements: cannot read {}", file.display()))?;
+        // The environment is rebuilt when this file changes, and only this file is watched:
+        // a list kept in another file would change without anyone noticing.
+        let includes = |line: &str| {
+            ["-r", "--requirement", "-c", "--constraint"]
+                .iter()
+                .any(|option| line.trim_start().starts_with(option))
+        };
+        if let Some(line) = text.lines().find(|l| includes(l)) {
+            bail!(
+                "python.requirements: {} pulls in another file ({}); put every requirement in the one file",
+                file.display(),
+                line.trim()
+            );
+        }
+        text.hash(&mut hasher);
     }
     let dir = cache.join(format!("python-{:016x}", hasher.finish()));
     let python = match cfg!(windows) {

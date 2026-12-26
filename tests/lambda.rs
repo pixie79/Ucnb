@@ -26,6 +26,31 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         json!({"args": ["--example-config", "sql", "SELECT 42"]}),
         json!({"args": "sql"}),
     ];
+    // A job that leaves something running behind it: a Python cell starts a long sleep,
+    // then the job runs out of time. Needs uv, and /proc to look for the sleep afterwards.
+    let stray = tempfile::tempdir().unwrap();
+    let mark = stray.path().join("pid");
+    let with_python = cfg!(target_os = "linux")
+        && std::process::Command::new("uv")
+            .arg("--version")
+            .output()
+            .is_ok();
+    let mut events = events;
+    if with_python {
+        let config = stray.path().join("c.toml");
+        std::fs::write(&config, "[python]\nenabled = true\n").unwrap();
+        let nb = stray.path().join("nb.ipynb");
+        let source = format!(
+            "import subprocess, time\np = subprocess.Popen(['sleep', '300'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(600)",
+            mark.to_str().unwrap()
+        );
+        std::fs::write(&nb, json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {"language_info": {"name": "python"}},
+            "cells": [{"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null, "source": source}]}).to_string()).unwrap();
+        events.push(
+            json!({"args": ["--local", "--config", config.to_str().unwrap(), "--timeout", "8",
+            "run", nb.to_str().unwrap(), "--python"]}),
+        );
+    }
     let count = events.len();
     let queue = Arc::new(Mutex::new((0usize, events)));
     let told: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
@@ -116,7 +141,7 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         })
         .collect();
     assert_eq!(
-        got,
+        got[..9],
         [
             ("req-0", "response", ""),
             ("req-1", "error", "ucnb.error"),
@@ -130,6 +155,19 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         ],
         "{stderr}"
     );
+    if with_python {
+        assert_eq!(told[9].2["errorType"], "ucnb.timeout", "{stderr}");
+        let pid = std::fs::read_to_string(&mark).expect("the Python cell started");
+        // The signal has been sent by now; give the system a moment to act on it.
+        let gone = || !std::path::Path::new(&format!("/proc/{pid}")).exists();
+        for _ in 0..30 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone(), "what the job started (sleep {pid}) outlived it");
+    }
     // Jobs stopped for time or memory tidied nothing themselves; nothing of theirs is left.
     let left: Vec<_> = std::fs::read_dir(scratch.path())
         .unwrap()
