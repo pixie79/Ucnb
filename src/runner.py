@@ -28,6 +28,8 @@ TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
 # "1": give cells a `spark`. Empty: not switched on. Anything else: why it could not be.
 SPARK = os.environ.pop("UCNB_SPARK", "")
+# ucnb's own process id. Taken out of the environment here, like the rest, so no cell sees it.
+UCNB_PID = int(os.environ.pop("UCNB_PID", "0"))
 # This process's private folder; ucnb picks up tables left here by name.
 DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -53,7 +55,7 @@ def _end_with_ucnb():
     import time
 
     # ucnb's own id, not whoever the parent is by now: ucnb may already have gone.
-    parent = int(os.environ.pop("UCNB_PID", "0")) or os.getppid()
+    parent = UCNB_PID or os.getppid()
     while os.getppid() == parent:
         time.sleep(1)
     os._exit(1)
