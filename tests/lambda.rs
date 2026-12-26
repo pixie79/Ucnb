@@ -27,6 +27,7 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         json!({"args": "sql"}),
     ];
     // A job that leaves something running behind it: a Python cell starts a long sleep,
+    // detached into a session of its own so that ending the job's process group misses it,
     // then the job runs out of time. Needs uv, and /proc to look for the sleep afterwards.
     let stray = tempfile::tempdir().unwrap();
     let mark = stray.path().join("pid");
@@ -41,7 +42,7 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         std::fs::write(&config, "[python]\nenabled = true\n").unwrap();
         let nb = stray.path().join("nb.ipynb");
         let source = format!(
-            "import subprocess, time\np = subprocess.Popen(['sleep', '300'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(600)",
+            "import subprocess, time\np = subprocess.Popen(['sleep', '300'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(600)",
             mark.to_str().unwrap()
         );
         std::fs::write(&nb, json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {"language_info": {"name": "python"}},

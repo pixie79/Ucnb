@@ -63,14 +63,49 @@ pub async fn serve() -> Result<()> {
     }
 }
 
-/// Collect every process that has ended and been handed to this one, so that none is left
-/// as a dead entry in the process table to pile up over a warm container's life.
+/// Processes whose parent is this one. Between events the loop has no children of its
+/// own, so whatever is found then was left by a job and handed here.
+#[cfg(target_os = "linux")]
+fn leftovers() -> Vec<libc::pid_t> {
+    let me = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .filter(|pid| {
+            // "pid (name) state ppid ...": the name may itself hold spaces and brackets.
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let after = stat.rsplit_once(')')?.1.to_owned();
+                    Some(after.split_whitespace().nth(1)? == me)
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn leftovers() -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
+/// End and collect everything a job left behind, so that nothing of it, running or dead,
+/// is still there for the next event in a warm container. The job's process group has been
+/// killed already; this finds what had left that group (a process started detached), and
+/// what such a process started in turn, which is handed here as its parent dies.
 #[cfg(unix)]
 async fn reap() {
     // Killed processes take a moment to end; a second of waiting is far more than they
     // need. Only waiting counts against it: however many have ended, all are collected.
     let mut waits = 0;
     while waits < 100 {
+        for pid in leftovers() {
+            // SAFETY: sends a signal to a process that is this one's own child.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         // SAFETY: waitpid with WNOHANG only reads process state. The job's own process has
         // been waited for already and no other child of this loop exists between events.
         match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
