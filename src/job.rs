@@ -174,7 +174,8 @@ pub fn run_notebook(
             }
             Ok(true)
         };
-        match step().map_err(|e| anyhow!("cell {n} failed: {e:#}"))? {
+        // As context, so the cause (DuckDB running out of memory, say) can still be told apart.
+        match step().map_err(|e| e.context(format!("cell {n} failed")))? {
             true => summary.ran += 1,
             false => summary.skipped += 1,
         }
@@ -329,9 +330,8 @@ mod tests {
             seen: Vec::new(),
         };
         let mut out = Vec::new();
-        let err = run_notebook(&e, &nb, true, None, Some(&mut fake), &mut out)
-            .unwrap_err()
-            .to_string();
+        let err = run_notebook(&e, &nb, true, None, Some(&mut fake), &mut out).unwrap_err();
+        let err = format!("{err:#}");
         assert_eq!(err, "cell 3 failed: NameError: boom");
         assert_eq!(
             fake.seen,
@@ -381,8 +381,8 @@ mod tests {
             Some(&mut fake),
             &mut Vec::new(),
         )
-        .unwrap_err()
-        .to_string();
+        .map_err(|e| format!("{e:#}"))
+        .unwrap_err();
         assert!(
             err.contains("read-only") || err.contains("not saved"),
             "{err}"
@@ -396,8 +396,8 @@ mod tests {
             Some(&mut fake),
             &mut Vec::new(),
         )
-        .unwrap_err()
-        .to_string();
+        .map_err(|e| format!("{e:#}"))
+        .unwrap_err();
         assert!(err.contains("not saved"), "{err}");
     }
 
@@ -413,9 +413,8 @@ mod tests {
                 code("%sql\nCREATE TABLE never(i INT)", json!({})),
             ]),
         );
-        let err = run_notebook(&e, &nb, false, None, None, &mut Vec::new())
-            .unwrap_err()
-            .to_string();
+        let err = run_notebook(&e, &nb, false, None, None, &mut Vec::new()).unwrap_err();
+        let err = format!("{err:#}");
         assert!(err.starts_with("cell 2 failed:"), "{err}");
         assert!(
             e.tables("memory", "main").unwrap().is_empty(),
@@ -427,8 +426,8 @@ mod tests {
             json!([code("%sql\nCREATE TABLE t(i INT)", json!({}))]),
         );
         let err = run_notebook(&e, &writes, true, None, None, &mut Vec::new())
-            .unwrap_err()
-            .to_string();
+            .map_err(|e| format!("{e:#}"))
+            .unwrap_err();
         assert!(err.contains("read-only"), "{err}");
         // A Build cell stays read-only even when the job allows writes.
         let sneaky = notebook(

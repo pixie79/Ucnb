@@ -28,6 +28,8 @@ TOKEN = os.environ.pop("UCNB_PY_TOKEN")
 MAX_ROWS = int(os.environ.pop("UCNB_MAX_ROWS", "10000"))
 # "1": give cells a `spark`. Empty: not switched on. Anything else: why it could not be.
 SPARK = os.environ.pop("UCNB_SPARK", "")
+# ucnb's own process id. Taken out of the environment here, like the rest, so no cell sees it.
+UCNB_PID = int(os.environ.pop("UCNB_PID", "0"))
 # This process's private folder; ucnb picks up tables left here by name.
 DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -39,6 +41,28 @@ os.dup2(2, 1)
 # ucnb writes UTF-8 whatever this platform's default encoding is.
 _requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
+
+
+def _end_with_ucnb():
+    """Stop when ucnb has gone, even in the middle of a cell.
+
+    ucnb ends this process when it stops normally. A job that hits its time
+    limit ends at once and cannot, and a busy cell never reads the closed
+    pipe, so watch for the parent changing (the sign of being orphaned).
+    On Linux the kernel also ends this process the moment ucnb dies, which
+    covers what this thread cannot: native code holding the interpreter lock.
+    """
+    import time
+
+    # ucnb's own id, not whoever the parent is by now: ucnb may already have gone.
+    parent = UCNB_PID or os.getppid()
+    while os.getppid() == parent:
+        time.sleep(1)
+    os._exit(1)
+
+
+if os.name == "posix":
+    threading.Thread(target=_end_with_ucnb, daemon=True).start()
 
 
 def _call(path, body, info=None):

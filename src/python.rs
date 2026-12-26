@@ -94,11 +94,54 @@ async fn run_uv(what: &str, args: &[&std::ffi::OsStr]) -> Result<()> {
     Ok(())
 }
 
-/// The Python of an environment that has pyarrow and `packages`, built
-/// with uv on first use and kept under `cache` for later starts.
-pub async fn prepare(cache: &Path, packages: &[String]) -> Result<PathBuf> {
+/// Where Python environments are kept: beside ucnb's other caches, or wherever
+/// `UCNB_PYTHON_ENV` says (a container image keeps a ready one outside /tmp).
+pub fn env_root() -> PathBuf {
+    std::env::var_os("UCNB_PYTHON_ENV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::extensions::cache_root().with_file_name("python"))
+}
+
+/// The Python of an environment that has pyarrow, `packages` and what the
+/// `requirements` file lists, built with uv on first use and kept under `cache`
+/// for later starts. A change to the packages or to the file makes a new one.
+pub async fn prepare(
+    cache: &Path,
+    packages: &[String],
+    requirements: Option<&Path>,
+) -> Result<PathBuf> {
     let mut hasher = DefaultHasher::new();
     packages.hash(&mut hasher);
+    if let Some(file) = requirements {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("python.requirements: cannot read {}", file.display()))?;
+        let starts = |line: &str, options: &[&str]| {
+            options
+                .iter()
+                .any(|option| line.trim_start().starts_with(option))
+        };
+        for line in text.lines() {
+            // The environment is rebuilt when this file changes, and only this file is
+            // watched: a list kept in another file would change without anyone noticing.
+            if starts(line, &["-r", "--requirement", "-c", "--constraint"]) {
+                bail!(
+                    "python.requirements: {} pulls in another file ({}); put every requirement in the one file",
+                    file.display(),
+                    line.trim()
+                );
+            }
+            // An editable install is built from source, which runs the project's own build
+            // code: uv allows it even when told to take wheels only.
+            if starts(line, &["-e", "--editable"]) {
+                bail!(
+                    "python.requirements: {} asks for an editable install ({}); only ready-built wheels are installed",
+                    file.display(),
+                    line.trim()
+                );
+            }
+        }
+        text.hash(&mut hasher);
+    }
     let dir = cache.join(format!("python-{:016x}", hasher.finish()));
     let python = match cfg!(windows) {
         true => dir.join("Scripts").join("python.exe"),
@@ -130,6 +173,9 @@ pub async fn prepare(cache: &Path, packages: &[String]) -> Result<PathBuf> {
         "pyarrow".as_ref(),
     ];
     args.extend(packages.iter().map(|p| p.as_ref() as &std::ffi::OsStr));
+    if let Some(file) = requirements {
+        args.extend(["--requirement".as_ref(), file.as_os_str()]);
+    }
     run_uv("install the Python packages", &args).await?;
     std::fs::write(dir.join(".ready"), "")?;
     Ok(python)
@@ -202,10 +248,33 @@ impl Kernel {
             .env("UCNB_PY_TOKEN", &token)
             .env("UCNB_MAX_ROWS", max_rows.to_string())
             .env("UCNB_SPARK", spark)
+            // So Python can tell when ucnb has gone, even if that happens while it starts.
+            .env("UCNB_PID", std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        // ucnb ends Python when it stops normally, but a job that hits its time limit ends at
+        // once and cannot. On Linux the kernel does it instead, whatever Python is busy with
+        // (a watcher inside Python cannot run while native code holds the interpreter lock).
+        // The signal is tied to the thread that starts the process: this is always one of the
+        // async runtime's own threads, which live as long as ucnb does.
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: runs in the new process before Python is loaded and calls only
+            // prctl, getppid and _exit, which are safe there.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    // ucnb may have gone between the fork and the line above.
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd.spawn().context("could not start Python")?;
         let stdin = child.stdin.take().context("no stdin")?;
         let replies = BufReader::new(child.stdout.take().context("no stdout")?).lines();

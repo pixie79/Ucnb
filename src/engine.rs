@@ -143,6 +143,21 @@ impl Engine {
         })
     }
 
+    /// Cap DuckDB's memory (`"3GB"`, `"800MB"`), so a query that needs more fails with
+    /// DuckDB's own error where the platform would otherwise kill the process unexplained.
+    /// What can spill to disk does so, in this engine's private folder.
+    pub fn limit_memory(&self, limit: &str) -> Result<()> {
+        let conn = self.conn()?;
+        // Before the limit: the default spill folder is under the working directory,
+        // which a container may not be able to write to.
+        conn.execute_batch(&format!(
+            "SET temp_directory = {}; SET memory_limit = {};",
+            sql::quote_lit(&self.archives.join("spill").display().to_string()),
+            sql::quote_lit(limit)
+        ))
+        .with_context(|| format!("--memory-limit {limit:?} (use a size such as 800MB or 3GB)"))
+    }
+
     /// Make `getvariable('name')` return `value` in every later query.
     pub fn set_var(&self, name: &str, value: &str) -> Result<()> {
         let ok = name

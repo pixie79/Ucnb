@@ -11,6 +11,8 @@ use ucnb::job;
 use ucnb::server::{self, App};
 use ucnb::sources::SecretRef;
 
+mod lambda;
+
 /// Notebook over Databricks Unity Catalog, powered by DuckDB.
 ///
 /// With no command, starts the notebook server. `sql`, `run` and `genie`
@@ -47,10 +49,25 @@ struct Args {
     /// Job mode: NAME=VALUE, read in SQL as getvariable('NAME'). Repeatable.
     #[arg(long = "param", value_name = "NAME=VALUE", global = true)]
     params: Vec<String>,
+    /// Job mode: name this run and end it with one JSON status line on stderr
+    /// (status, seconds, peak memory), for log-based monitoring
+    #[arg(long, env = "UCNB_JOB", global = true)]
+    job: Option<String>,
+    /// Job mode: stop after this many seconds, with exit code 124
+    #[arg(long, env = "UCNB_TIMEOUT", global = true, value_name = "SECONDS")]
+    timeout: Option<u64>,
+    /// Cap DuckDB's memory, such as 800MB or 3GB. A query that needs more
+    /// fails with exit code 125 instead of being killed from outside
+    #[arg(long, env = "UCNB_MEMORY_LIMIT", global = true, value_name = "SIZE")]
+    memory_limit: Option<String>,
     /// Print an example config file and exit
     #[arg(long)]
     example_config: bool,
 }
+
+/// Exit codes a scheduler can tell apart; any other failure is 1.
+const EXIT_TIMEOUT: u8 = 124;
+const EXIT_OUT_OF_MEMORY: u8 = 125;
 
 #[derive(Subcommand)]
 enum Command {
@@ -88,6 +105,11 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Build the Python environment the config asks for, now, and print where it
+    /// is: for a container image, so nothing is downloaded when a job runs
+    PythonEnv,
+    /// Serve AWS Lambda invocations: each event's `args` is one job's command line
+    Lambda,
     /// Run a notebook's SQL cells in order
     Run {
         notebook: PathBuf,
@@ -102,8 +124,103 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    // A job is one command that ends; the Lambda loop serves many and has no end.
+    let job = !matches!(args.command, None | Some(Command::Lambda));
+    let report = Arc::new(Report {
+        job: args.job.clone().filter(|_| job),
+        started: std::time::Instant::now(),
+        said: std::sync::atomic::AtomicBool::new(false),
+    });
+    if let Some(seconds) = args.timeout.filter(|_| job) {
+        // Its own thread, so the limit holds whatever the job is doing: opening the engine
+        // and signing in never yield to the async runtime, and a query runs on a thread
+        // that would keep the process alive.
+        // shortcut: this ends the process without removing the engine's temporary folder.
+        // A container is thrown away, and `ucnb lambda` gives each job a folder it removes;
+        // cancel the query and unwind if timed jobs ever run on a shared disk.
+        let report = Arc::clone(&report);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let message = format!("stopped: the job ran past its {seconds} second limit");
+            if report.say("timeout", Some(&message)) {
+                std::process::exit(EXIT_TIMEOUT.into());
+            }
+        });
+    }
+    let outcome = run(args).await;
+    let (status, code) = match &outcome {
+        Ok(()) => ("ok", 0),
+        // DuckDB's own category for a query that did not fit under --memory-limit: the
+        // start of an error in the chain, not any text that happens to contain the words.
+        Err(e)
+            if e.chain()
+                .any(|cause| cause.to_string().starts_with("Out of Memory Error")) =>
+        {
+            ("out_of_memory", EXIT_OUT_OF_MEMORY)
+        }
+        Err(_) => ("error", 1),
+    };
+    let message = outcome.as_ref().err().map(|e| format!("{e:#}"));
+    if !report.say(status, message.as_deref()) {
+        // The time limit spoke first and is ending the process.
+        std::thread::park();
+    }
+    code.into()
+}
+
+/// How a job ended, said once: by the job itself or by its time limit, whichever is first.
+struct Report {
+    /// The name given with --job; without one there is no status line.
+    job: Option<String>,
+    started: std::time::Instant,
+    said: std::sync::atomic::AtomicBool,
+}
+
+impl Report {
+    /// Print the error and the status line. False if the other side already has.
+    fn say(&self, status: &str, message: Option<&str>) -> bool {
+        if self.said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(message) = message {
+            eprintln!("Error: {message}");
+        }
+        if let Some(name) = &self.job {
+            let mut line = serde_json::json!({
+                "ucnb_job": name, "status": status,
+                "seconds": (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            });
+            if let Some(message) = message {
+                line["message"] = message.chars().take(500).collect::<String>().into();
+            }
+            if let Some(mb) = peak_memory_mb() {
+                line["peak_memory_mb"] = mb.into();
+            }
+            eprintln!("{line}");
+        }
+        true
+    }
+}
+
+/// The most memory this process has held, where the system says (Linux).
+fn peak_memory_mb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kb / 1024)
+}
+
+async fn run(args: Args) -> Result<()> {
+    if let Some(Command::Lambda) = args.command {
+        return lambda::serve().await;
+    }
     if args.example_config {
         print!("{}", config::EXAMPLE);
         return Ok(());
@@ -113,6 +230,16 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(Command::PythonEnv) = args.command {
+        let python = ucnb::python::prepare(
+            &ucnb::python::env_root(),
+            &cfg.python.env_packages(),
+            cfg.python.requirements.as_deref(),
+        )
+        .await?;
+        println!("{}", python.display());
+        return Ok(());
+    }
     if args.write && args.command.is_some() {
         // Before sources are attached: for a job, --write is the one switch for every source.
         cfg.server.read_only = false;
@@ -201,6 +328,9 @@ async fn main() -> Result<()> {
     };
     let session = server::new_session_token()?;
     let app = App::new(cfg, session.clone(), port)?;
+    if let Some(limit) = &args.memory_limit {
+        app.engine.limit_memory(limit)?;
+    }
 
     if app.workspaces.is_empty() && !job {
         tracing::warn!("no workspace configured: local DuckDB only");
@@ -478,7 +608,9 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
-        Command::Genie { .. } | Command::Ask { .. } => unreachable!("handled before run_job"),
+        Command::Genie { .. } | Command::Ask { .. } | Command::Lambda | Command::PythonEnv => {
+            unreachable!("handled before run_job")
+        }
         Command::Run {
             notebook,
             out_dir,

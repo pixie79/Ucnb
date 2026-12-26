@@ -132,6 +132,41 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
         text(&refused.stderr)
     );
 
+    // A job stopped for time takes its Python with it, even one busy in a cell.
+    // On Linux the cell is stuck in native code that never lets another Python thread
+    // run, which only the system can end; elsewhere a plain loop, which Python's own
+    // watcher ends.
+    let busy_python = if cfg!(target_os = "linux") {
+        "re.fullmatch(r'(a+)+', 'a' * 64 + '!')"
+    } else {
+        "while True:\n    time.sleep(0.1)"
+    };
+    let busy = dir.path().join("busy.ipynb");
+    let mark = dir.path().join("pid");
+    std::fs::write(&busy, serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        // Stuck in native code that never lets another Python thread run: only the
+        // system can end it (Linux), which is the case a watcher inside Python misses.
+        cell(&format!("import os, re, time\nopen({:?}, 'w').write(str(os.getpid()))\n{busy_python}", mark.to_str().unwrap())),
+    ]}).to_string()).unwrap();
+    // Its output is not read: a Python that outlived the job would hold those pipes open
+    // and hang this test where it should fail it.
+    let stopped = Command::new(env!("CARGO_BIN_EXE_ucnb"))
+        .args(["--local", "--config", on, "--timeout", "8", "run"])
+        .args([busy.to_str().unwrap(), "--python"])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(stopped.code(), Some(124));
+    let pid = std::fs::read_to_string(&mark).expect("the Python cell started");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    #[cfg(unix)]
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists() || !cfg!(target_os = "linux"),
+        "Python {pid} outlived the job"
+    );
+
     // With both, Python sees what the SQL cell made, through ucnb.sql().
     let ran = ucnb(&["--write", "--config", on, "run", nb, "--python"]);
     assert!(ran.status.success(), "{}", text(&ran.stderr));
@@ -214,4 +249,171 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
         "{}",
         text(&failed.stderr)
     );
+}
+
+#[test]
+fn a_job_says_how_it_ended_and_which_limit_it_hit() {
+    let last_line = |out: &Output| -> serde_json::Value {
+        let stderr = text(&out.stderr);
+        serde_json::from_str(stderr.trim_end().lines().last().unwrap())
+            .unwrap_or_else(|e| panic!("{e}: {stderr}"))
+    };
+
+    // Named with --job: one JSON line at the end of stderr.
+    let ok = ucnb(&["--job", "daily", "sql", "SELECT 1"]);
+    assert!(ok.status.success());
+    let line = last_line(&ok);
+    assert_eq!(
+        (&line["ucnb_job"], &line["status"]),
+        (&"daily".into(), &"ok".into())
+    );
+    assert!(line["seconds"].is_number() && line.get("message").is_none());
+    // Not named: stderr stays as it was.
+    assert!(!text(&ucnb(&["sql", "SELECT 1"]).stderr).contains("ucnb_job"));
+
+    let failed = ucnb(&["--job", "daily", "sql", "SELECT nope"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let line = last_line(&failed);
+    assert_eq!(line["status"], "error");
+    assert!(line["message"].as_str().unwrap().contains("nope"), "{line}");
+
+    // Out of time: stopped by ucnb, with its own exit code.
+    let started = std::time::Instant::now();
+    let slow = ucnb(&[
+        "--job",
+        "slow",
+        "--timeout",
+        "1",
+        "sql",
+        "SELECT count(*) FROM range(100000000000) a, range(1000) b",
+    ]);
+    assert_eq!(slow.status.code(), Some(124), "{}", text(&slow.stderr));
+    assert_eq!(last_line(&slow)["status"], "timeout");
+    assert!(started.elapsed().as_secs() < 20);
+
+    // Out of memory: DuckDB's own error under the limit, not a kill from outside.
+    let big = ucnb(&[
+        "--job",
+        "big",
+        "--memory-limit",
+        "20MB",
+        "sql",
+        "SELECT list(i::VARCHAR || repeat('x', 200)) FROM range(2000000) t(i)",
+    ]);
+    assert_eq!(big.status.code(), Some(125), "{}", text(&big.stderr));
+    assert_eq!(last_line(&big)["status"], "out_of_memory");
+    // The same from a notebook cell, which adds its own words in front.
+    let dir = tempfile::tempdir().unwrap();
+    let nb = dir.path().join("big.ipynb");
+    std::fs::write(
+        &nb,
+        serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null,
+         "source": "%sql\nSELECT list(i::VARCHAR || repeat('x', 200)) FROM range(2000000) t(i)"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let cell = ucnb(&[
+        "--job",
+        "big",
+        "--memory-limit",
+        "20MB",
+        "run",
+        nb.to_str().unwrap(),
+    ]);
+    assert_eq!(cell.status.code(), Some(125), "{}", text(&cell.stderr));
+    let line = last_line(&cell);
+    assert_eq!(line["status"], "out_of_memory");
+    assert!(
+        line["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cell 1 failed"),
+        "{line}"
+    );
+    // The words alone, in a file name say, are not a memory failure.
+    let named = ucnb(&["--job", "x", "run", "Out of Memory Error.ipynb"]);
+    assert_eq!(named.status.code(), Some(1), "{}", text(&named.stderr));
+    assert_eq!(last_line(&named)["status"], "error");
+    // The limit holds while ucnb is busy with something that never yields.
+    let busy = ucnb(&[
+        "--job",
+        "busy",
+        "--timeout",
+        "1",
+        "--param",
+        "n=1",
+        "sql",
+        "SELECT count(*) FROM range(100000000000) a, range(1000) b; SELECT 1",
+    ]);
+    assert_eq!(busy.status.code(), Some(124), "{}", text(&busy.stderr));
+    // Under a limit a query that fits still runs, spilling where it can.
+    let fits = ucnb(&[
+        "--memory-limit",
+        "200MB",
+        "sql",
+        "SELECT count(*) FROM range(1000)",
+    ]);
+    assert!(fits.status.success(), "{}", text(&fits.stderr));
+    let wrong = ucnb(&["--memory-limit", "lots", "sql", "SELECT 1"]);
+    assert!(
+        text(&wrong.stderr).contains("--memory-limit"),
+        "{}",
+        text(&wrong.stderr)
+    );
+}
+
+#[test]
+fn the_python_environment_can_be_built_ahead_of_time() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = dir.path().join("requirements.txt");
+    std::fs::write(&pinned, "six==1.17.0\n").unwrap();
+    let config = dir.path().join("c.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[python]\nenabled = true\nrequirements = {:?}\n",
+            pinned.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = dir.path().join("envs");
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_ucnb"))
+            .args(["--config", config.to_str().unwrap(), "python-env"])
+            .env("UCNB_PYTHON_ENV", &env)
+            .output()
+            .unwrap()
+    };
+    let built = build();
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    // It prints the Python it made, under the folder it was told to use, with the
+    // requirements file's package and pyarrow in it.
+    let python = text(&built.stdout).trim().to_owned();
+    assert!(python.starts_with(env.to_str().unwrap()), "{python}");
+    let has = Command::new(&python)
+        .args(["-c", "import six, pyarrow; print(six.__version__)"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&has.stdout).trim(), "1.17.0", "{}", text(&has.stderr));
+    // Built once: the same request finds it; a changed file makes another.
+    assert_eq!(text(&build().stdout).trim(), python);
+    std::fs::write(&pinned, "six==1.16.0\n").unwrap();
+    assert_ne!(text(&build().stdout).trim(), python);
+    // A file that pulls in another is refused: a change there would go unseen.
+    std::fs::write(&pinned, "-r more.txt\nsix\n").unwrap();
+    let nested = build();
+    assert!(!nested.status.success());
+    assert!(
+        text(&nested.stderr).contains("pulls in another file"),
+        "{}",
+        text(&nested.stderr)
+    );
+    // So is one that would be built from source, which wheels-only is there to prevent.
+    std::fs::write(&pinned, "six\n-e /tmp/project\n").unwrap();
+    assert!(text(&build().stderr).contains("editable install"));
 }

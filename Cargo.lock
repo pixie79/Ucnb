@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "ucnb"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -3772,6 +3772,7 @@ dependencies = [
  "duckdb",
  "flate2",
  "getrandom 0.4.4",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

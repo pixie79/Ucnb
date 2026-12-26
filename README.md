@@ -200,6 +200,110 @@ ucnb ask "How many orders per sport last week?" --table main.sales.orders
 - `--param name=value` is read in SQL as `getvariable('name')`.
 - `--write` allows statements that change data (Build and Ask cells stay
   read-only).
+- `--job <name>` names the run and ends it with one JSON line on stderr:
+  `{"ucnb_job":"daily","status":"ok","seconds":4.2,"peak_memory_mb":310}`.
+  `status` is `ok`, `error`, `timeout` or `out_of_memory`; a failure adds
+  a `message`. Peak memory is reported on Linux.
+- `--timeout <seconds>` stops the job when its time is up, with exit
+  code 124.
+- `--memory-limit <size>` (such as `800MB` or `3GB`) caps DuckDB's
+  memory. What can spill to disk does; a query that still does not fit
+  fails with DuckDB's own error and exit code 125. It works for the
+  notebook server too.
+
+Exit codes: 0 done, 124 out of time, 125 out of memory, 1 anything else.
+Each of the three flags can also be set in the environment: `UCNB_JOB`,
+`UCNB_TIMEOUT`, `UCNB_MEMORY_LIMIT`.
+
+### Scheduled jobs on AWS
+
+Each release publishes a container image for arm64,
+`ghcr.io/pixie79/ucnb:<version>`, holding ucnb, `uv` and a ready Python
+environment (pyarrow only). The same image runs as a Fargate task or as a
+Lambda function, and as a job on any other container platform. Build
+your own on top of it with your config and job files, and push that to
+ECR (Lambda only takes images from ECR):
+
+```dockerfile
+FROM ghcr.io/pixie79/ucnb:0.7.0
+COPY config.toml /etc/ucnb/config.toml
+COPY jobs/ /jobs/
+ENV UCNB_CONFIG=/etc/ucnb/config.toml
+```
+
+Python cells in a job can call APIs and anything else on the network, as
+they can on your own machine: what a job can reach is decided by where
+you run it (its subnet and security group), not by ucnb or the image.
+
+**Python packages.** A job cannot install anything when it runs (no
+writable disk on Lambda, often no route to an index), so packages go in
+at build time. Name them in the config, as `packages` or as a pinned
+`requirements` file, and add one step that builds the environment:
+
+```toml
+[python]
+enabled = true
+requirements = "/etc/ucnb/requirements.txt"
+```
+
+```dockerfile
+COPY requirements.txt /etc/ucnb/requirements.txt
+RUN --mount=type=secret,id=index,env=UV_DEFAULT_INDEX ["/usr/local/bin/ucnb", "python-env"]
+```
+
+```zsh
+docker build --platform linux/arm64 --secret id=index,env=UV_DEFAULT_INDEX -t my-jobs .
+```
+
+`UV_DEFAULT_INDEX` is your private index (Artifactory, a company PyPI),
+with its credentials, for example
+`https://<user>:<token>@<company>.jfrog.io/artifactory/api/pypi/<repo>/simple`.
+Passed as a build secret it is used for that one step and is not kept in
+the image. Leave the mount out to install from PyPI. Any `UV_*` setting
+is passed to uv. Only ready-built wheels are installed, never source
+packages. The same `python-env` command and `requirements` setting work
+outside a container.
+
+**Fargate**, for jobs of any length: the task's command is the job.
+
+```json
+["--job", "daily-stakes", "--timeout", "3600", "--memory-limit", "6GB", "run", "/jobs/daily.ipynb", "--out-dir", "/tmp/out"]
+```
+
+Fargate has no time limit of its own, so always give `--timeout`. Set
+`--memory-limit` to about 70% of the task's memory.
+
+**Lambda**, for short jobs that should start fast: leave the image's
+default command (`lambda`) in place and put the job in the event.
+
+```json
+{"job": "hourly-check", "args": ["sql", "--file", "/jobs/hourly.sql"]}
+```
+
+In Lambda ucnb sets the two limits itself unless you do: the timeout is
+the function's own, less five seconds, and the memory limit is 70% of
+the function's memory. Each event runs as a fresh process. A job that
+fails makes the invocation fail, with the error type `ucnb.timeout`,
+`ucnb.out_of_memory`, `ucnb.error` or `ucnb.bad_event`. An event can
+only run a job, never the notebook server.
+
+An EventBridge Scheduler schedule can target either: `ecs:RunTask` with
+the command as a container override, or the Lambda function with the
+event as its input.
+
+**Knowing why a job failed.** Because ucnb stops inside the platform's
+limits, the reason is in the last log line whichever platform ran it. A
+CloudWatch Logs metric filter on `{ $.ucnb_job = * }` with `status` as a
+dimension gives one success and failure count per job for both. A job
+the platform killed anyway (a limit set too close) leaves no line: catch
+those with the Lambda `Errors` metric and with an EventBridge rule on
+stopped ECS tasks whose container exit code is not 0.
+
+Not yet run on AWS: tested against a stand-in for Lambda's runtime API,
+and the image is smoke-tested in the release build, including a Python
+cell run with the file system read-only and the network cut off, to
+prove that nothing has to be installed when a job starts. The private-index
+build step has not been run against a real Artifactory.
 
 ## Genie cells
 
@@ -883,8 +987,9 @@ The rules and the exception process are in `AGENTS.md`.
 
 ## Not yet
 
-Autocomplete in Python cells, Markdown tables and images. See PLAN.md
-section 4.
+Autocomplete in Python cells, Markdown tables and images; job files in
+YAML with schedules, dependencies and a status page (PLAN.md phases 18 to
+23). See PLAN.md section 4.
 
 ## Licence
 

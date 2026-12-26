@@ -22,7 +22,8 @@ this way.
 | `src/python.rs`, `src/runner.py` | Python cells: the uv environment, the Python process and its protocol |
 | `src/spark.py` | The PySpark-style `spark` (SQLFrame): SQL only, and only through `ucnb.sql()` |
 | `src/udf.rs` | Rust functions callable from SQL |
-| `src/job.rs`, `src/main.rs` | Job mode and the command line |
+| `src/job.rs`, `src/main.rs` | Job mode and the command line; the job status line and exit codes |
+| `src/lambda.rs`, `docker/` | AWS Lambda's runtime loop; the arm64 container image |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
 | `ui/` | Plain HTML/JS, no build step; `ui/lib.mjs` is the pure, tested part |
 | `scripts/check-cooldown.py`, `cooldown.toml`, `deny.toml` | Dependency rules |
