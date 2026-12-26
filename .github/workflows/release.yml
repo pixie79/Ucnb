@@ -109,7 +109,11 @@ jobs:
           docker run --rm ucnb:build --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD iceberg; LOAD athena FROM ucnb_aws; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'iceberg', 'athena')" | tee image-ext.txt
           grep -q "| 5 " image-ext.txt
           # Outside Lambda the default command says where it belongs and stops.
-          docker run --rm ucnb:build 2>&1 | grep -q AWS_LAMBDA_RUNTIME_API
+          # It exits 1 there, which is right, so the exit code is checked apart from the text.
+          code=0
+          docker run --rm ucnb:build > lambda.txt 2>&1 || code=$?
+          [ "$code" -eq 1 ]
+          grep -q AWS_LAMBDA_RUNTIME_API lambda.txt
           docker save ucnb:build | gzip > image-arm64.tar.gz
       - uses: actions/upload-artifact@v4
         if: matrix.name == 'linux-arm64'

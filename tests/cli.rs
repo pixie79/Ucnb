@@ -267,6 +267,22 @@ fn a_job_says_how_it_ended_and_which_limit_it_hit() {
     ]);
     assert_eq!(big.status.code(), Some(125), "{}", text(&big.stderr));
     assert_eq!(last_line(&big)["status"], "out_of_memory");
+    // The words alone, in a file name say, are not a memory failure.
+    let named = ucnb(&["--job", "x", "run", "Out of Memory Error.ipynb"]);
+    assert_eq!(named.status.code(), Some(1), "{}", text(&named.stderr));
+    assert_eq!(last_line(&named)["status"], "error");
+    // The limit holds while ucnb is busy with something that never yields.
+    let busy = ucnb(&[
+        "--job",
+        "busy",
+        "--timeout",
+        "1",
+        "--param",
+        "n=1",
+        "sql",
+        "SELECT count(*) FROM range(100000000000) a, range(1000) b; SELECT 1",
+    ]);
+    assert_eq!(busy.status.code(), Some(124), "{}", text(&busy.stderr));
     // Under a limit a query that fits still runs, spilling where it can.
     let fits = ucnb(&[
         "--memory-limit",

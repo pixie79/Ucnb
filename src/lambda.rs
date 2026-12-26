@@ -72,7 +72,8 @@ async fn invoke(
     let parsed =
         Args::try_parse_from(std::iter::once("ucnb").chain(args.iter().map(String::as_str)))
             .map_err(|e| bad(e.to_string()))?;
-    if matches!(parsed.command, None | Some(Command::Lambda)) {
+    // --example-config would print and stop, and the job would look done.
+    if matches!(parsed.command, None | Some(Command::Lambda)) || parsed.example_config {
         return Err(bad("\"args\" must be a job: sql, run, ask or genie".into()));
     }
     let mut child = tokio::process::Command::new(exe);
@@ -88,7 +89,14 @@ async fn invoke(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let left = Duration::from_millis(deadline).saturating_sub(now + MARGIN);
-        child.env("UCNB_TIMEOUT", left.as_secs().max(1).to_string());
+        if left.as_secs() == 0 {
+            // No time to run anything and still say so before Lambda ends the function.
+            return Err((
+                "ucnb.timeout",
+                "the function's timeout leaves no time for a job: raise it".into(),
+            ));
+        }
+        child.env("UCNB_TIMEOUT", left.as_secs().to_string());
     }
     let memory = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
         .ok()
@@ -99,10 +107,20 @@ async fn invoke(
             format!("{}MB", mb * MEMORY_SHARE / 100),
         );
     }
-    let status = child
-        .status()
-        .await
-        .map_err(|e| ("ucnb.error", format!("could not start the job: {e}")))?;
+    // Lambda keeps /tmp between invocations, and a job stopped for time does not tidy up:
+    // each job gets a folder of its own, removed here however it ended.
+    // One job runs at a time, so this process's id is name enough.
+    let scratch = std::env::temp_dir().join(format!("ucnb-job-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).map_err(|e| {
+        (
+            "ucnb.error",
+            format!("no temporary folder for the job: {e}"),
+        )
+    })?;
+    child.env("TMPDIR", &scratch);
+    let status = child.status().await;
+    std::fs::remove_dir_all(&scratch).ok();
+    let status = status.map_err(|e| ("ucnb.error", format!("could not start the job: {e}")))?;
     match status.code().map(u8::try_from) {
         Some(Ok(0)) => Ok(()),
         Some(Ok(EXIT_TIMEOUT)) => Err((

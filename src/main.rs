@@ -125,68 +125,79 @@ async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     // A job is one command that ends; the Lambda loop serves many and has no end.
     let job = !matches!(args.command, None | Some(Command::Lambda));
-    let (name, limit) = (args.job.clone(), args.timeout.filter(|_| job));
-    let started = std::time::Instant::now();
-    let outcome = match limit {
-        None => run(args).await,
-        Some(seconds) => {
-            let budget = std::time::Duration::from_secs(seconds);
-            match tokio::time::timeout(budget, run(args)).await {
-                Ok(outcome) => outcome,
-                Err(_) => Err(anyhow::anyhow!(
-                    "stopped: the job ran past its {seconds} second limit"
-                )
-                .context(Stopped::Timeout)),
+    let report = Arc::new(Report {
+        job: args.job.clone().filter(|_| job),
+        started: std::time::Instant::now(),
+        said: std::sync::atomic::AtomicBool::new(false),
+    });
+    if let Some(seconds) = args.timeout.filter(|_| job) {
+        // Its own thread, so the limit holds whatever the job is doing: opening the engine
+        // and signing in never yield to the async runtime, and a query runs on a thread
+        // that would keep the process alive.
+        // shortcut: this ends the process without removing the engine's temporary folder.
+        // A container is thrown away, and `ucnb lambda` gives each job a folder it removes;
+        // cancel the query and unwind if timed jobs ever run on a shared disk.
+        let report = Arc::clone(&report);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let message = format!("stopped: the job ran past its {seconds} second limit");
+            if report.say("timeout", Some(&message)) {
+                std::process::exit(EXIT_TIMEOUT.into());
             }
-        }
-    };
+        });
+    }
+    let outcome = run(args).await;
     let (status, code) = match &outcome {
         Ok(()) => ("ok", 0),
-        Err(e) if e.downcast_ref::<Stopped>().is_some() => ("timeout", EXIT_TIMEOUT),
-        // DuckDB's own words for a query that did not fit under --memory-limit.
-        Err(e) if format!("{e:#}").contains("Out of Memory Error") => {
+        // DuckDB's own category for a query that did not fit under --memory-limit: the
+        // start of an error in the chain, not any text that happens to contain the words.
+        Err(e)
+            if e.chain()
+                .any(|cause| cause.to_string().starts_with("Out of Memory Error")) =>
+        {
             ("out_of_memory", EXIT_OUT_OF_MEMORY)
         }
         Err(_) => ("error", 1),
     };
-    if let Err(e) = &outcome {
-        eprintln!("Error: {e:?}");
-    }
-    if let Some(name) = name.filter(|_| job) {
-        let mut line = serde_json::json!({
-            "ucnb_job": name, "status": status,
-            "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        });
-        if let Err(e) = &outcome {
-            line["message"] = format!("{e:#}")
-                .chars()
-                .take(500)
-                .collect::<String>()
-                .into();
-        }
-        if let Some(mb) = peak_memory_mb() {
-            line["peak_memory_mb"] = mb.into();
-        }
-        eprintln!("{line}");
-    }
-    if status == "timeout" {
-        // The query is still running on its own thread and would keep the process alive.
-        // shortcut: this skips clean-up of the engine's temporary folder, which a container
-        // throws away anyway; cancel the query and unwind if jobs run long on shared disks.
-        std::process::exit(code.into());
+    let message = outcome.as_ref().err().map(|e| format!("{e:#}"));
+    if !report.say(status, message.as_deref()) {
+        // The time limit spoke first and is ending the process.
+        std::thread::park();
     }
     code.into()
 }
 
-/// Why a job was stopped by ucnb itself.
-#[derive(Debug)]
-enum Stopped {
-    Timeout,
+/// How a job ended, said once: by the job itself or by its time limit, whichever is first.
+struct Report {
+    /// The name given with --job; without one there is no status line.
+    job: Option<String>,
+    started: std::time::Instant,
+    said: std::sync::atomic::AtomicBool,
 }
 
-impl std::fmt::Display for Stopped {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("timeout")
+impl Report {
+    /// Print the error and the status line. False if the other side already has.
+    fn say(&self, status: &str, message: Option<&str>) -> bool {
+        if self.said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(message) = message {
+            eprintln!("Error: {message}");
+        }
+        if let Some(name) = &self.job {
+            let mut line = serde_json::json!({
+                "ucnb_job": name, "status": status,
+                "seconds": (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            });
+            if let Some(message) = message {
+                line["message"] = message.chars().take(500).collect::<String>().into();
+            }
+            if let Some(mb) = peak_memory_mb() {
+                line["peak_memory_mb"] = mb.into();
+            }
+            eprintln!("{line}");
+        }
+        true
     }
 }
 

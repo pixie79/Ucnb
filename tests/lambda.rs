@@ -22,6 +22,8 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         // Not jobs: the notebook server, this loop again, and nonsense.
         json!({"args": ["--local"]}),
         json!({"args": ["lambda"]}),
+        // Would print the example config and stop, with the job never run.
+        json!({"args": ["--example-config", "sql", "SELECT 42"]}),
         json!({"args": "sql"}),
     ];
     let count = events.len();
@@ -75,9 +77,12 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
     let api = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
+    // Stands in for Lambda's /tmp, which outlives each invocation.
+    let scratch = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucnb"))
         .arg("lambda")
         .env("AWS_LAMBDA_RUNTIME_API", &api)
+        .env("TMPDIR", scratch.path())
         .env_remove("UCNB_CONFIG")
         .env_remove("UCNB_TIMEOUT")
         .env_remove("UCNB_MEMORY_LIMIT")
@@ -121,9 +126,17 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
             ("req-5", "error", "ucnb.bad_event"),
             ("req-6", "error", "ucnb.bad_event"),
             ("req-7", "error", "ucnb.bad_event"),
+            ("req-8", "error", "ucnb.bad_event"),
         ],
         "{stderr}"
     );
+    // Jobs stopped for time or memory tidied nothing themselves; nothing of theirs is left.
+    let left: Vec<_> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
     // The job's own output and status line reach the function's log.
     assert!(stdout.contains("42"), "{stdout}");
     assert!(
