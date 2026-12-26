@@ -305,6 +305,70 @@ cell run with the file system read-only and the network cut off, to
 prove that nothing has to be installed when a job starts. The private-index
 build step has not been run against a real Artifactory.
 
+## Job files
+
+Scheduled jobs are described in YAML, one file per job, kept in git with
+the notebooks and SQL they run:
+
+```
+jobs/
+  trading/
+    daily-stakes.yaml
+  risk/
+    exposure.yaml
+notebooks/
+sql/
+```
+
+The folder is the job's domain and the file its name, so the job above is
+`trading/daily-stakes`. One folder per domain means a CODEOWNERS line per
+domain decides who approves changes to its jobs.
+
+```yaml
+description: Stakes by sport for yesterday
+run: notebooks/daily_stakes.ipynb
+out: /tmp/out
+schedule: "15 6 * * *"
+timezone: Europe/London
+platform: fargate
+timeout: 3600
+memory_mb: 8192
+importance: critical
+needs: [trading/positions]
+params:
+  day: yesterday
+```
+
+| Field | Meaning |
+|---|---|
+| `run` or `sql` | The notebook or the file of SQL to run, as a path from the repository's top folder. One of the two. |
+| `out` | Where results go: a folder for a notebook, a file for SQL. Optional. |
+| `schedule` | Five cron fields: minute, hour, day of month, month, day of week. Numbers, `*`, ranges, lists and `/step`. |
+| `timezone` | The zone the schedule is read in, such as `Europe/London`. Default `UTC`. |
+| `platform` | `lambda` (up to 900 seconds and 10,240 MB) or `fargate` (any length). |
+| `timeout` | Seconds the job may take. |
+| `memory_mb` | Memory for the job's container. |
+| `importance` | `critical`, `high`, `normal` (default) or `low`: decides who is told when it fails. |
+| `needs` | Jobs, as `domain/job`, that must have succeeded for the same run date first. |
+| `params` | Read in SQL as `getvariable('name')`. |
+| `write`, `python`, `workspace` | As the command-line flags of the same names. |
+
+```zsh
+ucnb jobs check
+```
+
+reads every job file under `jobs/` and reports everything wrong, each
+problem with its file: a misspelt field, a notebook that is not there, a
+schedule that is not valid, a limit the platform does not allow, a job
+that needs one that does not exist, jobs that wait on each other in a
+circle. It exits 1 if there is any problem and otherwise prints the jobs
+as a table, so it is the check to run in CI on every pull request. Add
+`--root <folder>` if the repository is not the current folder.
+
+This step only reads and checks the files. Setting the schedules, the
+run history, the status page and alerts are the next steps (PLAN.md
+phases 19 to 23).
+
 ## Genie cells
 
 Ask a Genie space a question. Genie answers once on Databricks (one
@@ -987,9 +1051,9 @@ The rules and the exception process are in `AGENTS.md`.
 
 ## Not yet
 
-Autocomplete in Python cells, Markdown tables and images; job files in
-YAML with schedules, dependencies and a status page (PLAN.md phases 18 to
-23). See PLAN.md section 4.
+Autocomplete in Python cells, Markdown tables and images; for job files,
+setting schedules, run history, dependencies at run time, the status page
+and alerts (PLAN.md phases 19 to 23). See PLAN.md section 4.
 
 ## Licence
 
