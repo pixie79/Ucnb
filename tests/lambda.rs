@@ -123,6 +123,20 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Looked for while the loop is still alive: once it ends, the system would clear away
+    // anything it had left, alive or dead, and hide the difference.
+    if with_python {
+        let pid = std::fs::read_to_string(&mark).expect("the Python cell started");
+        // The signal has been sent by now; give the system a moment to act on it.
+        let gone = || !std::path::Path::new(&format!("/proc/{pid}")).exists();
+        for _ in 0..30 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone(), "what the job started (sleep {pid}) outlived it");
+    }
     child.kill().await.unwrap();
     let out = child.wait_with_output().await.unwrap();
     let (stdout, stderr) = (
@@ -157,16 +171,6 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
     );
     if with_python {
         assert_eq!(told[9].2["errorType"], "ucnb.timeout", "{stderr}");
-        let pid = std::fs::read_to_string(&mark).expect("the Python cell started");
-        // The signal has been sent by now; give the system a moment to act on it.
-        let gone = || !std::path::Path::new(&format!("/proc/{pid}")).exists();
-        for _ in 0..30 {
-            if gone() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(gone(), "what the job started (sleep {pid}) outlived it");
     }
     // Jobs stopped for time or memory tidied nothing themselves; nothing of theirs is left.
     let left: Vec<_> = std::fs::read_dir(scratch.path())

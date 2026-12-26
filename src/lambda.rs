@@ -25,6 +25,13 @@ pub async fn serve() -> Result<()> {
     // No timeout: asking for the next invocation waits for as long as there is none.
     let http = reqwest::Client::new();
     let exe = std::env::current_exe()?;
+    // Whatever a job leaves behind is handed to this process, not to whoever started it,
+    // so that it can be cleared away (see `reap`) before the next event.
+    #[cfg(target_os = "linux")]
+    // SAFETY: sets a flag on this process and nothing else.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+    }
     loop {
         let next = http
             .get(format!("{base}/next"))
@@ -53,6 +60,25 @@ pub async fn serve() -> Result<()> {
             .send()
             .await?
             .error_for_status()?;
+    }
+}
+
+/// Collect every process that has ended and been handed to this one, so that none is left
+/// as a dead entry in the process table to pile up over a warm container's life.
+#[cfg(unix)]
+async fn reap() {
+    // Killed processes take a moment to end; a second is far more than they need.
+    for _ in 0..100 {
+        // SAFETY: waitpid with WNOHANG only reads process state. The job's own process has
+        // been waited for already and no other child of this loop exists between events.
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            // No children left at all.
+            -1 => return,
+            // Some are still ending.
+            0 => tokio::time::sleep(Duration::from_millis(10)).await,
+            // One collected; look for more.
+            _ => {}
+        }
     }
 }
 
@@ -138,6 +164,7 @@ async fn invoke(
                 // SAFETY: killpg only sends a signal; the group is the one made above, which
                 // nothing else joins, and a group with no members left is a harmless error.
                 unsafe { libc::killpg(group, libc::SIGKILL) };
+                reap().await;
             }
             #[cfg(not(unix))]
             let _ = group;
