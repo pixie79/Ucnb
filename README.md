@@ -347,7 +347,7 @@ params:
 | `timezone` | The zone the schedule is read in, such as `Europe/London`. Default `UTC`. |
 | `platform` | `lambda` (up to 900 seconds and 10,240 MB) or `fargate` (any length). |
 | `timeout` | Seconds the job may take. |
-| `memory_mb` | Memory for the job's container. |
+| `memory_mb` | Memory for the job's container. Lambda: 128 to 10,240. Fargate: one of its set sizes (512, whole GB up to 30, every 4 GB from 32 to 60, every 8 GB from 64 to 120, or 244 GB). |
 | `importance` | `critical`, `high`, `normal` (default) or `low`: decides who is told when it fails. |
 | `needs` | Jobs, as `domain/job`, that must have succeeded for the same run date first. |
 | `params` | Read in SQL as `getvariable('name')`. |

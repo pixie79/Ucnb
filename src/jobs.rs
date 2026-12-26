@@ -80,7 +80,18 @@ fn utc() -> String {
 /// Lambda's own ceilings; a job that needs more belongs on Fargate.
 const LAMBDA_MAX_SECONDS: u64 = 900;
 const LAMBDA_MEMORY_MB: std::ops::RangeInclusive<u32> = 128..=10_240;
-const FARGATE_MEMORY_MB: std::ops::RangeInclusive<u32> = 512..=122_880;
+
+/// Fargate sells memory in set sizes, not by the megabyte: 512 MB, every whole GB up to
+/// 30, every 4 GB from 32 to 60, every 8 GB from 64 to 120, and 244 GB.
+fn fargate_memory(mb: u32) -> bool {
+    let gb = mb / 1024;
+    mb == 512
+        || mb.is_multiple_of(1024)
+            && ((1..=30).contains(&gb)
+                || (32..=60).contains(&gb) && gb.is_multiple_of(4)
+                || (64..=120).contains(&gb) && gb.is_multiple_of(8)
+                || gb == 244)
+}
 
 fn plain_name(s: &str) -> bool {
     !s.is_empty()
@@ -151,6 +162,18 @@ impl Job {
                     out.push(format!("{} must end in .{wanted}", file.display()));
                 } else if !root.join(file).is_file() {
                     out.push(format!("{} does not exist", file.display()));
+                } else {
+                    // A link may lead anywhere: what counts is where the file really is.
+                    let inside = root
+                        .canonicalize()
+                        .and_then(|root| Ok(root.join(file).canonicalize()?.starts_with(root)))
+                        .unwrap_or(false);
+                    if !inside {
+                        out.push(format!(
+                            "{} leads outside the repository (a link): keep the file itself inside",
+                            file.display()
+                        ));
+                    }
                 }
             }
         }
@@ -162,6 +185,7 @@ impl Job {
         let zone = &self.timezone;
         let zone_ok = zone == "UTC"
             || zone.split('/').count() >= 2
+                && zone.split('/').all(|part| !part.is_empty())
                 && zone
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "/_-+".contains(c));
@@ -191,12 +215,10 @@ impl Job {
                 }
             }
             Platform::Fargate => {
-                if !FARGATE_MEMORY_MB.contains(&self.memory_mb) {
+                if !fargate_memory(self.memory_mb) {
                     out.push(format!(
-                        "memory_mb {} is outside what Fargate allows ({} to {})",
-                        self.memory_mb,
-                        FARGATE_MEMORY_MB.start(),
-                        FARGATE_MEMORY_MB.end()
+                        "memory_mb {} is not a size Fargate offers: 512, or whole GB (1024 each) up to 30, every 4 GB from 32 to 60, every 8 GB from 64 to 120, or 244",
+                        self.memory_mb
                     ));
                 }
             }
@@ -253,7 +275,13 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
             }
             continue;
         }
-        if !plain_name(&stem(&domain)) {
+        // The whole folder name, not its stem: "trading.v2" must not pass as "trading".
+        let domain_name = domain
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !plain_name(&domain_name) {
             problems.push(format!(
                 "{shown}: a domain folder's name must be lower-case letters, digits, - and _"
             ));
@@ -279,7 +307,7 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
                 ));
                 continue;
             }
-            let name = format!("{}/{}", stem(&domain), stem(&file));
+            let name = format!("{domain_name}/{}", stem(&file));
             let parsed = std::fs::read_to_string(&file)
                 .map_err(anyhow::Error::from)
                 .and_then(|text| Ok(serde_norway::from_str::<Job>(&text)?));
@@ -317,11 +345,14 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
             )
         })
         .collect();
-    if let Some(cycle) = cycle(&needs) {
-        problems.push(format!(
-            "jobs wait on each other in a circle: {}",
-            cycle.join(" needs ")
-        ));
+    // Every job in a circle is told so, against its own file, so one run shows them all.
+    for (name, (shown, _)) in &jobs {
+        if let Some(circle) = circle_from(name, &needs) {
+            problems.push(format!(
+                "{shown}: waits on itself in a circle: {}",
+                circle.join(" needs ")
+            ));
+        }
     }
     Ok((
         jobs.into_iter()
@@ -331,38 +362,37 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
     ))
 }
 
-/// A chain of jobs that leads back to its start, if `needs` has one.
-fn cycle<'a>(needs: &BTreeMap<&'a str, Vec<&'a str>>) -> Option<Vec<&'a str>> {
+/// The chain of needs that leads from `start` back to `start`, if there is one.
+fn circle_from<'a>(
+    start: &'a str,
+    needs: &BTreeMap<&'a str, Vec<&'a str>>,
+) -> Option<Vec<&'a str>> {
     fn visit<'a>(
         at: &'a str,
+        start: &'a str,
         needs: &BTreeMap<&'a str, Vec<&'a str>>,
-        done: &mut BTreeSet<&'a str>,
+        seen: &mut BTreeSet<&'a str>,
         path: &mut Vec<&'a str>,
-    ) -> Option<Vec<&'a str>> {
-        if let Some(start) = path.iter().position(|p| *p == at) {
-            let mut found = path[start..].to_vec();
-            found.push(at);
-            return Some(found);
-        }
-        if !done.insert(at) {
-            return None;
-        }
+    ) -> bool {
         path.push(at);
         for next in needs.get(at).into_iter().flatten() {
-            // A need that is its own job is reported on its own, more plainly.
-            if *next != at
-                && let Some(found) = visit(next, needs, done, path)
-            {
-                return Some(found);
+            // A job that names itself is reported on its own, more plainly.
+            if *next == at {
+                continue;
+            }
+            if *next == start {
+                path.push(start);
+                return true;
+            }
+            if seen.insert(next) && visit(next, start, needs, seen, path) {
+                return true;
             }
         }
         path.pop();
-        None
+        false
     }
-    let mut done = BTreeSet::new();
-    needs
-        .keys()
-        .find_map(|start| visit(start, needs, &mut done, &mut Vec::new()))
+    let mut path = Vec::new();
+    visit(start, start, needs, &mut BTreeSet::new(), &mut path).then_some(path)
 }
 
 /// The jobs as a table for a person to read.
@@ -500,6 +530,17 @@ mod tests {
                 &format!("{DAILY}needs: [trading/a]\npython: true\nparams: {{\"bad name\": x}}\n"),
             ),
             ("jobs/trading/sqlpy.yaml", &format!("{CHECK}python: true\n")),
+            ("jobs/risk/c.yaml", &format!("{DAILY}needs: [risk/d]\n")),
+            ("jobs/risk/d.yaml", &format!("{DAILY}needs: [risk/c]\n")),
+            ("jobs/trading.v2/daily.yaml", DAILY),
+            (
+                "jobs/trading/zone.yaml",
+                &DAILY.replace("Europe/London", "Europe//London"),
+            ),
+            (
+                "jobs/trading/size.yaml",
+                &DAILY.replace("memory_mb: 8192", "memory_mb: 513"),
+            ),
             ("notebooks/daily.ipynb", "{}"),
             ("sql/check.sql", "SELECT 1"),
         ]);
@@ -527,11 +568,20 @@ mod tests {
         has("trading/cron.yaml", "timezone");
         has("trading/b.yaml", "param name");
         has("trading/sqlpy.yaml", "python applies to a notebook");
-        assert!(
-            problems.iter().any(|p| p.contains("in a circle")
-                && p.contains("trading/a needs trading/b needs trading/a")),
-            "{problems:#?}"
+        has(
+            "trading/a.yaml",
+            "in a circle: trading/a needs trading/b needs trading/a",
         );
+        has(
+            "trading/b.yaml",
+            "in a circle: trading/b needs trading/a needs trading/b",
+        );
+        // A second, separate circle is reported in the same run.
+        has("risk/c.yaml", "in a circle");
+        has("risk/d.yaml", "in a circle");
+        has("trading.v2", "lower-case");
+        has("trading/zone.yaml", "timezone");
+        has("trading/size.yaml", "not a size Fargate offers");
         // The one good file raised nothing.
         assert!(
             !problems
@@ -565,6 +615,72 @@ mod tests {
         ] {
             assert!(cron_problem(bad).is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn fargate_sizes_are_the_ones_on_sale() {
+        for good in [
+            512,
+            1024,
+            2048,
+            30 * 1024,
+            32 * 1024,
+            36 * 1024,
+            60 * 1024,
+            64 * 1024,
+            120 * 1024,
+            244 * 1024,
+        ] {
+            assert!(fargate_memory(good), "{good}");
+        }
+        for bad in [
+            0,
+            256,
+            513,
+            1500,
+            31 * 1024,
+            34 * 1024,
+            68 * 1024,
+            124 * 1024,
+            200 * 1024,
+        ] {
+            assert!(!fargate_memory(bad), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_repository_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.sql"), "SELECT 1").unwrap();
+        let dir = repo(&[
+            (
+                "jobs/risk/check.yaml",
+                &CHECK.replace("needs: [trading/daily]\n", ""),
+            ),
+            ("sql/keep", ""),
+        ]);
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.sql"),
+            dir.path().join("sql/check.sql"),
+        )
+        .unwrap();
+        let (_, problems) = load(dir.path()).unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("leads outside the repository")),
+            "{problems:#?}"
+        );
+        // A link that stays inside is fine.
+        std::fs::remove_file(dir.path().join("sql/check.sql")).unwrap();
+        std::fs::write(dir.path().join("sql/real.sql"), "SELECT 1").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("sql/real.sql"),
+            dir.path().join("sql/check.sql"),
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()).unwrap().1, Vec::<String>::new());
     }
 
     #[test]
