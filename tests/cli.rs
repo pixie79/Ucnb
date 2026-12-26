@@ -413,4 +413,7 @@ fn the_python_environment_can_be_built_ahead_of_time() {
         "{}",
         text(&nested.stderr)
     );
+    // So is one that would be built from source, which wheels-only is there to prevent.
+    std::fs::write(&pinned, "six\n-e /tmp/project\n").unwrap();
+    assert!(text(&build().stderr).contains("editable install"));
 }

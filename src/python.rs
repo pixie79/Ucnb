@@ -115,19 +115,30 @@ pub async fn prepare(
     if let Some(file) = requirements {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("python.requirements: cannot read {}", file.display()))?;
-        // The environment is rebuilt when this file changes, and only this file is watched:
-        // a list kept in another file would change without anyone noticing.
-        let includes = |line: &str| {
-            ["-r", "--requirement", "-c", "--constraint"]
+        let starts = |line: &str, options: &[&str]| {
+            options
                 .iter()
                 .any(|option| line.trim_start().starts_with(option))
         };
-        if let Some(line) = text.lines().find(|l| includes(l)) {
-            bail!(
-                "python.requirements: {} pulls in another file ({}); put every requirement in the one file",
-                file.display(),
-                line.trim()
-            );
+        for line in text.lines() {
+            // The environment is rebuilt when this file changes, and only this file is
+            // watched: a list kept in another file would change without anyone noticing.
+            if starts(line, &["-r", "--requirement", "-c", "--constraint"]) {
+                bail!(
+                    "python.requirements: {} pulls in another file ({}); put every requirement in the one file",
+                    file.display(),
+                    line.trim()
+                );
+            }
+            // An editable install is built from source, which runs the project's own build
+            // code: uv allows it even when told to take wheels only.
+            if starts(line, &["-e", "--editable"]) {
+                bail!(
+                    "python.requirements: {} asks for an editable install ({}); only ready-built wheels are installed",
+                    file.display(),
+                    line.trim()
+                );
+            }
         }
         text.hash(&mut hasher);
     }
