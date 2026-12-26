@@ -478,11 +478,14 @@ it is sent the question and the names and types of the chosen tables'
 columns, never rows, and its reply runs read-only.
 
 Before you see the SQL, ucnb has DuckDB plan it against your tables
-without running it or reading a row. If DuckDB objects (a column that is
-not there, say), the objection goes back to the model, which gets up to
-two tries at a correction. An objection names tables and columns only,
-so still no data reaches the model. SQL that DuckDB still refuses is
-shown with the reason, for you to edit; `ucnb ask` stops with it.
+without running it. If DuckDB objects (a column that is not there, say),
+the objection goes back to the model, which gets up to two tries at a
+correction. Only objections that name tables, columns and types go back;
+SQL that calls a table function such as `read_csv` is refused before
+DuckDB opens the file, and any other kind of error (a file behind a view
+that will not open, say) is shown to you and not sent. So still no data
+reaches the model. SQL that DuckDB still refuses is shown with the
+reason, for you to edit; `ucnb ask` stops with it and runs nothing.
 Planning cannot catch an error that depends on values, such as text that
 will not turn into a date.
 
@@ -857,7 +860,9 @@ The rules and the exception process are in `AGENTS.md`.
   Ctrl + Space. After a dot you get what is under it (`catalog.` lists
   schemas, `catalog.schema.` tables, a table or its alias lists columns);
   elsewhere, the columns of the tables the query names, catalogs,
-  built-in functions and SQL words. Python cells have none.
+  built-in functions and SQL words. Names are inserted in double quotes,
+  which is always safe. Nothing is suggested inside a comment or a text
+  value. Python cells have none.
 - **Text cells** show Markdown: headings, bold, italic, code, lists,
   quotes and links. Press Edit (or double-click) to change one, Done or
   Ctrl + Enter to show it. Tables, images and nested lists are not

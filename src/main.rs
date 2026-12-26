@@ -329,13 +329,17 @@ async fn main() -> Result<()> {
             }
             if *sql_only {
                 println!("{sql}");
-                if let Some(problem) = asked.problem {
-                    bail!("DuckDB does not accept this SQL: {problem}");
-                }
+            } else {
+                // On stderr, so the rows can be piped.
+                eprintln!("The model wrote:\n{sql}\n");
+            }
+            // SQL that DuckDB has already refused is shown, never run.
+            if let Some(problem) = asked.problem {
+                bail!("DuckDB does not accept this SQL: {problem}");
+            }
+            if *sql_only {
                 return Ok(());
             }
-            // On stderr, so the rows can be piped.
-            eprintln!("The model wrote:\n{sql}\n");
             let (job, out) = (Arc::clone(&app), out.clone());
             // Whatever the model wrote runs read-only, --write or not.
             return tokio::task::spawn_blocking(move || {

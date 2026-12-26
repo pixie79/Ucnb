@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import {
   autoChart, buildRequest, chartSpec, cleanChart, formatTime, fqName, fromArrow, isNumericType,
-  scaleDecimal, columnStats, completionAt, identText, keptOutput, markdownBlocks, markdownSpans,
+  scaleDecimal, columnStats, compareNumbers, completionAt, keptOutput, markdownBlocks, markdownSpans,
   rankCompletions, tablesIn,
 } from './lib.mjs';
 
@@ -124,6 +124,10 @@ test('markdown becomes blocks and spans, never markup', () => {
     { t: 'link', text: 'link', href: 'https://example.com' },
   ]);
   assert.equal(blocks[2].items.length, 2);
+  // Long text parses in one pass: this took seconds when each block rescanned the rest.
+  const started = Date.now();
+  assert.equal(markdownBlocks('# h\n\ntext\n\n'.repeat(20000)).length, 40000);
+  assert.ok(Date.now() - started < 2000);
   assert.equal(blocks[6].text, '<b>raw</b>');
   // Markup in a file is only ever text.
   assert.deepEqual(blocks[7].spans, [{ t: 'text', text: '<script>alert(1)</script>' }]);
@@ -138,6 +142,11 @@ test('columnStats summarises what is on the page', () => {
   assert.deepEqual(s.rows[0], ['region', undefined, 2, 1, 2, 'north', 'south', null]);
   // Numbers compare as numbers, also when a decimal arrived as text.
   assert.deepEqual(s.rows[2], ['amount', undefined, 2, 1, 2, '7', '10.50', 8.75]);
+  // Integers past 2^53 arrive as text and must not be rounded to compare them.
+  const big = columnStats([cols[2]], [['9007199254740993'], ['9007199254740992'], [5]]);
+  assert.deepEqual(big.rows[0].slice(5, 7), ['5', '9007199254740993']);
+  assert.ok(compareNumbers('-1.50', '-1.5') === 0 && compareNumbers('-2', '1') < 0 && compareNumbers('-10', '-9') < 0);
+  assert.ok(compareNumbers('0.10', '0.9') < 0 && compareNumbers('12', '9.99') > 0 && compareNumbers('-0', 0) === 0);
 });
 
 test('keptOutput keeps the first rows and says how many there were', () => {
@@ -158,6 +167,10 @@ test('completion finds what is being typed', () => {
   assert.deepEqual(completionAt('FROM "my cat".sales.or'), { path: ['my cat', 'sales'], prefix: 'or', from: 20 });
   assert.deepEqual(completionAt('FROM main."odd na'), { path: ['main'], prefix: 'odd na', from: 10 });
   assert.deepEqual(completionAt('WHERE o.'), { path: ['o'], prefix: '', from: 8 });
+  // A quoted name that is finished is not the start of another.
+  assert.deepEqual(completionAt('FROM a.b."bets" b WHERE b.st'), { path: ['b'], prefix: 'st', from: 26 });
+  assert.deepEqual(completionAt('FROM "a"."b"."be'), { path: ['a', 'b'], prefix: 'be', from: 13 });
+  assert.equal(completionAt('FROM "a" '), null);
 });
 
 test('tablesIn reads full names and their aliases', () => {
@@ -169,11 +182,8 @@ test('tablesIn reads full names and their aliases', () => {
   assert.equal(tablesIn('FROM a.b.c WHERE x')[0].alias, 'c');
 });
 
-test('completions are ranked and written safely', () => {
+test('completions are ranked', () => {
   const list = [{ text: 'amount', label: 'amount' }, { text: 'tax_amount', label: 'tax_amount' }, { text: 'amount', label: 'amount' }, { text: 'region', label: 'region' }];
   assert.deepEqual(rankCompletions(list, 'AM').map((c) => c.label), ['amount', 'tax_amount']);
   assert.equal(rankCompletions(list, '').length, 3);
-  assert.equal(identText('amount'), 'amount');
-  assert.equal(identText('order', (w) => w === 'order'), '"order"');
-  assert.equal(identText('odd "name"'), '"odd ""name"""');
 });

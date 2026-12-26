@@ -1075,20 +1075,16 @@ impl App {
                 _ => crate::ai::ask(ai, secret.as_deref(), &question, &schema).await?,
             };
             let (engine, text) = (Arc::clone(&self.engine), sql.clone());
-            // A planning error names tables and columns, never a row's values.
-            let problem = tokio::task::spawn_blocking(move || {
-                engine
-                    .dry_run(&text)
-                    .err()
-                    .map(|e| e.to_string().chars().take(600).collect::<String>())
-            })
-            .await?;
+            let problem = tokio::task::spawn_blocking(move || engine.dry_run(&text)).await?;
             let problem = match problem {
-                Some(problem) if fixes < ASK_FIXES => problem,
+                // Only an objection that names tables and columns goes back to the model.
+                Some(p) if p.names_only && fixes < ASK_FIXES => {
+                    p.text.chars().take(600).collect::<String>()
+                }
                 problem => {
                     return Ok(Asked {
                         sql,
-                        problem,
+                        problem: problem.map(|p| p.text),
                         fixes,
                     });
                 }

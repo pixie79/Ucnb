@@ -200,10 +200,21 @@ export function markdownBlocks(text) {
   const blocks = [];
   const lines = String(text).replaceAll('\r\n', '\n').split('\n');
   let para = [];
+  // The list that the next item joins; a blank line does not end it, anything else does.
+  let list = null;
   const flush = () => { if (para.length) blocks.push({ type: 'p', spans: markdownSpans(para.join(' ')) }); para = []; };
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     let m;
+    if ((m = /^\s*(?:([-*+])|\d+[.)])\s+(.*)$/.exec(line))) {
+      flush();
+      const type = m[1] ? 'ul' : 'ol';
+      if (list?.type !== type) blocks.push((list = { type, items: [] }));
+      list.items.push(markdownSpans(m[2]));
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    list = null;
     if (/^\s*```/.test(line)) {
       flush();
       const code = [];
@@ -215,38 +226,46 @@ export function markdownBlocks(text) {
     } else if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {
       flush();
       blocks.push({ type: 'hr' });
-    } else if ((m = /^\s*(?:([-*+])|\d+[.)])\s+(.*)$/.exec(line))) {
-      flush();
-      const type = m[1] ? 'ul' : 'ol';
-      const prev = blocks.at(-1);
-      const list = prev?.type === type && prev.open ? prev : (blocks.push({ type, items: [], open: true }), blocks.at(-1));
-      list.items.push(markdownSpans(m[2]));
-      continue;
     } else if ((m = /^>\s?(.*)$/.exec(line))) {
       flush();
       blocks.push({ type: 'quote', spans: markdownSpans(m[1]) });
-    } else if (!line.trim()) {
-      flush();
     } else {
       para.push(line.trim());
-      continue;
     }
-    // Anything but another item of the same kind ends a list.
-    for (const b of blocks) if (b !== blocks.at(-1) || b.type === 'p') delete b.open;
   }
   flush();
-  for (const b of blocks) delete b.open;
   return blocks;
 }
 
 // ---- Column statistics ----------------------------------------------------
+
+/**
+ * Order two numbers exactly. A value JS cannot hold (a 64-bit integer, a decimal)
+ * arrives as text and is compared digit by digit, never through Number.
+ */
+export function compareNumbers(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const parts = (v) => {
+    const m = /^(-?)(\d*)\.?(\d*)$/.exec(String(v));
+    return m && { neg: m[1] === '-', int: m[2].replace(/^0+(?=\d)/, ''), frac: m[3].replace(/0+$/, '') };
+  };
+  const [x, y] = [parts(a), parts(b)];
+  // Not plain digits (1e21, NaN): fall back to the nearest number.
+  if (!x || !y) return Number(a) - Number(b);
+  const zero = (p) => !/[1-9]/.test(p.int + p.frac);
+  if (x.neg !== y.neg) return zero(x) && zero(y) ? 0 : x.neg ? -1 : 1;
+  const size = x.int.length - y.int.length
+    || (x.int < y.int ? -1 : x.int > y.int ? 1 : 0)
+    || (x.frac < y.frac ? -1 : x.frac > y.frac ? 1 : 0);
+  return x.neg ? -size : size;
+}
 
 /** A summary of each column of a result already in the page, shaped like a result itself. */
 export function columnStats(columns, rows) {
   const out = columns.map((c, i) => {
     const values = rows.map((r) => r[i]).filter((v) => v !== null);
     const numeric = c.kind === 'number';
-    const less = (a, b) => (numeric ? Number(a) < Number(b) : String(a) < String(b));
+    const less = (a, b) => (numeric ? compareNumbers(a, b) < 0 : String(a) < String(b));
     let [min, max, sum] = [null, null, 0];
     for (const v of values) {
       if (min === null || less(v, min)) min = v;
@@ -287,7 +306,10 @@ export function keptOutput(result, printed) {
 // ---- Autocomplete ---------------------------------------------------------
 
 const NAME = '"(?:[^"]|"")*"|[A-Za-z_][\\w$]*';
-const TAIL = new RegExp(`((?:(?:${NAME})\\s*\\.\\s*)*)("(?:[^"]|"")*|[A-Za-z_][\\w$]*)?$`);
+const PATH = `((?:(?:${NAME})\\s*\\.\\s*)*)`;
+// A name still being typed is bare, or quoted and not yet closed.
+const BARE_TAIL = new RegExp(`${PATH}([A-Za-z_][\\w$]*)?$`);
+const OPEN_TAIL = new RegExp(`${PATH}("(?:[^"]|"")*)$`);
 const unquote = (s) => (s.startsWith('"') ? s.replace(/^"|"$/g, '').replaceAll('""', '"') : s);
 const names = (text) => [...text.matchAll(new RegExp(NAME, 'g'))].map((m) => unquote(m[0]));
 
@@ -297,7 +319,10 @@ const names = (text) => [...text.matchAll(new RegExp(NAME, 'g'))].map((m) => unq
  * where that part starts. Null when there is nothing to complete.
  */
 export function completionAt(before) {
-  const m = TAIL.exec(before);
+  // An odd number of quotes means the cursor is inside one; otherwise the last quote closed a name.
+  const open = (before.match(/"/g) || []).length % 2 === 1;
+  const m = (open ? OPEN_TAIL : BARE_TAIL).exec(before);
+  if (!m) return null;
   const path = names(m[1]);
   const typed = m[2] ?? '';
   if (!path.length && !typed) return null;
@@ -316,10 +341,6 @@ export function tablesIn(sql) {
     return { catalog, schema, table, alias };
   });
 }
-
-/** A name as SQL: bare when that is safe, quoted when it is not or is a keyword. */
-export const identText = (name, isKeyword = () => false) =>
-  (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !isKeyword(name.toLowerCase()) ? name : quoteIdent(name));
 
 /** Candidates that fit what was typed: those starting with it first, then those containing it. */
 export function rankCompletions(candidates, prefix, limit = 50) {

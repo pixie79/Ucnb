@@ -88,6 +88,13 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// What a dry run found wrong with a model's SQL.
+pub struct Problem {
+    pub text: String,
+    /// The text names only tables, columns and types, so it may go back to the model.
+    pub names_only: bool,
+}
+
 /// Rows a column summary reads from the start of a table.
 pub const SUMMARY_ROWS: usize = 100_000;
 
@@ -213,20 +220,57 @@ impl Engine {
         Ok(())
     }
 
-    /// What DuckDB objects to in `text` as a read-only request, found without reading a
-    /// row: every statement is checked and planned, and none is run.
-    pub fn dry_run(&self, text: &str) -> Result<()> {
-        let conn = self.conn()?;
+    /// What DuckDB objects to in SQL a model wrote, found by planning each statement and
+    /// running none. Table functions are refused first, because planning one opens its
+    /// file; a view over files still has their headers read here, on this machine.
+    pub fn dry_run(&self, text: &str) -> Option<Problem> {
+        fn reads_a_file(v: &Value) -> bool {
+            match v {
+                Value::Object(map) => {
+                    map.get("type") == Some(&json!("TABLE_FUNCTION"))
+                        || map.values().any(reads_a_file)
+                }
+                Value::Array(items) => items.iter().any(reads_a_file),
+                _ => false,
+            }
+        }
+        // Our own refusals and DuckDB's parser quote only the SQL they were given.
+        let ours = |e: anyhow::Error| Problem {
+            text: e.to_string(),
+            names_only: true,
+        };
+        let conn = match self.conn() {
+            Ok(conn) => conn,
+            Err(e) => return Some(ours(e)),
+        };
         let statements = sql::split_statements(text);
         if statements.is_empty() {
-            bail!("nothing to run");
+            return Some(ours(anyhow!("nothing to run")));
         }
         for s in &statements {
-            crate::sources::check_database_access(s)?;
-            self.check_select(&conn, s)?;
-            conn.prepare(s)?;
+            let checked = crate::sources::check_database_access(s)
+                .and_then(|()| self.check_select(&conn, s))
+                .and_then(|()| self.parse_select(&conn, s));
+            match checked {
+                Err(e) => return Some(ours(e)),
+                Ok(parsed) if reads_a_file(&parsed) => {
+                    return Some(ours(anyhow!(
+                        "query the listed tables only: no table functions such as read_csv or read_parquet"
+                    )));
+                }
+                Ok(_) => {}
+            }
+            if let Err(e) = conn.prepare(s) {
+                let text = e.to_string();
+                // Binding and catalog errors name tables, columns and types. Anything else
+                // (a file that would not open or parse) may quote what a file holds.
+                let names_only = ["Binder Error", "Catalog Error", "Parser Error"]
+                    .iter()
+                    .any(|kind| text.starts_with(kind));
+                return Some(Problem { text, names_only });
+            }
         }
-        Ok(())
+        None
     }
 
     /// DuckDB's summary of each column of `t`: type, range, distinct count, nulls.
@@ -234,10 +278,13 @@ impl Engine {
         // shortcut: only the first SUMMARY_ROWS rows are read, so a huge table stays cheap;
         // sample properly if the head of a table proves unrepresentative.
         // Not a read-only request: SUMMARIZE is not a SELECT, and this text is ours.
-        self.run(
+        // One row comes back per column, so the cap on a query's rows does not apply.
+        self.run_capped(
             &format!("SUMMARIZE SELECT * FROM {} LIMIT {SUMMARY_ROWS}", t.sql()),
             false,
             id,
+            Arc::default(),
+            usize::MAX,
         )
     }
 
@@ -353,6 +400,17 @@ impl Engine {
         id: Option<&str>,
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<QueryResult> {
+        self.run_capped(text, read_only, id, stop, self.max_rows)
+    }
+
+    fn run_capped(
+        &self,
+        text: &str,
+        read_only: bool,
+        id: Option<&str>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        max_rows: usize,
+    ) -> Result<QueryResult> {
         let started = Instant::now();
         let conn = self.conn()?;
         // Registered before any archive is fetched, so Stop works from the first moment.
@@ -370,7 +428,7 @@ impl Engine {
         }
         let (text, _scratch) = prepared?;
         let text = &text;
-        self.run_on(&conn, text, read_only, started)
+        self.run_on(&conn, text, read_only, started, max_rows)
             .map_err(|e| match e.to_string() {
                 m if m.to_lowercase().contains("interrupt") => anyhow!("Query cancelled."),
                 _ => e,
@@ -383,6 +441,7 @@ impl Engine {
         text: &str,
         read_only: bool,
         started: Instant,
+        max_rows: usize,
     ) -> Result<QueryResult> {
         let last = self.lead_in(conn, text, read_only)?;
         let mut stmt = conn.prepare(&last)?;
@@ -391,7 +450,7 @@ impl Engine {
         let (mut batches, mut rows, mut truncated) = (Vec::new(), 0, false);
         for batch in stream {
             let batch = batch?;
-            let room = self.max_rows - rows;
+            let room = max_rows - rows;
             truncated = batch.num_rows() > room;
             let batch = batch.slice(0, batch.num_rows().min(room));
             rows += batch.num_rows();
@@ -1131,14 +1190,49 @@ mod tests {
         assert_eq!(named("á"), [["lower", "INTEGER"]]);
 
         // A dry run finds what DuckDB would refuse, and runs nothing.
-        assert!(e.dry_run("SELECT a FROM s.t").is_ok());
-        let wrong = e.dry_run("SELECT nope FROM s.t").unwrap_err().to_string();
-        assert!(wrong.contains("nope"), "{wrong}");
-        assert!(e.dry_run("DELETE FROM s.t").is_err());
+        assert!(e.dry_run("SELECT a FROM s.t").is_none());
+        let wrong = e.dry_run("SELECT nope FROM s.t").unwrap();
+        assert!(
+            wrong.text.contains("nope") && wrong.names_only,
+            "{}",
+            wrong.text
+        );
+        assert!(e.dry_run("DELETE FROM s.t").is_some());
         assert!(
             e.dry_run("CREATE TABLE s.made AS SELECT 1; SELECT 1")
-                .is_err()
+                .is_some()
         );
+        // A table function would open its file to be planned, so it is refused unopened;
+        // a file reached through a view is opened, and what it says stays on this machine.
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("secret.csv");
+        std::fs::write(&csv, "name,amount\nprivate-value,not-a-number\n").unwrap();
+        let read = format!(
+            "read_csv({}, columns = {{'name': 'VARCHAR', 'amount': 'INT'}})",
+            sql::quote_lit(&csv.display().to_string())
+        );
+        let refused = e.dry_run(&format!("SELECT * FROM {read}")).unwrap();
+        assert!(
+            refused.names_only && refused.text.contains("listed tables only"),
+            "{}",
+            refused.text
+        );
+        assert!(
+            e.dry_run(&format!(
+                "SELECT * FROM s.t WHERE a IN (SELECT amount FROM {read})"
+            ))
+            .is_some()
+        );
+        e.run(
+            &format!("CREATE VIEW s.gone AS SELECT * FROM {read}"),
+            false,
+            None,
+        )
+        .unwrap();
+        std::fs::remove_file(&csv).unwrap();
+        let unreadable = e.dry_run("SELECT * FROM s.gone").unwrap();
+        assert!(!unreadable.names_only, "{}", unreadable.text);
+        e.run("DROP VIEW s.gone", false, None).unwrap();
         assert!(
             e.tables("memory", "s")
                 .unwrap()
@@ -1150,6 +1244,17 @@ mod tests {
             .unwrap();
         let stats = text(&e.summarize(&t, None).unwrap());
         assert_eq!(stats.len(), 2);
+        // One row per column, whatever the cap on a query's rows.
+        let tight = Engine::open(1).unwrap();
+        tight
+            .run(
+                "CREATE SCHEMA s; CREATE TABLE s.t(a INT, b VARCHAR)",
+                false,
+                None,
+            )
+            .unwrap();
+        let all = tight.summarize(&t, None).unwrap();
+        assert!(all.num_rows() == 2 && !all.truncated);
         assert_eq!(
             stats[0][..4],
             row(&[Some("a"), Some("INTEGER"), Some("1"), Some("5")])[..]

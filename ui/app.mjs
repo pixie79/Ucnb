@@ -1,6 +1,6 @@
 import {
   AGGS, MARKS, autoChart, buildRequest, chartSpec, cleanChart, columnStats, completionAt,
-  fqName, fromArrow, identText, isNumericType, keptOutput, markdownBlocks, quoteIdent, rankCompletions,
+  fqName, fromArrow, isNumericType, keptOutput, markdownBlocks, quoteIdent, rankCompletions,
   sameTable, tablesIn,
 } from '/assets/lib.mjs';
 
@@ -99,6 +99,8 @@ const newCell = (kind, mode) => ({
 });
 const modeOf = (cell) => cell.ucnb.mode || 'sql';
 const markDirty = () => { state.dirty = true; };
+/** What a cell would run as it stands: a result is the cell's own only while this is unchanged. */
+const stamp = (cell) => JSON.stringify([cell.source, modeOf(cell) === 'build' ? cell.ucnb.build : null]);
 
 /** What is under a catalog, schema or table (or the catalogs, for `{}`), remembered. */
 function treeOf(ref) {
@@ -119,7 +121,7 @@ const toDto = () => {
     // A result goes into the file only if it is the result of the cell as it now reads.
     cells: state.cells.map((c) => ({
       kind: c.kind, source: c.source, ucnb: c.ucnb, raw: c.raw,
-      output: keep && c.ranSource === c.source ? keptOutput(c.result, c.printed) : undefined,
+      output: keep && c.ran === stamp(c) ? keptOutput(c.result, c.printed) : undefined,
     })),
   };
 };
@@ -133,7 +135,7 @@ function loadNotebook(dto, name) {
       // The server has already reduced a file's result to plain values in a fixed shape.
       cell.result = c.output.columns ? { ...c.output, kept: true } : null;
       cell.printed = c.output.text || '';
-      cell.ranSource = c.source;
+      cell.ran = stamp(cell);
     }
     return cell;
   });
@@ -288,16 +290,19 @@ function markdownView(text) {
 
 // ---- autocomplete ---------------------------------------------------------
 const SQL_WORDS = Object.keys(CodeMirror.resolveMode('text/x-sql').keywords || {});
-const isKeyword = (word) => SQL_WORDS.includes(word);
 
 /** Names that fit at the cursor: what follows a dot, or columns, catalogs and SQL words. */
 async function sqlHint(cm, explicit) {
   const cur = cm.getCursor();
+  // Nothing to suggest inside a comment or a 'text' value; a "quoted name" is a name.
+  const token = cm.getTokenAt(cur);
+  if (/comment/.test(token.type) || (/string/.test(token.type) && !token.string.startsWith('"'))) return null;
   const at = completionAt(cm.getRange({ line: cur.line, ch: 0 }, cur));
   if (!at) return null;
   // Typing one letter should not open a list of every keyword.
   if (!explicit && !at.path.length && at.prefix.length < 2) return null;
-  const named = (rows, kind) => rows.map(([name, type]) => ({ label: name, text: identText(name, isKeyword), kind: kind || type }));
+  // Always quoted: no list of words is complete enough to say when a bare name is safe.
+  const named = (rows, kind) => rows.map(([name, type]) => ({ label: name, text: quoteIdent(name), kind: kind || type }));
   const quiet = (promise) => promise.catch(() => []);
   const tables = tablesIn(cm.getValue());
   let found = [];
@@ -435,7 +440,7 @@ function askBody(cell, body) {
         : 'Ask needs a workspace connection and an [ai] endpoint in the config file.'),
   );
   if (cell.source) {
-    put(body, h('div', { class: 'meta' }, `${cell.askNote || ''}The SQL below was checked against your tables without reading any rows. Read it, then press Run. It can only read data.`));
+    put(body, h('div', { class: 'meta' }, `${cell.askNote || ''}DuckDB has planned the SQL below against your tables without running it. Read it, then press Run. It can only read data.`));
     editor(cell, body);
   }
 }
@@ -597,10 +602,12 @@ async function runPython(cell) {
   cell.error = null;
   cell.runBtn.textContent = STOP;
   renderOutput(cell);
+  // Taken before the wait: the cell can be edited while it runs.
+  const ran = stamp(cell);
   try {
     const r = await api('POST', '/api/py/run', { code: cell.source, session: state.pySession, consent: true });
     cell.error = r.error;
-    cell.ranSource = cell.source;
+    cell.ran = ran;
     cell.printed = [r.stdout, r.text].filter(Boolean).join(r.stdout && !r.stdout.endsWith('\n') ? '\n' : '');
     cell.result = r.arrow ? {
       ...fromArrow(Arrow.tableFromIPC(Uint8Array.from(atob(r.arrow), (c) => c.charCodeAt(0))), Arrow),
@@ -637,8 +644,10 @@ async function run(cell) {
     const text = mode === 'genie' ? genieSql(cell) : cell.source;
     if (!text.trim()) throw new Error(mode === 'ask' ? 'Press "Write SQL" first.' : 'Nothing to run.');
     // The session ties the result to this notebook: its Python cells see it as _sqldf.
+    // Taken before the wait: the cell can be edited while it runs.
+    const ran = stamp(cell);
     cell.result = await query({ sql: text, mode, id: cell.queryId, session });
-    cell.ranSource = cell.source;
+    cell.ran = ran;
   } catch (e) {
     cell.error = mode === 'genie' && /does not exist/i.test(e.message)
       ? 'The saved answer is gone because ucnb was restarted. Press "Ask again" to fetch it.'
