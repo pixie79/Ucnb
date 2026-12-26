@@ -24,6 +24,8 @@ this way.
 | `src/udf.rs` | Rust functions callable from SQL |
 | `src/job.rs`, `src/main.rs` | Job mode and the command line; the job status line and exit codes |
 | `src/jobs.rs` | Job files (`jobs/<domain>/<job>.yaml`): reading and checking them |
+| `src/schedule.rs` | `ucnb jobs plan` / `apply`: EventBridge Scheduler made to match the job files; `infra/platform.yaml` |
+| `src/timezones.txt` | Time zone names, written by `scripts/timezones.py` |
 | `src/lambda.rs`, `docker/` | AWS Lambda's runtime loop; the arm64 container image |
 | `src/server.rs` | HTTP API, request guard, embedded UI |
 | `ui/` | Plain HTML/JS, no build step; `ui/lib.mjs` is the pure, tested part |
