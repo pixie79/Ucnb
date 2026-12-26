@@ -231,6 +231,10 @@ COPY jobs/ /jobs/
 ENV UCNB_CONFIG=/etc/ucnb/config.toml
 ```
 
+Python cells in a job can call APIs and anything else on the network, as
+they can on your own machine: what a job can reach is decided by where
+you run it (its subnet and security group), not by ucnb or the image.
+
 **Python packages.** A job cannot install anything when it runs (no
 writable disk on Lambda, often no route to an index), so packages go in
 at build time. Name them in the config, as `packages` or as a pinned
@@ -297,7 +301,8 @@ stopped ECS tasks whose container exit code is not 0.
 
 Not yet run on AWS: tested against a stand-in for Lambda's runtime API,
 and the image is smoke-tested in the release build, including a Python
-cell with a read-only file system and no network. The private-index
+cell run with the file system read-only and the network cut off, to
+prove that nothing has to be installed when a job starts. The private-index
 build step has not been run against a real Artifactory.
 
 ## Genie cells

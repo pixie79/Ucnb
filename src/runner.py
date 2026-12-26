@@ -41,6 +41,25 @@ _requests = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 sys.stdin = open(os.devnull)
 
 
+def _end_with_ucnb():
+    """Stop when ucnb has gone, even in the middle of a cell.
+
+    ucnb ends this process when it stops normally. A job that hits its time
+    limit ends at once and cannot, and a busy cell never reads the closed
+    pipe, so watch for the parent changing (the sign of being orphaned).
+    """
+    import time
+
+    parent = os.getppid()
+    while os.getppid() == parent:
+        time.sleep(1)
+    os._exit(1)
+
+
+if os.name == "posix":
+    threading.Thread(target=_end_with_ucnb, daemon=True).start()
+
+
 def _call(path, body, info=None):
     request = urllib.request.Request(
         URL.rsplit("/", 1)[0] + path,

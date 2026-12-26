@@ -132,6 +132,31 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
         text(&refused.stderr)
     );
 
+    // A job stopped for time takes its Python with it, even one busy in a cell.
+    let busy = dir.path().join("busy.ipynb");
+    let mark = dir.path().join("pid");
+    std::fs::write(&busy, serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        cell(&format!("import os, time\nopen({:?}, 'w').write(str(os.getpid()))\nwhile True:\n    time.sleep(0.1)", mark.to_str().unwrap())),
+    ]}).to_string()).unwrap();
+    // Its output is not read: a Python that outlived the job would hold those pipes open
+    // and hang this test where it should fail it.
+    let stopped = Command::new(env!("CARGO_BIN_EXE_ucnb"))
+        .args(["--local", "--config", on, "--timeout", "8", "run"])
+        .args([busy.to_str().unwrap(), "--python"])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(stopped.code(), Some(124));
+    let pid = std::fs::read_to_string(&mark).expect("the Python cell started");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    #[cfg(unix)]
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists() || !cfg!(target_os = "linux"),
+        "Python {pid} outlived the job"
+    );
+
     // With both, Python sees what the SQL cell made, through ucnb.sql().
     let ran = ucnb(&["--write", "--config", on, "run", nb, "--python"]);
     assert!(ran.status.success(), "{}", text(&ran.stderr));
@@ -267,6 +292,35 @@ fn a_job_says_how_it_ended_and_which_limit_it_hit() {
     ]);
     assert_eq!(big.status.code(), Some(125), "{}", text(&big.stderr));
     assert_eq!(last_line(&big)["status"], "out_of_memory");
+    // The same from a notebook cell, which adds its own words in front.
+    let dir = tempfile::tempdir().unwrap();
+    let nb = dir.path().join("big.ipynb");
+    std::fs::write(
+        &nb,
+        serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null,
+         "source": "%sql\nSELECT list(i::VARCHAR || repeat('x', 200)) FROM range(2000000) t(i)"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let cell = ucnb(&[
+        "--job",
+        "big",
+        "--memory-limit",
+        "20MB",
+        "run",
+        nb.to_str().unwrap(),
+    ]);
+    assert_eq!(cell.status.code(), Some(125), "{}", text(&cell.stderr));
+    let line = last_line(&cell);
+    assert_eq!(line["status"], "out_of_memory");
+    assert!(
+        line["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cell 1 failed"),
+        "{line}"
+    );
     // The words alone, in a file name say, are not a memory failure.
     let named = ucnb(&["--job", "x", "run", "Out of Memory Error.ipynb"]);
     assert_eq!(named.status.code(), Some(1), "{}", text(&named.stderr));
