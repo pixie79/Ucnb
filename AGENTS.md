@@ -45,10 +45,15 @@ a new ADR.
    its own workspace, and never to a storage or result link.
 4. Read-only mode is enforced by DuckDB's parser (`Engine::check_select`),
    on the exact text that is then executed. Build, Ask and Genie cells are
-   always read-only.
+   always read-only. Ask sends a model the question, table and column
+   names, and a planning error from `Engine::dry_run`: never rows, so the
+   model's SQL is planned, not run, when it is checked.
 5. Notebook files are untrusted. Nothing from a file is rendered as HTML
-   (the UI only uses `textContent` through `h()`/`put()`), and cell
-   settings pass through `ipynb::sanitize_meta`.
+   (the UI only uses `textContent` through `h()`/`put()`; Markdown is
+   parsed into blocks by `ui/lib.mjs` and built the same way), cell
+   settings pass through `ipynb::sanitize_meta` and a kept result through
+   `ipynb::sanitize_output`. Rows are written into a notebook only when
+   the notebook's `keep_outputs` is on.
 6. Anything interpolated into SQL is quoted with `quote_ident` /
    `quote_lit` or validated against a closed set first.
 7. Identifiers from a server response that go into a URL path are

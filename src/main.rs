@@ -322,9 +322,16 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("--table {t:?} must be catalog.schema.table"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let sql = app.ask_sql(question, tables).await?;
+            let asked = app.ask_sql(question, tables).await?;
+            let sql = asked.sql;
+            if asked.fixes > 0 {
+                eprintln!("The model corrected its SQL {} time(s).", asked.fixes);
+            }
             if *sql_only {
                 println!("{sql}");
+                if let Some(problem) = asked.problem {
+                    bail!("DuckDB does not accept this SQL: {problem}");
+                }
                 return Ok(());
             }
             // On stderr, so the rows can be piped.

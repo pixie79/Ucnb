@@ -117,7 +117,8 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 15 | DataFusion spike | Later |
 
 Decided against (23 December 2026): an operating-system sandbox for Python cells. Python stays opt-in, consent-gated and never combined with the network allowlist.
-| 16 | Autocomplete, markdown rendering, saved outputs | Later |
+| 16 | SQL autocomplete (catalog, schema, table, column, alias), Markdown shown in text cells, results kept in the notebook file when asked | Built (v0.6); tested in a browser against local DuckDB, **autocomplete not tried against a real Unity Catalog** |
+| 16a | Ask checks its own SQL: DuckDB plans it without reading rows and the model corrects what it objects to (twice at most). Column statistics for a result and for a table | Built (v0.6), tested against a stand-in model |
 
 ## 5. Test plan
 

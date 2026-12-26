@@ -88,6 +88,9 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Rows a column summary reads from the start of a table.
+pub const SUMMARY_ROWS: usize = 100_000;
+
 impl Engine {
     pub fn open(max_rows: usize) -> Result<Self> {
         // Repository definitions (for AWS's extensions) stay in ucnb's own folder, not ~/.duckdb.
@@ -208,6 +211,34 @@ impl Engine {
             bail!("{function}() is not available in read-only SQL: write the query out");
         }
         Ok(())
+    }
+
+    /// What DuckDB objects to in `text` as a read-only request, found without reading a
+    /// row: every statement is checked and planned, and none is run.
+    pub fn dry_run(&self, text: &str) -> Result<()> {
+        let conn = self.conn()?;
+        let statements = sql::split_statements(text);
+        if statements.is_empty() {
+            bail!("nothing to run");
+        }
+        for s in &statements {
+            crate::sources::check_database_access(s)?;
+            self.check_select(&conn, s)?;
+            conn.prepare(s)?;
+        }
+        Ok(())
+    }
+
+    /// DuckDB's summary of each column of `t`: type, range, distinct count, nulls.
+    pub fn summarize(&self, t: &sql::TableRef, id: Option<&str>) -> Result<QueryResult> {
+        // shortcut: only the first SUMMARY_ROWS rows are read, so a huge table stays cheap;
+        // sample properly if the head of a table proves unrepresentative.
+        // Not a read-only request: SUMMARIZE is not a SELECT, and this text is ours.
+        self.run(
+            &format!("SUMMARIZE SELECT * FROM {} LIMIT {SUMMARY_ROWS}", t.sql()),
+            false,
+            id,
+        )
     }
 
     /// Extensions this build carries, so they need no download.
@@ -1098,5 +1129,30 @@ mod tests {
         assert_eq!(named("T"), [["a", "INTEGER"], ["b", "VARCHAR"]]);
         assert_eq!(named("Á"), [["upper", "INTEGER"]]);
         assert_eq!(named("á"), [["lower", "INTEGER"]]);
+
+        // A dry run finds what DuckDB would refuse, and runs nothing.
+        assert!(e.dry_run("SELECT a FROM s.t").is_ok());
+        let wrong = e.dry_run("SELECT nope FROM s.t").unwrap_err().to_string();
+        assert!(wrong.contains("nope"), "{wrong}");
+        assert!(e.dry_run("DELETE FROM s.t").is_err());
+        assert!(
+            e.dry_run("CREATE TABLE s.made AS SELECT 1; SELECT 1")
+                .is_err()
+        );
+        assert!(
+            e.tables("memory", "s")
+                .unwrap()
+                .iter()
+                .all(|r| r[0] != "made")
+        );
+
+        e.run("INSERT INTO s.t VALUES (1, 'x'), (5, NULL)", false, None)
+            .unwrap();
+        let stats = text(&e.summarize(&t, None).unwrap());
+        assert_eq!(stats.len(), 2);
+        assert_eq!(
+            stats[0][..4],
+            row(&[Some("a"), Some("INTEGER"), Some("1"), Some("5")])[..]
+        );
     }
 }
