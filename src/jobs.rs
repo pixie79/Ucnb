@@ -287,12 +287,27 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
             ));
             continue;
         }
-        for file in entries(&domain)? {
+        // A folder that cannot be read is one more problem, not the end of the check.
+        let files = match entries(&domain) {
+            Ok(files) => files,
+            Err(e) => {
+                problems.push(format!("{shown}: {e:#}"));
+                continue;
+            }
+        };
+        for file in files {
             let shown = file
                 .strip_prefix(root)
                 .unwrap_or(&file)
                 .display()
                 .to_string();
+            if file.is_dir() {
+                // Job files inside it would be skipped without a word.
+                problems.push(format!(
+                    "{shown}: a domain folder holds job files only, not folders: jobs/<domain>/<job>.yaml"
+                ));
+                continue;
+            }
             match file.extension().and_then(|e| e.to_str()) {
                 Some("yaml") => {}
                 Some("yml") => {
@@ -530,6 +545,7 @@ mod tests {
                 &format!("{DAILY}needs: [trading/a]\npython: true\nparams: {{\"bad name\": x}}\n"),
             ),
             ("jobs/trading/sqlpy.yaml", &format!("{CHECK}python: true\n")),
+            ("jobs/trading/nested/deep.yaml", DAILY),
             ("jobs/risk/c.yaml", &format!("{DAILY}needs: [risk/d]\n")),
             ("jobs/risk/d.yaml", &format!("{DAILY}needs: [risk/c]\n")),
             ("jobs/trading.v2/daily.yaml", DAILY),
@@ -580,6 +596,7 @@ mod tests {
         has("risk/c.yaml", "in a circle");
         has("risk/d.yaml", "in a circle");
         has("trading.v2", "lower-case");
+        has("trading/nested", "not folders");
         has("trading/zone.yaml", "timezone");
         has("trading/size.yaml", "not a size Fargate offers");
         // The one good file raised nothing.
@@ -681,6 +698,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(dir.path()).unwrap().1, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_does_not_hide_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo(&[
+            ("jobs/locked/x.yaml", DAILY),
+            ("jobs/trading/typo.yaml", &format!("{DAILY}timeot: 5\n")),
+            ("notebooks/daily.ipynb", "{}"),
+        ]);
+        let locked = dir.path().join("jobs/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything, so only check when the lock really holds.
+        if std::fs::read_dir(&locked).is_err() {
+            let (_, problems) = load(dir.path()).unwrap();
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.starts_with("jobs/locked: cannot read")),
+                "{problems:#?}"
+            );
+            assert!(
+                problems.iter().any(|p| p.contains("timeot")),
+                "{problems:#?}"
+            );
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
