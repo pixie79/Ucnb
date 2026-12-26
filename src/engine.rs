@@ -632,10 +632,18 @@ impl Engine {
         )
     }
 
+    /// Names match in any case of A to Z, as they do in DuckDB's own SQL. Not `lower()`:
+    /// that also folds letters such as Á, and DuckDB keeps "Á" and "á" as two tables.
     pub fn columns(&self, t: &sql::TableRef) -> Result<Vec<Vec<String>>> {
+        const FOLD: &str = "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'";
         self.list(
-            "SELECT column_name, data_type FROM information_schema.columns \
-             WHERE table_catalog = ? AND table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+            &format!(
+                "SELECT column_name, data_type FROM information_schema.columns \
+                 WHERE translate(table_catalog, {FOLD}) = translate(?, {FOLD}) \
+                 AND translate(table_schema, {FOLD}) = translate(?, {FOLD}) \
+                 AND translate(table_name, {FOLD}) = translate(?, {FOLD}) \
+                 ORDER BY ordinal_position"
+            ),
             &[&t.catalog, &t.schema, &t.table],
             2,
         )
@@ -1072,5 +1080,23 @@ mod tests {
             table: "t".into(),
         };
         assert_eq!(e.columns(&t).unwrap(), [["a", "INTEGER"], ["b", "VARCHAR"]]);
+        // Found in any case of A to Z, but "Á" and "á" are two tables to DuckDB.
+        e.run(
+            "CREATE TABLE s.\"Á\"(upper INT); CREATE TABLE s.\"á\"(lower INT)",
+            false,
+            None,
+        )
+        .unwrap();
+        let named = |table: &str| {
+            e.columns(&sql::TableRef {
+                catalog: "MEMORY".into(),
+                schema: "S".into(),
+                table: table.into(),
+            })
+            .unwrap()
+        };
+        assert_eq!(named("T"), [["a", "INTEGER"], ["b", "VARCHAR"]]);
+        assert_eq!(named("Á"), [["upper", "INTEGER"]]);
+        assert_eq!(named("á"), [["lower", "INTEGER"]]);
     }
 }

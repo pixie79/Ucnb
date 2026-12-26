@@ -75,6 +75,19 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Ask the [ai] model a question about some tables; print its SQL and the rows
+    Ask {
+        question: String,
+        /// A table the question is about, as catalog.schema.table (repeat for more)
+        #[arg(short, long = "table", required = true)]
+        tables: Vec<String>,
+        /// Print the SQL and stop, without running it
+        #[arg(long)]
+        sql_only: bool,
+        /// Write the whole result to a .csv, .parquet or .json file
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Run a notebook's SQL cells in order
     Run {
         notebook: PathBuf,
@@ -231,7 +244,9 @@ async fn main() -> Result<()> {
         let mut files = Vec::new();
         // A job may write where it was told to, and nowhere else.
         match &args.command {
-            Some(Command::Sql { out: Some(out), .. }) => files.push(out.display().to_string()),
+            Some(Command::Sql { out: Some(out), .. } | Command::Ask { out: Some(out), .. }) => {
+                files.push(out.display().to_string())
+            }
             Some(Command::Run {
                 out_dir: Some(dir), ..
             }) => {
@@ -292,6 +307,40 @@ async fn main() -> Result<()> {
             // Python can run long past a token's life, and a Lakebase password or a share's
             // file addresses last about an hour: keep them fresh as the UI does.
             app.spawn_refresher();
+        }
+        if let Command::Ask {
+            question,
+            tables,
+            sql_only,
+            out,
+        } = &command
+        {
+            let tables = tables
+                .iter()
+                .map(|t| {
+                    ucnb::sql::TableRef::parse(t)
+                        .with_context(|| format!("--table {t:?} must be catalog.schema.table"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let sql = app.ask_sql(question, tables).await?;
+            if *sql_only {
+                println!("{sql}");
+                return Ok(());
+            }
+            // On stderr, so the rows can be piped.
+            eprintln!("The model wrote:\n{sql}\n");
+            let (job, out) = (Arc::clone(&app), out.clone());
+            // Whatever the model wrote runs read-only, --write or not.
+            return tokio::task::spawn_blocking(move || {
+                job::run_sql(
+                    &job.engine,
+                    &sql,
+                    true,
+                    out.as_deref(),
+                    &mut std::io::stdout().lock(),
+                )
+            })
+            .await?;
         }
         let job = Arc::clone(&app);
         let done = tokio::task::spawn_blocking(move || run_job(&job, command, read_only)).await;
@@ -418,7 +467,7 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
-        Command::Genie { .. } => unreachable!("handled before run_job"),
+        Command::Genie { .. } | Command::Ask { .. } => unreachable!("handled before run_job"),
         Command::Run {
             notebook,
             out_dir,

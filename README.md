@@ -173,6 +173,17 @@ ucnb run report.ipynb --out-dir results --param day=2026-12-23
 ucnb genie "What was total stake by sport last week?" --workspace prod
 ```
 
+```zsh
+ucnb ask "How many orders per sport last week?" --table main.sales.orders
+```
+
+- `ask` puts one question to the `[ai]` model about the tables you name
+  with `--table catalog.schema.table` (repeat it for more; put a part in
+  double quotes if it has a dot in it). The model's SQL goes to stderr
+  and the rows to the terminal or `--out`, so the output can be piped.
+  The SQL always runs read-only, even with `--write`. `--sql-only`
+  prints the SQL and runs nothing. As in an Ask cell, the model is sent
+  the question and column names and types, never rows.
 - `genie` asks a configured Genie space one question (one warehouse
   query). The rows go to the terminal or `--out`; Genie's words and the
   SQL it ran go to stderr, so the output can be piped. It only signs in:

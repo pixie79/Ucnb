@@ -160,6 +160,52 @@ pub struct TableRef {
 }
 
 impl TableRef {
+    /// `catalog.schema.table` as typed on a command line. Each part may be in double
+    /// quotes, which is how a name with a dot in it is given; a quote inside is doubled,
+    /// as `sql()` writes it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = Vec::new();
+        let mut rest = text.trim();
+        loop {
+            let (part, after) = match rest.strip_prefix('"') {
+                Some(quoted) => {
+                    let mut part = String::new();
+                    let mut chars = quoted.char_indices().peekable();
+                    let end = loop {
+                        match chars.next()? {
+                            (_, '"') if chars.peek().is_some_and(|(_, c)| *c == '"') => {
+                                chars.next();
+                                part.push('"');
+                            }
+                            (at, '"') => break at,
+                            (_, c) => part.push(c),
+                        }
+                    };
+                    (part, &quoted[end + 1..])
+                }
+                None => {
+                    let end = rest.find('.').unwrap_or(rest.len());
+                    (rest[..end].to_owned(), &rest[end..])
+                }
+            };
+            if part.is_empty() {
+                return None;
+            }
+            parts.push(part);
+            match after.strip_prefix('.') {
+                Some(more) => rest = more,
+                None if after.is_empty() => break,
+                None => return None,
+            }
+        }
+        let [catalog, schema, table] = <[String; 3]>::try_from(parts).ok()?;
+        Some(Self {
+            catalog,
+            schema,
+            table,
+        })
+    }
+
     pub fn sql(&self) -> String {
         format!(
             "{}.{}.{}",
@@ -310,6 +356,37 @@ pub fn build_sql(spec: &BuildSpec) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_table_typed_on_the_command_line() {
+        let t = TableRef::parse("main.sales.orders").unwrap();
+        assert_eq!(
+            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+            ("main", "sales", "orders")
+        );
+        let t = TableRef::parse(" \"my.cat\".sales.\"o rders\" ").unwrap();
+        assert_eq!(t.sql(), "\"my.cat\".\"sales\".\"o rders\"");
+        // Whatever sql() writes, parse() reads back.
+        let odd = TableRef {
+            catalog: "c".into(),
+            schema: "s.t".into(),
+            table: "say\"hi\"".into(),
+        };
+        assert_eq!(odd.sql(), "\"c\".\"s.t\".\"say\"\"hi\"\"\"");
+        assert_eq!(TableRef::parse(&odd.sql()), Some(odd));
+        for bad in [
+            "orders",
+            "sales.orders",
+            "a.b.c.d",
+            "a..c",
+            "a.b.",
+            "\"a.b.c",
+            "a.\"b\"x.c",
+            "",
+        ] {
+            assert!(TableRef::parse(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn genie_table_names_are_confined() {
