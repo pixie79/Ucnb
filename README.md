@@ -872,13 +872,14 @@ The rules and the exception process are in `AGENTS.md`.
   again, without a run. They also go wherever the file goes, including
   "Save to Databricks", so leave it off for data that must not travel.
   Other tools show a kept result as plain tab-separated text. A cell
-  edited since it last ran keeps no result. `ucnb run` does not write
-  results into the notebook.
+  edited since it last ran keeps no result. `ucnb run` never writes
+  results into a notebook, ticked or not: a job puts data only where
+  `--out` or `--out-dir` says, so nothing leaves by accident.
 
 ## Not yet
 
-Autocomplete in Python cells, Markdown tables and images, results
-written into the notebook by `ucnb run`. See PLAN.md section 4.
+Autocomplete in Python cells, Markdown tables and images. See PLAN.md
+section 4.
 
 ## Licence
 
