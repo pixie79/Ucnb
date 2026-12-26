@@ -1,0 +1,121 @@
+//! AWS Lambda's runtime API: take an invocation, run the job it names as a
+//! child ucnb, and tell Lambda how it ended.
+//!
+//! An event is `{"args": ["--job", "daily", "run", "/jobs/daily.ipynb"]}`:
+//! one job's command line. Each job is its own process, so nothing (memory,
+//! attached catalogs, a half-run query) carries from one invocation to the next.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use serde_json::{Value, json};
+
+use crate::{Args, Command, EXIT_OUT_OF_MEMORY, EXIT_TIMEOUT};
+
+/// Kept back from Lambda's own deadline, so ucnb stops the job and says why first.
+const MARGIN: Duration = Duration::from_secs(5);
+/// DuckDB's share of the function's memory; the rest is for ucnb and the system.
+const MEMORY_SHARE: u64 = 70;
+
+pub async fn serve() -> Result<()> {
+    let api = std::env::var("AWS_LAMBDA_RUNTIME_API")
+        .context("`ucnb lambda` runs inside AWS Lambda (AWS_LAMBDA_RUNTIME_API is not set)")?;
+    let base = format!("http://{api}/2018-06-01/runtime/invocation");
+    // No timeout: asking for the next invocation waits for as long as there is none.
+    let http = reqwest::Client::new();
+    let exe = std::env::current_exe()?;
+    loop {
+        let next = http
+            .get(format!("{base}/next"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let header = |name: &str| {
+            next.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let id = header("lambda-runtime-aws-request-id").context("invocation without an id")?;
+        let deadline = header("lambda-runtime-deadline-ms").and_then(|ms| ms.parse::<u64>().ok());
+        let event = next.bytes().await?;
+        let (path, body) = match invoke(&exe, &event, deadline).await {
+            Ok(()) => ("response", json!({"status": "ok"})),
+            Err((kind, message)) => {
+                eprintln!("Error: {message}");
+                ("error", json!({"errorType": kind, "errorMessage": message}))
+            }
+        };
+        http.post(format!("{base}/{id}/{path}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+}
+
+/// Run one event's job. An error is the type and message Lambda records for the invocation.
+async fn invoke(
+    exe: &std::path::Path,
+    event: &[u8],
+    deadline_ms: Option<u64>,
+) -> Result<(), (&'static str, String)> {
+    let bad = |why: String| ("ucnb.bad_event", why);
+    let event: Value =
+        serde_json::from_slice(event).map_err(|e| bad(format!("the event is not JSON: {e}")))?;
+    let args: Vec<String> = serde_json::from_value(event["args"].clone()).map_err(|_| {
+        bad("the event needs \"args\": a list of strings, one job's command line".into())
+    })?;
+    // Only a job: never the notebook server, and never this loop again.
+    let parsed =
+        Args::try_parse_from(std::iter::once("ucnb").chain(args.iter().map(String::as_str)))
+            .map_err(|e| bad(e.to_string()))?;
+    if matches!(parsed.command, None | Some(Command::Lambda)) {
+        return Err(bad("\"args\" must be a job: sql, run, ask or genie".into()));
+    }
+    let mut child = tokio::process::Command::new(exe);
+    child.args(&args).kill_on_drop(true);
+    // Defaults a flag or the function's own environment overrides: stop inside Lambda's
+    // limits, so the log says which one was hit.
+    let unset = |name: &str| std::env::var_os(name).is_none();
+    if let Some(job) = event["job"].as_str() {
+        child.env("UCNB_JOB", job);
+    }
+    if let (true, Some(deadline)) = (unset("UCNB_TIMEOUT"), deadline_ms) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let left = Duration::from_millis(deadline).saturating_sub(now + MARGIN);
+        child.env("UCNB_TIMEOUT", left.as_secs().max(1).to_string());
+    }
+    let memory = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+        .ok()
+        .and_then(|mb| mb.parse::<u64>().ok());
+    if let (true, Some(mb)) = (unset("UCNB_MEMORY_LIMIT"), memory) {
+        child.env(
+            "UCNB_MEMORY_LIMIT",
+            format!("{}MB", mb * MEMORY_SHARE / 100),
+        );
+    }
+    let status = child
+        .status()
+        .await
+        .map_err(|e| ("ucnb.error", format!("could not start the job: {e}")))?;
+    match status.code().map(u8::try_from) {
+        Some(Ok(0)) => Ok(()),
+        Some(Ok(EXIT_TIMEOUT)) => Err((
+            "ucnb.timeout",
+            "the job ran past its time limit; its last log line says more".into(),
+        )),
+        Some(Ok(EXIT_OUT_OF_MEMORY)) => Err((
+            "ucnb.out_of_memory",
+            "the job needed more memory than its limit; its last log line says more".into(),
+        )),
+        _ => Err((
+            "ucnb.error",
+            format!("the job failed ({status}); its last log line says more"),
+        )),
+    }
+}

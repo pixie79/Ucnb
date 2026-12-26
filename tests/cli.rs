@@ -215,3 +215,70 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
         text(&failed.stderr)
     );
 }
+
+#[test]
+fn a_job_says_how_it_ended_and_which_limit_it_hit() {
+    let last_line = |out: &Output| -> serde_json::Value {
+        let stderr = text(&out.stderr);
+        serde_json::from_str(stderr.trim_end().lines().last().unwrap())
+            .unwrap_or_else(|e| panic!("{e}: {stderr}"))
+    };
+
+    // Named with --job: one JSON line at the end of stderr.
+    let ok = ucnb(&["--job", "daily", "sql", "SELECT 1"]);
+    assert!(ok.status.success());
+    let line = last_line(&ok);
+    assert_eq!(
+        (&line["ucnb_job"], &line["status"]),
+        (&"daily".into(), &"ok".into())
+    );
+    assert!(line["seconds"].is_number() && line.get("message").is_none());
+    // Not named: stderr stays as it was.
+    assert!(!text(&ucnb(&["sql", "SELECT 1"]).stderr).contains("ucnb_job"));
+
+    let failed = ucnb(&["--job", "daily", "sql", "SELECT nope"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let line = last_line(&failed);
+    assert_eq!(line["status"], "error");
+    assert!(line["message"].as_str().unwrap().contains("nope"), "{line}");
+
+    // Out of time: stopped by ucnb, with its own exit code.
+    let started = std::time::Instant::now();
+    let slow = ucnb(&[
+        "--job",
+        "slow",
+        "--timeout",
+        "1",
+        "sql",
+        "SELECT count(*) FROM range(100000000000) a, range(1000) b",
+    ]);
+    assert_eq!(slow.status.code(), Some(124), "{}", text(&slow.stderr));
+    assert_eq!(last_line(&slow)["status"], "timeout");
+    assert!(started.elapsed().as_secs() < 20);
+
+    // Out of memory: DuckDB's own error under the limit, not a kill from outside.
+    let big = ucnb(&[
+        "--job",
+        "big",
+        "--memory-limit",
+        "20MB",
+        "sql",
+        "SELECT list(i::VARCHAR || repeat('x', 200)) FROM range(2000000) t(i)",
+    ]);
+    assert_eq!(big.status.code(), Some(125), "{}", text(&big.stderr));
+    assert_eq!(last_line(&big)["status"], "out_of_memory");
+    // Under a limit a query that fits still runs, spilling where it can.
+    let fits = ucnb(&[
+        "--memory-limit",
+        "200MB",
+        "sql",
+        "SELECT count(*) FROM range(1000)",
+    ]);
+    assert!(fits.status.success(), "{}", text(&fits.stderr));
+    let wrong = ucnb(&["--memory-limit", "lots", "sql", "SELECT 1"]);
+    assert!(
+        text(&wrong.stderr).contains("--memory-limit"),
+        "{}",
+        text(&wrong.stderr)
+    );
+}

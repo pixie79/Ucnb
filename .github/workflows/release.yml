@@ -12,6 +12,7 @@ on:
       - .github/workflows/release.yml
       - scripts/fetch-extensions.sh
       - build.rs
+      - docker/**
   workflow_dispatch:
 permissions:
   contents: read
@@ -93,6 +94,30 @@ jobs:
           path: ${{ steps.package.outputs.file }}
           if-no-files-found: error
           retention-days: 14
+      - name: Container image (arm64 only)
+        # For scheduled jobs on Fargate and Lambda. arm64 alone: it is the cheaper to run.
+        if: matrix.name == 'linux-arm64'
+        run: |
+          mkdir image
+          cp target/release/ucnb image/
+          docker build --platform linux/arm64 -f docker/Dockerfile -t ucnb:build image
+          # The image must run a job with no download, as the plain binary does.
+          docker run --rm ucnb:build --version
+          docker run --rm ucnb:build --local --job smoke sql "SELECT 42 AS answer" 2> status.txt | tee image.txt
+          grep -q "42" image.txt
+          grep -q '"status":"ok"' status.txt
+          docker run --rm ucnb:build --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD iceberg; LOAD athena FROM ucnb_aws; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'iceberg', 'athena')" | tee image-ext.txt
+          grep -q "| 5 " image-ext.txt
+          # Outside Lambda the default command says where it belongs and stops.
+          docker run --rm ucnb:build 2>&1 | grep -q AWS_LAMBDA_RUNTIME_API
+          docker save ucnb:build | gzip > image-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: matrix.name == 'linux-arm64'
+        with:
+          name: image-arm64
+          path: image-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
 
   publish:
     name: publish the release
@@ -102,11 +127,26 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Publish the container image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Out of dist, so it is not attached to the release as a file.
+          mv dist/image-arm64.tar.gz .
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          docker load < image-arm64.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$version" latest; do
+            docker tag ucnb:build "$image:$tag"
+            docker push "$image:$tag"
+          done
       - name: Checksums
         run: |
           cd dist
