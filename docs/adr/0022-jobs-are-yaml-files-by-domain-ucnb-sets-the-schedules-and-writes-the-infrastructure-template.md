@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.4"
+version: "0.5"
 last-modified: 2026-12-26
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.4 |
+| **Document version** | 0.5 |
 
 ## Reference
 
@@ -95,3 +95,4 @@ Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<
 | 0.2 | 2026-12-26 | No Step Functions and cloud-neutral by the owner's choice: run records in object storage, dependencies by waiting on them. |
 | 0.3 | 2026-12-26 | Run records are folded into a Parquet table, one file per date, rewritten hourly, by the owner's choice; the cloud's logs stay as the live alerting path. |
 | 0.4 | 2026-12-26 | Job files and `ucnb jobs check` are built (v0.8): schedules are five cron fields plus a time zone, cloud-neutral, to be translated for each scheduler; the rest is still to build. |
+| 0.5 | 2026-12-26 | Schedules are built (v0.9): `ucnb jobs plan` and `apply` call EventBridge Scheduler's API, signed by ucnb itself with no AWS SDK crate for it. One schedule per job in a schedule group that holds nothing else, so that a schedule with no job file is removed; the group `default` is refused. The platform's settings are `infra/platform.yaml`, owned apart from the job files. An update replaces a schedule whole; only the settings ucnb sets are compared, so the service's own defaults do not show as changes. Time zones are checked against the time zone database's names, kept in the binary. |
