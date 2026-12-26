@@ -13,7 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{Auth, REDIRECT_PORT, refresh_once};
@@ -391,6 +391,8 @@ fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
         "codemirror.js" => asset!("text/javascript", "vendor/codemirror.js"),
         "codemirror-sql.js" => asset!("text/javascript", "vendor/codemirror-sql.js"),
         "codemirror.css" => asset!("text/css", "vendor/codemirror.css"),
+        "show-hint.js" => asset!("text/javascript", "vendor/show-hint.js"),
+        "show-hint.css" => asset!("text/css", "vendor/show-hint.css"),
         _ => return None,
     })
 }
@@ -1001,14 +1003,28 @@ struct AskBody {
 }
 
 async fn ask(State(app): S, Json(b): Json<AskBody>) -> Api {
-    let sql = app.ask_sql(&b.prompt, b.tables).await?;
-    Ok(Json(json!({"sql": sql})))
+    Ok(Json(json!(app.ask_sql(&b.prompt, b.tables).await?)))
+}
+
+/// How many times Ask sends the model's SQL back to it with DuckDB's objection.
+const ASK_FIXES: usize = 2;
+
+/// What Ask came back with.
+#[derive(Serialize)]
+pub struct Asked {
+    pub sql: String,
+    /// What DuckDB still objects to after the model's corrections, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// How many corrections the model made.
+    pub fixes: usize,
 }
 
 impl App {
     /// Ask the configured model for SQL that answers `prompt` from `tables`. The model is
-    /// sent the question and the tables' column names and types, never rows.
-    pub async fn ask_sql(&self, prompt: &str, tables: Vec<TableRef>) -> Result<String> {
+    /// sent the question and the tables' column names and types, never rows. Its SQL is
+    /// planned here, not run, and what DuckDB objects to goes back to it to correct.
+    pub async fn ask_sql(&self, prompt: &str, tables: Vec<TableRef>) -> Result<Asked> {
         let ai = self
             .cfg
             .ai
@@ -1038,24 +1054,45 @@ impl App {
             Ok(out)
         })
         .await??;
-        match ai.provider {
-            crate::config::Provider::Databricks => {
-                let (_, ws) = self
-                    .workspace(ai.workspace.as_deref())
-                    .context("Ask needs a workspace")?;
-                let endpoint = ai.endpoint.as_deref().context("ai.endpoint")?;
-                dbx::ask(&ws.auth.api()?, endpoint, prompt, &schema).await
+        let secret = match (&ai.provider, &ai.secret) {
+            (crate::config::Provider::Databricks, _) | (_, None) => None,
+            (_, Some(text)) => {
+                let api = |w: &str| self.workspace(Some(w))?.1.auth.api();
+                Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
             }
-            _ => {
-                let secret = match &ai.secret {
-                    Some(text) => {
-                        let api = |w: &str| self.workspace(Some(w))?.1.auth.api();
-                        Some(sources::fetch(&sources::SecretRef::parse(text)?, api).await?)
-                    }
-                    None => None,
-                };
-                crate::ai::ask(ai, secret.as_deref(), prompt, &schema).await
-            }
+        };
+        let mut question = prompt.to_owned();
+        let mut fixes = 0;
+        loop {
+            let sql = match ai.provider {
+                crate::config::Provider::Databricks => {
+                    let (_, ws) = self
+                        .workspace(ai.workspace.as_deref())
+                        .context("Ask needs a workspace")?;
+                    let endpoint = ai.endpoint.as_deref().context("ai.endpoint")?;
+                    dbx::ask(&ws.auth.api()?, endpoint, &question, &schema).await?
+                }
+                _ => crate::ai::ask(ai, secret.as_deref(), &question, &schema).await?,
+            };
+            let (engine, text) = (Arc::clone(&self.engine), sql.clone());
+            let problem = tokio::task::spawn_blocking(move || engine.dry_run(&text)).await?;
+            let problem = match problem {
+                // Only an objection that names tables and columns goes back to the model.
+                Some(p) if p.names_only && fixes < ASK_FIXES => {
+                    p.text.chars().take(600).collect::<String>()
+                }
+                problem => {
+                    return Ok(Asked {
+                        sql,
+                        problem: problem.map(|p| p.text),
+                        fixes,
+                    });
+                }
+            };
+            fixes += 1;
+            question = format!(
+                "{prompt}\n\nYour last answer was:\n{sql}\n\nDuckDB did not accept it:\n{problem}\n\nReply with a corrected query."
+            );
         }
     }
 }
@@ -1177,6 +1214,23 @@ async fn tree(State(app): S, Query(w): Query<Where>) -> Api {
     Ok(Json(json!(rows)))
 }
 
+#[derive(Deserialize)]
+struct StatsBody {
+    table: TableRef,
+    /// Lets the browser cancel the summary.
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// A summary of each column of a table, as an Arrow stream like a query's.
+async fn stats(State(app): S, Json(b): Json<StatsBody>) -> std::result::Result<Response, ApiError> {
+    let engine = Arc::clone(&app.engine);
+    let result =
+        tokio::task::spawn_blocking(move || engine.summarize(&b.table, b.id.as_deref())).await??;
+    let headers = [(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM))];
+    Ok((headers, result.to_ipc()?).into_response())
+}
+
 async fn notebooks(State(app): S) -> Api {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(&app.cfg.server.notebook_dir)? {
@@ -1280,6 +1334,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/genie/ask", post(genie_ask))
         .route("/api/genie/refresh", post(genie_refresh))
         .route("/api/tree", get(tree))
+        .route("/api/stats", post(stats))
         .route("/api/notebooks", get(notebooks))
         .route("/api/notebooks/{name}", get(notebook_get).put(notebook_put))
         .route("/api/ipynb/parse", post(ipynb_parse))

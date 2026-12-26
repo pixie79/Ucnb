@@ -467,11 +467,27 @@ first use. Because of how DuckDB trusts that private
 repository, a user in write mode can still register an extension
 repository of their own; read-only requests cannot.
 
+Both extensions are open source under the Apache License 2.0 (AWS's
+`duckdb-athena` and `duckdb-redshift` repositories), which allows them to
+be carried inside the ucnb binary.
+
 ## The model behind Ask
 
 Ask turns a question into SQL with a model you choose. Whichever it is,
 it is sent the question and the names and types of the chosen tables'
 columns, never rows, and its reply runs read-only.
+
+Before you see the SQL, ucnb has DuckDB plan it against your tables
+without running it. If DuckDB objects (a column that is not there, say),
+the objection goes back to the model, which gets up to two tries at a
+correction. Only objections that name tables, columns and types go back;
+SQL that calls a table function such as `read_csv` is refused before
+DuckDB opens the file, and any other kind of error (a file behind a view
+that will not open, say) is shown to you and not sent. So still no data
+reaches the model. SQL that DuckDB still refuses is shown with the
+reason, for you to edit; `ucnb ask` stops with it and runs nothing.
+Planning cannot catch an error that depends on values, such as text that
+will not turn into a date.
 
 A Databricks model serving endpoint, through a signed-in workspace:
 
@@ -820,7 +836,7 @@ build with embedded extensions.
 
 The UI is plain HTML and JS in `ui/`, compiled into the binary. Vendored
 in `ui/vendor/`: Vega, Vega-Lite, Vega-Embed and Apache Arrow JS
-(BSD-3-Clause / Apache-2.0) and CodeMirror 5 (MIT).
+(BSD-3-Clause / Apache-2.0) and CodeMirror 5 with its hint add-on (MIT).
 
 ## Dependencies
 
@@ -838,10 +854,37 @@ cargo deny check
 
 The rules and the exception process are in `AGENTS.md`.
 
+## Working in the notebook
+
+- **Autocomplete** in SQL cells: names appear as you type, or on
+  Ctrl + Space. After a dot you get what is under it (`catalog.` lists
+  schemas, `catalog.schema.` tables, a table or its alias lists columns);
+  elsewhere, the columns of the tables the query names, catalogs,
+  built-in functions and SQL words. Names are inserted in double quotes,
+  which is always safe. Nothing is suggested inside a comment or a text
+  value. Python cells have none.
+- **Text cells** show Markdown: headings, bold, italic, code, lists,
+  quotes and links. Press Edit (or double-click) to change one, Done or
+  Ctrl + Enter to show it. Tables, images and nested lists are not
+  drawn. Nothing in a text cell is ever treated as HTML.
+- **Statistics**: every result has a Statistics tab (values, empties,
+  distinct, min, max, mean, worked out from the rows on the page). The Σ
+  beside a table in the Data panel gives DuckDB's summary of each column,
+  read from the table's first 100,000 rows.
+- **Keep results in the file**: off unless you tick it. When on, saving
+  writes the first 200 rows of each cell's last result (and what a Python
+  cell printed) into the notebook, so they are there when it is opened
+  again, without a run. They also go wherever the file goes, including
+  "Save to Databricks", so leave it off for data that must not travel.
+  Other tools show a kept result as plain tab-separated text. A cell
+  edited since it last ran keeps no result. `ucnb run` never writes
+  results into a notebook, ticked or not: a job puts data only where
+  `--out` or `--out-dir` says, so nothing leaves by accident.
+
 ## Not yet
 
-Python cells, SQL autocomplete, rendered
-markdown, results saved inside the notebook. See PLAN.md section 4.
+Autocomplete in Python cells, Markdown tables and images. See PLAN.md
+section 4.
 
 ## Licence
 

@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import {
   autoChart, buildRequest, chartSpec, cleanChart, formatTime, fqName, fromArrow, isNumericType,
-  scaleDecimal,
+  scaleDecimal, columnStats, compareNumbers, completionAt, keptOutput, markdownBlocks, markdownSpans,
+  rankCompletions, tablesIn,
 } from './lib.mjs';
 
 const Arrow = createRequire(import.meta.url)('./vendor/arrow.min.js');
@@ -111,4 +112,78 @@ test('fromArrow keeps values exact through an IPC round trip', () => {
   assert.deepEqual(columns.map((c) => c.kind), ['number', 'number', 'number', 'string', 'boolean', 'temporal', 'temporal']);
   assert.deepEqual(rows[0], [1, '9007199254740993', 1.5, 'a', true, '2026-01-02', '2026-01-02T01:02:03.500']);
   assert.deepEqual(rows[1], [null, 7, -2, '<b>', false, '2026-01-02', '2026-01-02T00:00:00']);
+});
+
+test('markdown becomes blocks and spans, never markup', () => {
+  const blocks = markdownBlocks('# Title #\n\nSome **bold**, *slanted* and `code`\nwith a [link](https://example.com).\n\n- one\n- two\n\n1. first\n\n> quoted\n\n---\n```\n<b>raw</b>\n```\n<script>alert(1)</script>');
+  assert.deepEqual(blocks.map((b) => b.type), ['h', 'p', 'ul', 'ol', 'quote', 'hr', 'code', 'p']);
+  assert.equal(blocks[0].level, 1);
+  assert.deepEqual(blocks[0].spans, [{ t: 'text', text: 'Title' }]);
+  assert.deepEqual(blocks[1].spans.filter((s) => s.t !== 'text'), [
+    { t: 'b', text: 'bold' }, { t: 'i', text: 'slanted' }, { t: 'code', text: 'code' },
+    { t: 'link', text: 'link', href: 'https://example.com' },
+  ]);
+  assert.equal(blocks[2].items.length, 2);
+  // Long text parses in one pass: this took seconds when each block rescanned the rest.
+  const started = Date.now();
+  assert.equal(markdownBlocks('# h\n\ntext\n\n'.repeat(20000)).length, 40000);
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(blocks[6].text, '<b>raw</b>');
+  // Markup in a file is only ever text.
+  assert.deepEqual(blocks[7].spans, [{ t: 'text', text: '<script>alert(1)</script>' }]);
+  // A link that is not a web or mail address stays as written.
+  assert.deepEqual(markdownSpans('[x](javascript:alert(1))').some((s) => s.t === 'link'), false);
+  assert.deepEqual(markdownSpans('snake_case_name'), [{ t: 'text', text: 'snake_case_name' }]);
+});
+
+test('columnStats summarises what is on the page', () => {
+  const s = columnStats(cols, rows);
+  assert.deepEqual(s.columns.map((c) => c.name), ['column', 'type', 'values', 'empty', 'distinct', 'min', 'max', 'mean']);
+  assert.deepEqual(s.rows[0], ['region', undefined, 2, 1, 2, 'north', 'south', null]);
+  // Numbers compare as numbers, also when a decimal arrived as text.
+  assert.deepEqual(s.rows[2], ['amount', undefined, 2, 1, 2, '7', '10.50', 8.75]);
+  // Integers past 2^53 arrive as text and must not be rounded to compare them.
+  const big = columnStats([cols[2]], [['9007199254740993'], ['9007199254740992'], [5]]);
+  assert.deepEqual(big.rows[0].slice(5, 7), ['5', '9007199254740993']);
+  assert.ok(compareNumbers('-1.50', '-1.5') === 0 && compareNumbers('-2', '1') < 0 && compareNumbers('-10', '-9') < 0);
+  assert.ok(compareNumbers('0.10', '0.9') < 0 && compareNumbers('12', '9.99') > 0 && compareNumbers('-0', 0) === 0);
+});
+
+test('keptOutput keeps the first rows and says how many there were', () => {
+  const many = Array.from({ length: 450 }, (_, i) => [i]);
+  const kept = keptOutput({ columns: [cols[2]], rows: many, truncated: false }, 'printed');
+  assert.equal(kept.rows.length, 200);
+  assert.equal(kept.total, 450);
+  assert.equal(kept.text, 'printed');
+  // Saved again without a new run, the original count survives.
+  assert.equal(keptOutput({ ...kept }, '').total, 450);
+  assert.equal(keptOutput(null, ''), undefined);
+});
+
+test('completion finds what is being typed', () => {
+  assert.equal(completionAt('SELECT '), null);
+  assert.deepEqual(completionAt('SELECT am'), { path: [], prefix: 'am', from: 7 });
+  assert.deepEqual(completionAt('FROM main.'), { path: ['main'], prefix: '', from: 10 });
+  assert.deepEqual(completionAt('FROM "my cat".sales.or'), { path: ['my cat', 'sales'], prefix: 'or', from: 20 });
+  assert.deepEqual(completionAt('FROM main."odd na'), { path: ['main'], prefix: 'odd na', from: 10 });
+  assert.deepEqual(completionAt('WHERE o.'), { path: ['o'], prefix: '', from: 8 });
+  // A quoted name that is finished is not the start of another.
+  assert.deepEqual(completionAt('FROM a.b."bets" b WHERE b.st'), { path: ['b'], prefix: 'st', from: 26 });
+  assert.deepEqual(completionAt('FROM "a"."b"."be'), { path: ['a', 'b'], prefix: 'be', from: 13 });
+  assert.equal(completionAt('FROM "a" '), null);
+});
+
+test('tablesIn reads full names and their aliases', () => {
+  assert.deepEqual(tablesIn('SELECT * FROM main.sales.orders o JOIN "my cat".s."t x" AS t ON 1=1 WHERE x'), [
+    { catalog: 'main', schema: 'sales', table: 'orders', alias: 'o' },
+    { catalog: 'my cat', schema: 's', table: 't x', alias: 't' },
+  ]);
+  // A keyword after the name is not an alias.
+  assert.equal(tablesIn('FROM a.b.c WHERE x')[0].alias, 'c');
+});
+
+test('completions are ranked', () => {
+  const list = [{ text: 'amount', label: 'amount' }, { text: 'tax_amount', label: 'tax_amount' }, { text: 'amount', label: 'amount' }, { text: 'region', label: 'region' }];
+  assert.deepEqual(rankCompletions(list, 'AM').map((c) => c.label), ['amount', 'tax_amount']);
+  assert.equal(rankCompletions(list, '').length, 3);
 });

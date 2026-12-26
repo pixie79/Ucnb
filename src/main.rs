@@ -322,13 +322,24 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("--table {t:?} must be catalog.schema.table"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let sql = app.ask_sql(question, tables).await?;
+            let asked = app.ask_sql(question, tables).await?;
+            let sql = asked.sql;
+            if asked.fixes > 0 {
+                eprintln!("The model corrected its SQL {} time(s).", asked.fixes);
+            }
             if *sql_only {
                 println!("{sql}");
+            } else {
+                // On stderr, so the rows can be piped.
+                eprintln!("The model wrote:\n{sql}\n");
+            }
+            // SQL that DuckDB has already refused is shown, never run.
+            if let Some(problem) = asked.problem {
+                bail!("DuckDB does not accept this SQL: {problem}");
+            }
+            if *sql_only {
                 return Ok(());
             }
-            // On stderr, so the rows can be piped.
-            eprintln!("The model wrote:\n{sql}\n");
             let (job, out) = (Arc::clone(&app), out.clone());
             // Whatever the model wrote runs read-only, --write or not.
             return tokio::task::spawn_blocking(move || {

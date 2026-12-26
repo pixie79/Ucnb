@@ -96,3 +96,14 @@ dialog li button { width: 100%; text-align: left; margin: 2px 0; }
 @media (max-width: 800px) { main { grid-template-columns: 1fr; } nav { position: static; max-height: 240px; border-right: 0; border-bottom: 1px solid var(--line); } }
 
 pre.printed { margin: 6px 0; white-space: pre-wrap; }
+.md { padding: 2px 4px; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md pre, .md code { background: var(--bg); border-radius: 4px; padding: 1px 4px; }
+.md pre { padding: 8px; overflow: auto; }
+.md blockquote { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
+.md a { color: var(--accent); }
+header label { font-size: 12px; white-space: nowrap; }
+.CodeMirror-hints { z-index: 30; font: 12px/1.4 ui-monospace, monospace; background: var(--panel); border-color: var(--line); }
+.CodeMirror-hint { color: var(--text); white-space: pre; }
+li.CodeMirror-hint-active { background: var(--accent); color: var(--accent-text); }

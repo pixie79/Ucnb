@@ -756,7 +756,15 @@ async fn mock_models() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
                 // A server that repeats the key it was sent.
                 return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key wrong-key-999"})));
             }
+            // A model that gets a column wrong until it is told what DuckDB said.
+            let asked = b["messages"][1]["content"].as_str().unwrap_or_default().to_owned();
+            let wrong = asked.contains("refunds") && !asked.contains("DuckDB did not accept it");
+            let stuck = asked.contains("stuck");
             s1.lock().unwrap().push((format!("openai auth={auth:?}"), b));
+            if wrong || stuck {
+                return (StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant",
+                    "content": "SELECT sum(refund) FROM \"memory\".\"main\".\"t\""}}]})));
+            }
             (StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant",
                 "content": "```sql\nSELECT count(*) AS n FROM \"memory\".\"main\".\"t\";\n```"}}]})))
         }))
@@ -772,6 +780,75 @@ async fn mock_models() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
     let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     (host, seen)
+}
+
+#[tokio::test]
+async fn ask_sends_back_what_duckdb_refuses_and_tables_can_be_summarised() {
+    let (host, seen) = mock_models().await;
+    let app = app(&format!(
+        "[server]\nread_only = false\n[ai]\nprovider = 'openai'\nurl = '{host}/v1'\nmodel = 'local'"
+    ));
+    Call::new("POST", "/api/query")
+        .body(json!({"sql": "CREATE TABLE t(region VARCHAR, amount INT); INSERT INTO t VALUES ('n', 5), ('s', NULL)"}))
+        .send(&app)
+        .await;
+    let table = json!({"catalog": "memory", "schema": "main", "table": "t"});
+    let ask = |prompt: &'static str| {
+        Call::new("POST", "/api/ask")
+            .body(json!({"prompt": prompt, "tables": [table.clone()]}))
+            .send(&app)
+    };
+
+    // The first answer names a column that is not there; the model is told and corrects it.
+    let (s, asked) = ask("total refunds?").await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(asked["fixes"], 1);
+    assert!(asked.get("problem").is_none(), "{asked}");
+    assert_eq!(
+        asked["sql"],
+        "SELECT count(*) AS n FROM \"memory\".\"main\".\"t\""
+    );
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    let second = sent[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        second.contains("total refunds?") && second.contains("SELECT sum(refund)"),
+        "{second}"
+    );
+    assert!(
+        second.contains("refund") && second.contains("DuckDB did not accept it"),
+        "{second}"
+    );
+    // Only names went to the model: the row values never did.
+    assert!(!format!("{sent:?}").contains("'n'"));
+
+    // A model that never gets it right is asked three times, then its SQL comes back with the reason.
+    seen.lock().unwrap().clear();
+    let (s, asked) = ask("stuck").await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(asked["fixes"], 2);
+    assert!(
+        asked["problem"].as_str().unwrap().contains("refund"),
+        "{asked}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // Column statistics come back as rows, one per column, in read-only mode too.
+    let (s, _) = Call::new("POST", "/api/stats")
+        .body(json!({"table": table}))
+        .send(&app)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, missing) = Call::new("POST", "/api/stats")
+        .body(json!({"table": {"catalog": "memory", "schema": "main", "table": "t\" LIMIT 1; DROP TABLE t; --"}}))
+        .send(&app)
+        .await;
+    assert_ne!(s, StatusCode::OK, "{missing}");
+    let (s, _) = Call::new("POST", "/api/stats")
+        .body(json!({"table": table}))
+        .send(&app)
+        .await;
+    assert_eq!(s, StatusCode::OK, "the table is still there");
 }
 
 #[tokio::test]

@@ -192,6 +192,24 @@ async fn ask_prints_the_models_sql_and_runs_it_read_only() {
         text(&out.stderr)
     );
 
+    // SQL that DuckDB refuses when planning is shown and never run: the first statement
+    // here would otherwise run before the second failed.
+    *reply.lock().unwrap() =
+        "SELECT count(*) AS ran_anyway FROM partner.sales.orders; SELECT nope FROM partner.sales.orders".into();
+    asked.lock().unwrap().clear();
+    let out = ask(&["ask", "two steps", "-t", "partner.sales.orders"])
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("DuckDB does not accept this SQL"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    // The model was asked, then told twice what DuckDB said.
+    assert_eq!(asked.lock().unwrap().len(), 3);
+
     // Mistakes in what was typed are said plainly.
     let out = ask(&["ask", "x", "-t", "orders"]).await.unwrap();
     assert!(

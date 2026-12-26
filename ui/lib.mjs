@@ -167,3 +167,187 @@ export function fromArrow(table, Arrow) {
   const rows = Array.from({ length: table.numRows }, (_, r) => readers.map((read) => read(r)));
   return { columns, rows };
 }
+
+// ---- Markdown -------------------------------------------------------------
+
+const INLINE = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
+
+/** Inline Markdown as spans. A link keeps its address only if it is a web or mail one. */
+export function markdownSpans(text) {
+  const out = [];
+  let last = 0;
+  const plain = (s) => { if (s) out.push({ t: 'text', text: s }); };
+  for (const m of text.matchAll(INLINE)) {
+    plain(text.slice(last, m.index));
+    last = m.index + m[0].length;
+    if (m[1] !== undefined) out.push({ t: 'code', text: m[1] });
+    else if (m[2] !== undefined) out.push({ t: 'b', text: m[2] });
+    else if (m[3] !== undefined) out.push({ t: 'i', text: m[3] });
+    else if (/^(https?:\/\/|mailto:)/i.test(m[5])) out.push({ t: 'link', text: m[4], href: m[5] });
+    else plain(m[0]);
+  }
+  plain(text.slice(last));
+  return out;
+}
+
+/**
+ * Markdown as a list of blocks for the page to build with DOM calls: nothing
+ * here is ever HTML, so a notebook file cannot inject markup.
+ * shortcut: headings, paragraphs, lists, quotes, rules and code only (no tables,
+ * nesting or images); switch to a real parser if notebooks need more.
+ */
+export function markdownBlocks(text) {
+  const blocks = [];
+  const lines = String(text).replaceAll('\r\n', '\n').split('\n');
+  let para = [];
+  // The list that the next item joins; a blank line does not end it, anything else does.
+  let list = null;
+  const flush = () => { if (para.length) blocks.push({ type: 'p', spans: markdownSpans(para.join(' ')) }); para = []; };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    let m;
+    if ((m = /^\s*(?:([-*+])|\d+[.)])\s+(.*)$/.exec(line))) {
+      flush();
+      const type = m[1] ? 'ul' : 'ol';
+      if (list?.type !== type) blocks.push((list = { type, items: [] }));
+      list.items.push(markdownSpans(m[2]));
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    list = null;
+    if (/^\s*```/.test(line)) {
+      flush();
+      const code = [];
+      for (i += 1; i < lines.length && !/^\s*```/.test(lines[i]); i += 1) code.push(lines[i]);
+      blocks.push({ type: 'code', text: code.join('\n') });
+    } else if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
+      flush();
+      blocks.push({ type: 'h', level: m[1].length, spans: markdownSpans(m[2].replace(/\s+#+\s*$/, '')) });
+    } else if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {
+      flush();
+      blocks.push({ type: 'hr' });
+    } else if ((m = /^>\s?(.*)$/.exec(line))) {
+      flush();
+      blocks.push({ type: 'quote', spans: markdownSpans(m[1]) });
+    } else {
+      para.push(line.trim());
+    }
+  }
+  flush();
+  return blocks;
+}
+
+// ---- Column statistics ----------------------------------------------------
+
+/**
+ * Order two numbers exactly. A value JS cannot hold (a 64-bit integer, a decimal)
+ * arrives as text and is compared digit by digit, never through Number.
+ */
+export function compareNumbers(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const parts = (v) => {
+    const m = /^(-?)(\d*)\.?(\d*)$/.exec(String(v));
+    return m && { neg: m[1] === '-', int: m[2].replace(/^0+(?=\d)/, ''), frac: m[3].replace(/0+$/, '') };
+  };
+  const [x, y] = [parts(a), parts(b)];
+  // Not plain digits (1e21, NaN): fall back to the nearest number.
+  if (!x || !y) return Number(a) - Number(b);
+  const zero = (p) => !/[1-9]/.test(p.int + p.frac);
+  if (x.neg !== y.neg) return zero(x) && zero(y) ? 0 : x.neg ? -1 : 1;
+  const size = x.int.length - y.int.length
+    || (x.int < y.int ? -1 : x.int > y.int ? 1 : 0)
+    || (x.frac < y.frac ? -1 : x.frac > y.frac ? 1 : 0);
+  return x.neg ? -size : size;
+}
+
+/** A summary of each column of a result already in the page, shaped like a result itself. */
+export function columnStats(columns, rows) {
+  const out = columns.map((c, i) => {
+    const values = rows.map((r) => r[i]).filter((v) => v !== null);
+    const numeric = c.kind === 'number';
+    const less = (a, b) => (numeric ? compareNumbers(a, b) < 0 : String(a) < String(b));
+    let [min, max, sum] = [null, null, 0];
+    for (const v of values) {
+      if (min === null || less(v, min)) min = v;
+      if (max === null || less(max, v)) max = v;
+      if (numeric) sum += Number(v);
+    }
+    return [
+      c.name, c.type, values.length, rows.length - values.length,
+      new Set(values.map(String)).size, min === null ? null : String(min), max === null ? null : String(max),
+      numeric && values.length ? Number((sum / values.length).toPrecision(6)) : null,
+    ];
+  });
+  const col = (name, kind) => ({ name, type: '', kind });
+  return {
+    columns: [col('column', 'string'), col('type', 'string'), col('values', 'number'), col('empty', 'number'),
+      col('distinct', 'number'), col('min', 'string'), col('max', 'string'), col('mean', 'number')],
+    rows: out,
+  };
+}
+
+// ---- Results kept in the file ---------------------------------------------
+
+export const KEPT_ROWS = 200;
+
+/** What a notebook file keeps of a cell's result: its first rows and anything printed. */
+export function keptOutput(result, printed) {
+  const out = {};
+  if (result) {
+    Object.assign(out, {
+      columns: result.columns, rows: result.rows.slice(0, KEPT_ROWS),
+      truncated: !!result.truncated, total: result.total ?? result.rows.length,
+    });
+  }
+  if (printed) out.text = printed;
+  return Object.keys(out).length ? out : undefined;
+}
+
+// ---- Autocomplete ---------------------------------------------------------
+
+const NAME = '"(?:[^"]|"")*"|[A-Za-z_][\\w$]*';
+const PATH = `((?:(?:${NAME})\\s*\\.\\s*)*)`;
+// A name still being typed is bare, or quoted and not yet closed.
+const BARE_TAIL = new RegExp(`${PATH}([A-Za-z_][\\w$]*)?$`);
+const OPEN_TAIL = new RegExp(`${PATH}("(?:[^"]|"")*)$`);
+const unquote = (s) => (s.startsWith('"') ? s.replace(/^"|"$/g, '').replaceAll('""', '"') : s);
+const names = (text) => [...text.matchAll(new RegExp(NAME, 'g'))].map((m) => unquote(m[0]));
+
+/**
+ * What is being typed at the end of `before` (the line up to the cursor): the
+ * dotted names already written (`path`), the part-typed name (`prefix`) and
+ * where that part starts. Null when there is nothing to complete.
+ */
+export function completionAt(before) {
+  // An odd number of quotes means the cursor is inside one; otherwise the last quote closed a name.
+  const open = (before.match(/"/g) || []).length % 2 === 1;
+  const m = (open ? OPEN_TAIL : BARE_TAIL).exec(before);
+  if (!m) return null;
+  const path = names(m[1]);
+  const typed = m[2] ?? '';
+  if (!path.length && !typed) return null;
+  // A quoted name may still be open: `"my ta` completes as well as `"my table"`.
+  const prefix = typed.startsWith('"') ? typed.slice(1).replace(/"$/, '').replaceAll('""', '"') : typed;
+  return { path, prefix, from: before.length - typed.length };
+}
+
+/** The tables a query names in full, each with the alias it gives one (or the table's own name). */
+export function tablesIn(sql) {
+  const ref = new RegExp(`(${NAME})\\s*\\.\\s*(${NAME})\\s*\\.\\s*(${NAME})(?:\\s+(?:AS\\s+)?(${NAME}))?`, 'gi');
+  const STOP = /^(where|on|join|inner|left|right|full|cross|group|order|limit|having|union|using|natural|qualify|window|as)$/i;
+  return [...sql.matchAll(ref)].map((m) => {
+    const [catalog, schema, table] = [m[1], m[2], m[3]].map(unquote);
+    const alias = m[4] && !STOP.test(m[4]) ? unquote(m[4]) : table;
+    return { catalog, schema, table, alias };
+  });
+}
+
+/** Candidates that fit what was typed: those starting with it first, then those containing it. */
+export function rankCompletions(candidates, prefix, limit = 50) {
+  const p = prefix.toLowerCase();
+  const seen = new Set();
+  const unique = candidates.filter((c) => !seen.has(c.text) && seen.add(c.text));
+  const starts = unique.filter((c) => c.label.toLowerCase().startsWith(p));
+  const within = p ? unique.filter((c) => !c.label.toLowerCase().startsWith(p) && c.label.toLowerCase().includes(p)) : [];
+  return [...starts, ...within].slice(0, limit);
+}

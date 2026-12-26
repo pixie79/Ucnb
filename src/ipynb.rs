@@ -35,6 +35,9 @@ pub struct Cell {
     /// The cell as it was read, for lossless write-back.
     #[serde(default)]
     pub raw: Value,
+    /// The cell's last result, when the notebook keeps results; see [`sanitize_output`].
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub output: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +46,9 @@ pub struct Notebook {
     /// The notebook as it was read, minus its cells.
     #[serde(default)]
     pub raw: Value,
+    /// Write each cell's `output` into the file. Off by default: results are data.
+    #[serde(default)]
+    pub keep_outputs: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -148,6 +154,113 @@ pub fn sanitize_meta(v: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Where a kept result lives in a cell's outputs. Other tools show the plain text beside it.
+const RESULT_MIME: &str = "application/vnd.ucnb.result+json";
+const MAX_OUT_ROWS: usize = 200;
+const MAX_OUT_COLS: usize = 200;
+const MAX_OUT_VALUE: usize = 2000;
+const MAX_OUT_TEXT: usize = 20_000;
+
+fn cut(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// A kept result is untrusted when it comes from a file, and large when it comes from the
+/// browser: only plain values in a closed shape survive, up to fixed limits. `Null` if
+/// nothing does.
+pub fn sanitize_output(v: &Value) -> Value {
+    let mut out = Map::new();
+    let columns: Option<Vec<Value>> = v["columns"].as_array().and_then(|cols| {
+        cols.iter()
+            .map(|c| {
+                let (name, ty, kind) = (
+                    c["name"].as_str()?,
+                    c["type"].as_str()?,
+                    c["kind"].as_str()?,
+                );
+                ["number", "string", "temporal", "boolean"]
+                    .contains(&kind)
+                    .then(|| json!({"name": cut(name, 200), "type": cut(ty, 100), "kind": kind}))
+            })
+            .collect()
+    });
+    if let Some(columns) = columns.filter(|c| !c.is_empty() && c.len() <= MAX_OUT_COLS) {
+        let all = v["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let rows: Vec<Value> = all
+            .iter()
+            .filter_map(Value::as_array)
+            .filter(|r| r.len() == columns.len())
+            .take(MAX_OUT_ROWS)
+            .map(|r| {
+                r.iter()
+                    .map(|cell| match cell {
+                        Value::Null | Value::Bool(_) | Value::Number(_) => cell.clone(),
+                        Value::String(s) => json!(cut(s, MAX_OUT_VALUE)),
+                        other => json!(cut(&other.to_string(), MAX_OUT_VALUE)),
+                    })
+                    .collect()
+            })
+            .collect();
+        // How many rows the result had, so a reader knows what the file left out.
+        let total = v["total"].as_u64().unwrap_or(0).max(all.len() as u64);
+        out.insert("total".into(), json!(total));
+        out.insert(
+            "truncated".into(),
+            json!(v["truncated"].as_bool().unwrap_or(false)),
+        );
+        out.insert("columns".into(), json!(columns));
+        out.insert("rows".into(), json!(rows));
+    }
+    if let Some(text) = v["text"].as_str().filter(|t| !t.is_empty()) {
+        out.insert("text".into(), json!(cut(text, MAX_OUT_TEXT)));
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
+}
+
+/// A kept result as tab-separated text, for tools that do not know ucnb's own form.
+fn plain(output: &Value) -> String {
+    let mut text = output["text"].as_str().unwrap_or_default().to_owned();
+    let line = |cells: Vec<String>| cells.join("\t") + "\n";
+    if let Some(columns) = output["columns"].as_array() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text += &line(
+            columns
+                .iter()
+                .map(|c| c["name"].as_str().unwrap_or_default().to_owned())
+                .collect(),
+        );
+        for row in output["rows"].as_array().into_iter().flatten() {
+            text += &line(
+                row.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect(),
+            );
+        }
+    }
+    text
+}
+
+fn kept_output(raw: &Value) -> Value {
+    raw["outputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| sanitize_output(&o["data"][RESULT_MIME]))
+        .find(|o| !o.is_null())
+        .unwrap_or(Value::Null)
+}
+
 fn source_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -192,7 +305,7 @@ pub fn from_ipynb(mut doc: Value) -> Result<Notebook> {
         bail!("notebook has no cells array");
     };
     let python_notebook = is_python_notebook(&doc);
-    let cells = cells
+    let cells: Vec<Cell> = cells
         .into_iter()
         .map(|raw| {
             let src = source_text(&raw["source"]);
@@ -213,11 +326,17 @@ pub fn from_ipynb(mut doc: Value) -> Result<Notebook> {
                 kind,
                 source,
                 ucnb: sanitize_meta(&raw["metadata"]["ucnb"]),
+                output: kept_output(&raw),
                 raw,
             }
         })
         .collect();
-    Ok(Notebook { cells, raw: doc })
+    Ok(Notebook {
+        // A notebook that came with results goes on keeping them.
+        keep_outputs: cells.iter().any(|c| !c.output.is_null()),
+        cells,
+        raw: doc,
+    })
 }
 
 pub fn to_ipynb(nb: &Notebook) -> Value {
@@ -236,12 +355,12 @@ pub fn to_ipynb(nb: &Notebook) -> Value {
     doc["cells"] = nb
         .cells
         .iter()
-        .map(|c| cell_json(c, python_notebook))
+        .map(|c| cell_json(c, python_notebook, nb.keep_outputs))
         .collect();
     doc
 }
 
-fn cell_json(c: &Cell, python_notebook: bool) -> Value {
+fn cell_json(c: &Cell, python_notebook: bool, keep_outputs: bool) -> Value {
     if c.kind == Kind::Other && c.raw.is_object() {
         return c.raw.clone();
     }
@@ -276,10 +395,20 @@ fn cell_json(c: &Cell, python_notebook: bool) -> Value {
         m.remove("ucnb");
     }
     if code {
-        // Old results would be wrong for edited SQL; unchanged cells keep theirs.
-        if changed || !cell["outputs"].is_array() {
+        let output = sanitize_output(&c.output);
+        if keep_outputs && !output.is_null() {
+            cell["outputs"] = json!([{
+                "output_type": "execute_result", "execution_count": null, "metadata": {},
+                "data": {"text/plain": plain(&output), RESULT_MIME: output}
+            }]);
+            cell["execution_count"] = Value::Null;
+        } else if changed || !cell["outputs"].is_array() {
+            // Old results would be wrong for edited SQL; unchanged cells keep theirs.
             cell["outputs"] = json!([]);
             cell["execution_count"] = Value::Null;
+        } else if let Some(outputs) = cell["outputs"].as_array_mut() {
+            // Keeping was switched off, or this result is stale: ours go, others stay.
+            outputs.retain(|o| o["data"][RESULT_MIME].is_null());
         }
     } else if let Some(m) = cell.as_object_mut() {
         m.remove("outputs");
@@ -319,6 +448,13 @@ mod tests {
                 {"cell_type": "raw", "metadata": {}, "source": "raw text"}
             ]
         })
+    }
+
+    /// `sample()` as it is written back: sources in the list-of-lines form.
+    fn sample_normalised() -> Value {
+        let mut expected = sample();
+        expected["cells"][1]["source"] = json!(["%sql\n", "SELECT 1"]);
+        expected
     }
 
     #[test]
@@ -364,6 +500,7 @@ mod tests {
             source: "z = 1".into(),
             ucnb: json!({}),
             raw: Value::Null,
+            output: Value::Null,
         };
         parsed.cells.push(added);
         let saved = to_ipynb(&parsed);
@@ -408,14 +545,70 @@ mod tests {
                 source: "SELECT 1\n".into(),
                 ucnb: json!({"mode": "ask", "prompt": "p"}),
                 raw: Value::Null,
+                output: Value::Null,
             }],
             raw: Value::Null,
+            keep_outputs: false,
         };
         let out = to_ipynb(&nb);
         assert_eq!(out["nbformat"], 4);
         assert_eq!(out["cells"][0]["source"], json!(["%sql\n", "SELECT 1\n"]));
         assert_eq!(out["cells"][0]["metadata"]["ucnb"]["mode"], "ask");
         assert_eq!(from_ipynb(out).unwrap().cells[0].source, "SELECT 1\n");
+    }
+
+    #[test]
+    fn results_are_kept_only_when_asked_and_only_in_a_safe_shape() {
+        let result = json!({
+            "columns": [{"name": "sport", "type": "Utf8", "kind": "string"}, {"name": "n", "type": "Int64", "kind": "number"}],
+            "rows": [["football", 2], ["<b>x</b>", null], ["short"], [{"a": 1}, true]],
+            "truncated": true, "text": "printed", "html": "<script>"
+        });
+        let mut nb = from_ipynb(sample()).unwrap();
+        assert!(!nb.keep_outputs && nb.cells[1].output.is_null());
+        nb.cells[1].output = result.clone();
+
+        // Off: the result stays out of the file, and outputs from other tools are untouched.
+        assert_eq!(to_ipynb(&nb)["cells"][1], sample_normalised()["cells"][1]);
+
+        nb.keep_outputs = true;
+        let saved = to_ipynb(&nb);
+        let output = &saved["cells"][1]["outputs"][0];
+        assert_eq!(output["output_type"], "execute_result");
+        assert_eq!(
+            output["data"]["text/plain"],
+            "printed\nsport\tn\nfootball\t2\n<b>x</b>\tnull\n{\"a\":1}\ttrue\n"
+        );
+        // The short row and the unknown key are gone; the nested value is text.
+        let kept = &output["data"][RESULT_MIME];
+        assert_eq!(
+            kept["rows"],
+            json!([["football", 2], ["<b>x</b>", null], ["{\"a\":1}", true]])
+        );
+        assert_eq!(kept["total"], 4);
+        assert!(kept.get("html").is_none());
+
+        // Reopened, the result is back and the notebook goes on keeping results.
+        let mut again = from_ipynb(saved.clone()).unwrap();
+        assert!(again.keep_outputs);
+        assert_eq!(again.cells[1].output, *kept);
+        // Switched off, or with the SQL edited and not run again, it leaves the file.
+        again.keep_outputs = false;
+        assert_eq!(to_ipynb(&again)["cells"][1]["outputs"], json!([]));
+
+        // A file cannot smuggle in a column kind, or more rows than the limit.
+        assert!(
+            sanitize_output(
+                &json!({"columns": [{"name": "a", "type": "t", "kind": "html"}], "rows": []})
+            )
+            .is_null()
+        );
+        let many: Vec<_> = (0..500).map(|i| json!([i])).collect();
+        let big = sanitize_output(
+            &json!({"columns": [{"name": "a", "type": "t", "kind": "number"}], "rows": many}),
+        );
+        assert_eq!(big["rows"].as_array().unwrap().len(), MAX_OUT_ROWS);
+        assert_eq!(big["total"], 500);
     }
 
     #[test]

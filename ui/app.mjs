@@ -1,6 +1,7 @@
 import {
-  AGGS, MARKS, autoChart, buildRequest, chartSpec, cleanChart, fqName, fromArrow,
-  isNumericType, quoteIdent, sameTable,
+  AGGS, MARKS, autoChart, buildRequest, chartSpec, cleanChart, columnStats, completionAt,
+  fqName, fromArrow, isNumericType, keptOutput, markdownBlocks, quoteIdent, rankCompletions,
+  sameTable, tablesIn,
 } from '/assets/lib.mjs';
 
 const DRAG = 'application/x-ucnb';
@@ -37,8 +38,8 @@ async function request(method, path, body) {
 const api = async (method, path, body) => (await request(method, path, body)).json();
 
 /** Run SQL; rows arrive as an Arrow stream, so types are exact. */
-async function query(body) {
-  const res = await request('POST', '/api/query', body);
+async function query(body, path = '/api/query') {
+  const res = await request('POST', path, body);
   const table = Arrow.tableFromIPC(new Uint8Array(await res.arrayBuffer()));
   return {
     ...fromArrow(table, Arrow),
@@ -98,26 +99,47 @@ const newCell = (kind, mode) => ({
 });
 const modeOf = (cell) => cell.ucnb.mode || 'sql';
 const markDirty = () => { state.dirty = true; };
+/** What a cell would run as it stands: a result is the cell's own only while this is unchanged. */
+const stamp = (cell) => JSON.stringify([cell.source, modeOf(cell) === 'build' ? cell.ucnb.build : null]);
 
-function columnsOf(table) {
-  const key = fqName(table);
+/** What is under a catalog, schema or table (or the catalogs, for `{}`), remembered. */
+function treeOf(ref) {
+  const key = String(new URLSearchParams(ref));
   if (!colCache.has(key)) {
-    const q = new URLSearchParams(table);
-    colCache.set(key, api('GET', `/api/tree?${q}`).catch((e) => { colCache.delete(key); throw e; }));
+    colCache.set(key, api('GET', `/api/tree?${key}`).catch((e) => { colCache.delete(key); throw e; }));
   }
   return colCache.get(key);
 }
+const columnsOf = ({ catalog, schema, table }) => treeOf({ catalog, schema, table });
 
 // ---- notebook <-> server --------------------------------------------------
-const toDto = () => ({
-  raw: state.raw,
-  cells: state.cells.map(({ kind, source, ucnb, raw }) => ({ kind, source, ucnb, raw })),
-});
+const toDto = () => {
+  const keep = $('keep-out').checked;
+  return {
+    raw: state.raw,
+    keep_outputs: keep,
+    // A result goes into the file only if it is the result of the cell as it now reads.
+    cells: state.cells.map((c) => ({
+      kind: c.kind, source: c.source, ucnb: c.ucnb, raw: c.raw,
+      output: keep && c.ran === stamp(c) ? keptOutput(c.result, c.printed) : undefined,
+    })),
+  };
+};
 
 function loadNotebook(dto, name) {
   resetPython();
   state.raw = dto.raw ?? null;
-  state.cells = dto.cells.map((c) => ({ ...newCell(c.kind), source: c.source, ucnb: c.ucnb || {}, raw: c.raw ?? null }));
+  state.cells = dto.cells.map((c) => {
+    const cell = { ...newCell(c.kind), source: c.source, ucnb: c.ucnb || {}, raw: c.raw ?? null };
+    if (c.output) {
+      // The server has already reduced a file's result to plain values in a fixed shape.
+      cell.result = c.output.columns ? { ...c.output, kept: true } : null;
+      cell.printed = c.output.text || '';
+      cell.ran = stamp(cell);
+    }
+    return cell;
+  });
+  $('keep-out').checked = !!dto.keep_outputs;
   state.active = null;
   state.dirty = false;
   if (name) $('nb-name').value = name;
@@ -196,10 +218,17 @@ function renderCell(cell) {
 
   const body = h('div', { class: 'body' });
   cell.cm = null;
-  if (cell.kind === 'markdown') {
+  if (cell.kind === 'markdown' && cell.source.trim() && !cell.editing) {
+    const edit = () => { cell.editing = true; rerender(cell); cell.el.querySelector('textarea').focus(); };
+    put(bar, h('button', { class: 'small', onclick: edit }, 'Edit'));
+    put(body, h('div', { class: 'md', ondblclick: edit }, markdownView(cell.source)));
+  } else if (cell.kind === 'markdown') {
+    const done = () => { cell.editing = false; rerender(cell); };
+    put(bar, h('button', { class: 'small', onclick: done }, 'Done'));
     put(body, h('textarea', {
-      value: cell.source, 'aria-label': 'Text', placeholder: 'Notes…',
+      value: cell.source, 'aria-label': 'Text (Markdown; Ctrl or Cmd + Enter shows it)', placeholder: 'Notes… Markdown works: # heading, **bold**, - list',
       oninput: (e) => { cell.source = e.target.value; markDirty(); },
+      onkeydown: (e) => { if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); done(); } },
     }));
   } else if (cell.kind === 'other' || (cell.kind === 'python' && !pythonOn)) {
     body.classList.add('other');
@@ -239,14 +268,79 @@ function renderCell(cell) {
   return el;
 }
 
+/** Markdown as page elements. Built with DOM calls only: a file's text is never markup. */
+function markdownView(text) {
+  const spans = (list) => list.map((s) => ({
+    text: () => s.text,
+    b: () => h('strong', {}, s.text),
+    i: () => h('em', {}, s.text),
+    code: () => h('code', {}, s.text),
+    link: () => h('a', { href: s.href, target: '_blank', rel: 'noopener noreferrer' }, s.text),
+  })[s.t]());
+  return markdownBlocks(text).map((b) => ({
+    h: () => h(`h${Math.min(b.level + 1, 6)}`, {}, spans(b.spans)),
+    p: () => h('p', {}, spans(b.spans)),
+    quote: () => h('blockquote', {}, spans(b.spans)),
+    code: () => h('pre', {}, b.text),
+    hr: () => h('hr'),
+    ul: () => h('ul', {}, b.items.map((item) => h('li', {}, spans(item)))),
+    ol: () => h('ol', {}, b.items.map((item) => h('li', {}, spans(item)))),
+  })[b.type]());
+}
+
+// ---- autocomplete ---------------------------------------------------------
+const SQL_WORDS = Object.keys(CodeMirror.resolveMode('text/x-sql').keywords || {});
+
+/** Names that fit at the cursor: what follows a dot, or columns, catalogs and SQL words. */
+async function sqlHint(cm, explicit) {
+  const cur = cm.getCursor();
+  // Nothing to suggest inside a comment or a 'text' value; a "quoted name" is a name.
+  const token = cm.getTokenAt(cur);
+  if (/comment/.test(token.type) || (/string/.test(token.type) && !token.string.startsWith('"'))) return null;
+  const at = completionAt(cm.getRange({ line: cur.line, ch: 0 }, cur));
+  if (!at) return null;
+  // Typing one letter should not open a list of every keyword.
+  if (!explicit && !at.path.length && at.prefix.length < 2) return null;
+  // Always quoted: no list of words is complete enough to say when a bare name is safe.
+  const named = (rows, kind) => rows.map(([name, type]) => ({ label: name, text: quoteIdent(name), kind: kind || type }));
+  const quiet = (promise) => promise.catch(() => []);
+  const tables = tablesIn(cm.getValue());
+  let found = [];
+  if (at.path.length === 1) {
+    // An alias or table name from this query, else a catalog.
+    const table = tables.find((t) => t.alias.toLowerCase() === at.path[0].toLowerCase());
+    found = table ? named(await quiet(columnsOf(table))) : named(await quiet(treeOf({ catalog: at.path[0] })), 'schema');
+  } else if (at.path.length === 2) {
+    found = named(await quiet(treeOf({ catalog: at.path[0], schema: at.path[1] })), 'table');
+  } else if (at.path.length === 3) {
+    found = named(await quiet(columnsOf({ catalog: at.path[0], schema: at.path[1], table: at.path[2] })));
+  } else if (!at.path.length) {
+    const columns = await Promise.all(tables.map((t) => quiet(columnsOf(t))));
+    found = [
+      ...columns.flatMap((c) => named(c)),
+      ...named(await quiet(treeOf({})), 'catalog'),
+      ...(state.status?.functions || []).map(([name]) => ({ label: name, text: `${name}(`, kind: 'function' })),
+      ...SQL_WORDS.map((w) => ({ label: w.toUpperCase(), text: w.toUpperCase(), kind: '' })),
+    ];
+  }
+  const list = rankCompletions(found, at.prefix).map((c) => ({ text: c.text, displayText: c.kind ? `${c.label}  ${c.kind}` : c.label }));
+  // The cursor may have moved while the names were fetched.
+  const now = cm.getCursor();
+  if (!list.length || now.line !== cur.line || now.ch !== cur.ch) return null;
+  return { list, from: { line: cur.line, ch: at.from }, to: cur };
+}
+
 function editor(cell, host, mode = 'text/x-sql', language = 'SQL') {
-  const runIt = () => { if (!cell.running) run(cell); };
+  const runIt = () => { cm.state.completionActive?.close(); if (!cell.running) run(cell); };
+  const sql = mode === 'text/x-sql';
+  const hint = (explicit) => cm.showHint({ hint: (c) => sqlHint(c, explicit), completeSingle: false });
   const cm = CodeMirror(host, {
     value: cell.source, mode, indentUnit: 4, lineNumbers: true, lineWrapping: true, viewportMargin: Infinity,
-    extraKeys: { 'Ctrl-Enter': runIt, 'Cmd-Enter': runIt },
+    extraKeys: { 'Ctrl-Enter': runIt, 'Cmd-Enter': runIt, ...(sql && { 'Ctrl-Space': () => hint(true) }) },
   });
-  cm.getInputField().setAttribute('aria-label', `${language} (Ctrl or Cmd + Enter runs)`);
+  cm.getInputField().setAttribute('aria-label', `${language} (Ctrl or Cmd + Enter runs${sql ? '; Ctrl + Space suggests names' : ''})`);
   cm.on('change', () => { cell.source = cm.getValue(); markDirty(); });
+  if (sql) cm.on('inputRead', (_, change) => { if (/^[\w."]$/.test(change.text[0])) hint(false); });
   cell.cm = cm;
   requestAnimationFrame(() => cm.refresh());
 }
@@ -322,9 +416,10 @@ function askBody(cell, body) {
     write.disabled = true;
     write.textContent = 'Writing…';
     try {
-      const { sql } = await api('POST', '/api/ask', { prompt: cell.ucnb.prompt || '', tables });
+      const { sql, problem, fixes } = await api('POST', '/api/ask', { prompt: cell.ucnb.prompt || '', tables });
       cell.source = sql;
-      cell.error = null;
+      cell.error = problem ? `DuckDB does not accept this SQL yet. Edit it below, or ask again in other words.\n${problem}` : null;
+      cell.askNote = fixes ? `The model corrected its SQL ${fixes === 1 ? 'once' : `${fixes} times`} after DuckDB objected. ` : '';
       markDirty();
     } catch (e) { cell.error = e.message; }
     rerender(cell);
@@ -345,7 +440,7 @@ function askBody(cell, body) {
         : 'Ask needs a workspace connection and an [ai] endpoint in the config file.'),
   );
   if (cell.source) {
-    put(body, h('div', { class: 'meta' }, 'Check the SQL below, then press Run. It can only read data.'));
+    put(body, h('div', { class: 'meta' }, `${cell.askNote || ''}DuckDB has planned the SQL below against your tables without running it. Read it, then press Run. It can only read data.`));
     editor(cell, body);
   }
 }
@@ -507,9 +602,12 @@ async function runPython(cell) {
   cell.error = null;
   cell.runBtn.textContent = STOP;
   renderOutput(cell);
+  // Taken before the wait: the cell can be edited while it runs.
+  const ran = stamp(cell);
   try {
     const r = await api('POST', '/api/py/run', { code: cell.source, session: state.pySession, consent: true });
     cell.error = r.error;
+    cell.ran = ran;
     cell.printed = [r.stdout, r.text].filter(Boolean).join(r.stdout && !r.stdout.endsWith('\n') ? '\n' : '');
     cell.result = r.arrow ? {
       ...fromArrow(Arrow.tableFromIPC(Uint8Array.from(atob(r.arrow), (c) => c.charCodeAt(0))), Arrow),
@@ -546,7 +644,10 @@ async function run(cell) {
     const text = mode === 'genie' ? genieSql(cell) : cell.source;
     if (!text.trim()) throw new Error(mode === 'ask' ? 'Press "Write SQL" first.' : 'Nothing to run.');
     // The session ties the result to this notebook: its Python cells see it as _sqldf.
+    // Taken before the wait: the cell can be edited while it runs.
+    const ran = stamp(cell);
     cell.result = await query({ sql: text, mode, id: cell.queryId, session });
+    cell.ran = ran;
   } catch (e) {
     cell.error = mode === 'genie' && /does not exist/i.test(e.message)
       ? 'The saved answer is gone because ucnb was restarted. Press "Ask again" to fetch it.'
@@ -580,18 +681,24 @@ function renderOutput(cell) {
 }
 
 function resultView(cell) {
-  const { columns, rows, truncated, elapsed_ms: ms } = cell.result;
+  const { columns, rows, truncated, elapsed_ms: ms, kept, total } = cell.result;
   const view = (cell.view ??= cleanChart(cell.ucnb.chart, columns) ? 'chart' : 'table');
+  const count = (n) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
   const tab = (v, text) => h('button', {
     'aria-pressed': String(view === v),
     onclick: () => { cell.view = v; renderOutput(cell); },
   }, text);
   const box = h('div', { class: 'result' },
     h('div', { class: 'meta' },
-      h('span', { class: 'tabs' }, tab('table', 'Table'), tab('chart', 'Chart')),
-      `${rows.length.toLocaleString()} row${rows.length === 1 ? '' : 's'} · ${ms} ms`,
+      h('span', { class: 'tabs' }, tab('table', 'Table'), tab('chart', 'Chart'), tab('stats', 'Statistics')),
+      kept
+        ? `Kept in the file${total > rows.length ? `: the first ${count(rows.length)} of ${total.toLocaleString()}` : `: ${count(rows.length)}`}. Run the cell for current data.`
+        : `${count(rows.length)} · ${ms} ms`,
       truncated && h('b', {}, `Stopped at the ${state.status?.max_rows?.toLocaleString() ?? ''} row limit. Add filters or a LIMIT.`)));
-  put(box, view === 'chart' ? chartView(cell) : gridView(columns, rows));
+  if (view === 'stats') {
+    const s = columnStats(columns, rows);
+    put(box, gridView(s.columns, s.rows), h('div', { class: 'meta' }, `Worked out from the ${count(rows.length)} shown here.`));
+  } else put(box, view === 'chart' ? chartView(cell) : gridView(columns, rows));
   return box;
 }
 
@@ -655,7 +762,10 @@ function treeNode(ref, name, extra) {
   const level = ref.table ? 'table' : ref.schema ? 'schema' : 'catalog';
   const summary = h('summary', {}, h('span', { class: 'name', title: name }, name));
   if (level === 'table') {
-    put(summary, plus(ref, name));
+    put(summary, plus(ref, name), h('button', {
+      class: 'small', 'aria-label': `Column statistics for ${name}`, title: 'Column statistics',
+      onclick: (e) => { e.preventDefault(); statsDialog(ref, name); },
+    }, 'Σ'));
     draggable(summary, ref);
   }
   const kids = h('div');
@@ -685,7 +795,23 @@ function treeNode(ref, name, extra) {
   return node;
 }
 
+/** Each column's type, range, distinct count and empty share, read from the start of the table. */
+function statsDialog(table, name) {
+  const id = crypto.randomUUID();
+  dialog(`Column statistics: ${name}`, (body) => {
+    const out = h('div', { class: 'meta', role: 'status' }, 'Reading the table…');
+    put(body, out);
+    query({ table, id }, '/api/stats')
+      .then((r) => out.replaceWith(gridView(r.columns, r.rows),
+        h('p', { class: 'hint' }, 'From the first 100,000 rows of the table. Reading them may take a moment on a large remote table.')))
+      .catch((e) => out.replaceWith(h('pre', { class: 'error', role: 'alert' }, e.message)));
+  });
+  // Closing the dialog stops the read.
+  $('dlg').addEventListener('close', () => { api('POST', '/api/cancel', { id }).catch(() => {}); }, { once: true });
+}
+
 async function loadTree() {
+  colCache.clear();
   try {
     const cats = await api('GET', '/api/tree');
     $('tree').replaceChildren(...cats.map(([c]) => treeNode({ catalog: c }, c)));
@@ -747,7 +873,7 @@ function renderExtras(s) {
       onclick: () => { try { insertText(text); } catch (e) { fail(e); } } }, '+'));
   $('extras').replaceChildren();
   put($('extras'),
-    s.sources.length && h('h2', {}, 'Sources'),
+    !!s.sources.length && h('h2', {}, 'Sources'),
     s.sources.flatMap((x) => [item(x.ready ? x.name : `${x.name} (not ready)`, `${x.kind}: ${x.scope}`,
       // A file source is read by its address; a database by its catalog, whose tables are in the
       // tree; Redshift lists no tables and is sent its own SQL.
@@ -757,7 +883,7 @@ function renderExtras(s) {
     // Redshift runs whatever SQL it is sent: said in plain sight, not in a tooltip.
     x.kind === 'redshift' && h('span', { class: 'hint warn' },
       'Read-only mode does not apply: Redshift permissions decide what its queries may change.')]),
-    s.functions.length && h('h2', {}, 'Functions'),
+    !!s.functions.length && h('h2', {}, 'Functions'),
     s.functions.map(([name, help]) => item(name, help, `${name}(`)));
 }
 
@@ -922,9 +1048,11 @@ for (const btn of document.querySelectorAll('[data-add]')) {
     $('cells').append(renderCell(cell));
     setActive(cell);
     cell.el.scrollIntoView({ block: 'nearest' });
-    (cell.cm ?? cell.el.querySelector('textarea, button'))?.focus();
+    (cell.cm ?? cell.el.querySelector('textarea') ?? cell.el.querySelector('button'))?.focus();
   };
 }
+
+$('keep-out').onchange = markDirty;
 
 window.addEventListener('beforeunload', (e) => { if (state.dirty) e.preventDefault(); });
 
