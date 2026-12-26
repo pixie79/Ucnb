@@ -237,10 +237,33 @@ impl Kernel {
             .env("UCNB_PY_TOKEN", &token)
             .env("UCNB_MAX_ROWS", max_rows.to_string())
             .env("UCNB_SPARK", spark)
+            // So Python can tell when ucnb has gone, even if that happens while it starts.
+            .env("UCNB_PID", std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        // ucnb ends Python when it stops normally, but a job that hits its time limit ends at
+        // once and cannot. On Linux the kernel does it instead, whatever Python is busy with
+        // (a watcher inside Python cannot run while native code holds the interpreter lock).
+        // The signal is tied to the thread that starts the process: this is always one of the
+        // async runtime's own threads, which live as long as ucnb does.
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: runs in the new process before Python is loaded and calls only
+            // prctl, getppid and _exit, which are safe there.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    // ucnb may have gone between the fork and the line above.
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd.spawn().context("could not start Python")?;
         let stdin = child.stdin.take().context("no stdin")?;
         let replies = BufReader::new(child.stdout.take().context("no stdout")?).lines();

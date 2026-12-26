@@ -991,7 +991,13 @@ mod tests {
             let text = format!("[python]\npackages=[\"{bad}\"]");
             assert!(Config::parse(&text).is_err(), "should reject: {bad}");
         }
-        let pinned = Config::parse("[python]\nrequirements='/etc/ucnb/requirements.txt'").unwrap();
+        // A full path on this system: Windows wants a drive.
+        let full = if cfg!(windows) {
+            r"C:\ucnb\requirements.txt"
+        } else {
+            "/etc/ucnb/requirements.txt"
+        };
+        let pinned = Config::parse(&format!("[python]\nrequirements='{full}'")).unwrap();
         assert!(pinned.python.requirements.is_some());
         assert!(Config::parse("[python]\nrequirements='requirements.txt'").is_err());
         // Python is not covered by the network allowlist, so the two cannot be combined.

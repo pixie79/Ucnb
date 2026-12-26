@@ -47,10 +47,13 @@ def _end_with_ucnb():
     ucnb ends this process when it stops normally. A job that hits its time
     limit ends at once and cannot, and a busy cell never reads the closed
     pipe, so watch for the parent changing (the sign of being orphaned).
+    On Linux the kernel also ends this process the moment ucnb dies, which
+    covers what this thread cannot: native code holding the interpreter lock.
     """
     import time
 
-    parent = os.getppid()
+    # ucnb's own id, not whoever the parent is by now: ucnb may already have gone.
+    parent = int(os.environ.pop("UCNB_PID", "0")) or os.getppid()
     while os.getppid() == parent:
         time.sleep(1)
     os._exit(1)

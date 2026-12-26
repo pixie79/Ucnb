@@ -133,10 +133,20 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
     );
 
     // A job stopped for time takes its Python with it, even one busy in a cell.
+    // On Linux the cell is stuck in native code that never lets another Python thread
+    // run, which only the system can end; elsewhere a plain loop, which Python's own
+    // watcher ends.
+    let busy_python = if cfg!(target_os = "linux") {
+        "re.fullmatch(r'(a+)+', 'a' * 64 + '!')"
+    } else {
+        "while True:\n    time.sleep(0.1)"
+    };
     let busy = dir.path().join("busy.ipynb");
     let mark = dir.path().join("pid");
     std::fs::write(&busy, serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
-        cell(&format!("import os, time\nopen({:?}, 'w').write(str(os.getpid()))\nwhile True:\n    time.sleep(0.1)", mark.to_str().unwrap())),
+        // Stuck in native code that never lets another Python thread run: only the
+        // system can end it (Linux), which is the case a watcher inside Python misses.
+        cell(&format!("import os, re, time\nopen({:?}, 'w').write(str(os.getpid()))\n{busy_python}", mark.to_str().unwrap())),
     ]}).to_string()).unwrap();
     // Its output is not read: a Python that outlived the job would hold those pipes open
     // and hang this test where it should fail it.
