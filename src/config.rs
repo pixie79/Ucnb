@@ -139,6 +139,9 @@ prefix = "prod_"
 # [python]
 # enabled = true
 # packages = ["pandas", "numpy"]
+# Or a pip requirements file, with pinned versions. For a private index
+# (Artifactory, a company PyPI) set UV_DEFAULT_INDEX in the environment.
+# requirements = "/etc/ucnb/requirements.txt"
 # PySpark-style code (spark.table(...), spark.sql(...), DataFrame calls) run
 # as SQL through ucnb. There is no Spark: it is translated by SQLFrame.
 # spark = true
@@ -186,6 +189,10 @@ pub struct Python {
     /// `numpy>=2`). pyarrow is always there.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// A pip requirements file to install as well, given to uv as it is. Unlike
+    /// `packages` it may hold pins, hashes and index options: it is the operator's own.
+    #[serde(default)]
+    pub requirements: Option<PathBuf>,
     /// Give Python cells a PySpark-style `spark` (made with SQLFrame) whose
     /// DataFrame code runs as SQL through ucnb. Adds the `sqlframe` package.
     #[serde(default)]
@@ -681,6 +688,14 @@ impl Config {
                 );
             }
         }
+        if let Some(file) = &cfg.python.requirements
+            && !file.is_absolute()
+        {
+            bail!(
+                "python.requirements must be a full path, e.g. \"/etc/ucnb/requirements.txt\" (got {})",
+                file.display()
+            );
+        }
         if cfg.python.enabled && cfg.network.mode == NetworkMode::Enforce {
             bail!(
                 "python.enabled cannot be used with network.mode = \"enforce\": the allowlist does not cover what Python does"
@@ -976,6 +991,9 @@ mod tests {
             let text = format!("[python]\npackages=[\"{bad}\"]");
             assert!(Config::parse(&text).is_err(), "should reject: {bad}");
         }
+        let pinned = Config::parse("[python]\nrequirements='/etc/ucnb/requirements.txt'").unwrap();
+        assert!(pinned.python.requirements.is_some());
+        assert!(Config::parse("[python]\nrequirements='requirements.txt'").is_err());
         // Python is not covered by the network allowlist, so the two cannot be combined.
         assert!(Config::parse("[python]\nenabled=true\n[network]\nmode='enforce'").is_err());
     }

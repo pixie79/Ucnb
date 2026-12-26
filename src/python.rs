@@ -94,11 +94,29 @@ async fn run_uv(what: &str, args: &[&std::ffi::OsStr]) -> Result<()> {
     Ok(())
 }
 
-/// The Python of an environment that has pyarrow and `packages`, built
-/// with uv on first use and kept under `cache` for later starts.
-pub async fn prepare(cache: &Path, packages: &[String]) -> Result<PathBuf> {
+/// Where Python environments are kept: beside ucnb's other caches, or wherever
+/// `UCNB_PYTHON_ENV` says (a container image keeps a ready one outside /tmp).
+pub fn env_root() -> PathBuf {
+    std::env::var_os("UCNB_PYTHON_ENV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::extensions::cache_root().with_file_name("python"))
+}
+
+/// The Python of an environment that has pyarrow, `packages` and what the
+/// `requirements` file lists, built with uv on first use and kept under `cache`
+/// for later starts. A change to the packages or to the file makes a new one.
+pub async fn prepare(
+    cache: &Path,
+    packages: &[String],
+    requirements: Option<&Path>,
+) -> Result<PathBuf> {
     let mut hasher = DefaultHasher::new();
     packages.hash(&mut hasher);
+    if let Some(file) = requirements {
+        std::fs::read(file)
+            .with_context(|| format!("python.requirements: cannot read {}", file.display()))?
+            .hash(&mut hasher);
+    }
     let dir = cache.join(format!("python-{:016x}", hasher.finish()));
     let python = match cfg!(windows) {
         true => dir.join("Scripts").join("python.exe"),
@@ -130,6 +148,9 @@ pub async fn prepare(cache: &Path, packages: &[String]) -> Result<PathBuf> {
         "pyarrow".as_ref(),
     ];
     args.extend(packages.iter().map(|p| p.as_ref() as &std::ffi::OsStr));
+    if let Some(file) = requirements {
+        args.extend(["--requirement".as_ref(), file.as_os_str()]);
+    }
     run_uv("install the Python packages", &args).await?;
     std::fs::write(dir.join(".ready"), "")?;
     Ok(python)

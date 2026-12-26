@@ -218,10 +218,11 @@ Each of the three flags can also be set in the environment: `UCNB_JOB`,
 ### Scheduled jobs on AWS
 
 Each release publishes a container image for arm64,
-`ghcr.io/pixie79/ucnb:<version>`, holding ucnb and nothing else. The same
-image runs as a Fargate task or as a Lambda function. Build your own on
-top of it with your config and job files, and push that to ECR (Lambda
-only takes images from ECR):
+`ghcr.io/pixie79/ucnb:<version>`, holding ucnb, `uv` and a ready Python
+environment (pyarrow only). The same image runs as a Fargate task or as a
+Lambda function, and as a job on any other container platform. Build
+your own on top of it with your config and job files, and push that to
+ECR (Lambda only takes images from ECR):
 
 ```dockerfile
 FROM ghcr.io/pixie79/ucnb:0.7.0
@@ -229,6 +230,35 @@ COPY config.toml /etc/ucnb/config.toml
 COPY jobs/ /jobs/
 ENV UCNB_CONFIG=/etc/ucnb/config.toml
 ```
+
+**Python packages.** A job cannot install anything when it runs (no
+writable disk on Lambda, often no route to an index), so packages go in
+at build time. Name them in the config, as `packages` or as a pinned
+`requirements` file, and add one step that builds the environment:
+
+```toml
+[python]
+enabled = true
+requirements = "/etc/ucnb/requirements.txt"
+```
+
+```dockerfile
+COPY requirements.txt /etc/ucnb/requirements.txt
+RUN --mount=type=secret,id=index,env=UV_DEFAULT_INDEX ["/usr/local/bin/ucnb", "python-env"]
+```
+
+```zsh
+docker build --platform linux/arm64 --secret id=index,env=UV_DEFAULT_INDEX -t my-jobs .
+```
+
+`UV_DEFAULT_INDEX` is your private index (Artifactory, a company PyPI),
+with its credentials, for example
+`https://<user>:<token>@<company>.jfrog.io/artifactory/api/pypi/<repo>/simple`.
+Passed as a build secret it is used for that one step and is not kept in
+the image. Leave the mount out to install from PyPI. Any `UV_*` setting
+is passed to uv. Only ready-built wheels are installed, never source
+packages. The same `python-env` command and `requirements` setting work
+outside a container.
 
 **Fargate**, for jobs of any length: the task's command is the job.
 
@@ -265,9 +295,10 @@ the platform killed anyway (a limit set too close) leaves no line: catch
 those with the Lambda `Errors` metric and with an EventBridge rule on
 stopped ECS tasks whose container exit code is not 0.
 
-Python cells need `uv`, which the image does not carry. Not yet run on
-AWS: tested against a stand-in for Lambda's runtime API, and the image
-is smoke-tested in the release build.
+Not yet run on AWS: tested against a stand-in for Lambda's runtime API,
+and the image is smoke-tested in the release build, including a Python
+cell with a read-only file system and no network. The private-index
+build step has not been run against a real Artifactory.
 
 ## Genie cells
 
@@ -953,7 +984,7 @@ The rules and the exception process are in `AGENTS.md`.
 
 Autocomplete in Python cells, Markdown tables and images; job files in
 YAML with schedules, dependencies and a status page (PLAN.md phases 18 to
-22). See PLAN.md section 4.
+23). See PLAN.md section 4.
 
 ## Licence
 

@@ -703,25 +703,27 @@ impl App {
                 if !consent {
                     bail!(NOT_ALLOWED);
                 }
-                let cache = crate::extensions::cache_root().with_file_name("python");
+                let cache = python::env_root();
                 let cfg = &self.cfg.python;
-                let (python, spark) = match python::prepare(&cache, &cfg.env_packages()).await {
-                    Ok(python) => (
-                        python,
-                        if cfg.spark {
-                            "1".to_owned()
-                        } else {
-                            String::new()
-                        },
-                    ),
-                    // SQLFrame is ucnb's addition: if it cannot be installed (say, a clash with
-                    // the user's own packages), plain Python cells must still work.
-                    Err(e) if cfg.spark => (
-                        python::prepare(&cache, &cfg.packages).await?,
-                        format!("its package (sqlframe) could not be installed: {e:#}"),
-                    ),
-                    Err(e) => return Err(e),
-                };
+                let pinned = cfg.requirements.as_deref();
+                let (python, spark) =
+                    match python::prepare(&cache, &cfg.env_packages(), pinned).await {
+                        Ok(python) => (
+                            python,
+                            if cfg.spark {
+                                "1".to_owned()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        // SQLFrame is ucnb's addition: if it cannot be installed (say, a clash with
+                        // the user's own packages), plain Python cells must still work.
+                        Err(e) if cfg.spark => (
+                            python::prepare(&cache, &cfg.packages, pinned).await?,
+                            format!("its package (sqlframe) could not be installed: {e:#}"),
+                        ),
+                        Err(e) => return Err(e),
+                    };
                 let callback = format!("http://127.0.0.1:{}/py/sql", self.port);
                 let kernel = python::Kernel::start(
                     &python,

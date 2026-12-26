@@ -109,6 +109,18 @@ jobs:
           docker run --rm ucnb:build --local --write sql "LOAD httpfs; LOAD delta; LOAD unity_catalog; LOAD iceberg; LOAD athena FROM ucnb_aws; SELECT count(*) AS loaded FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs', 'delta', 'unity_catalog', 'iceberg', 'athena')" | tee image-ext.txt
           grep -q "| 5 " image-ext.txt
           # Outside Lambda the default command says where it belongs and stops.
+          # A Python cell runs from the ready-made environment, with the file system
+          # read-only apart from /tmp as on Lambda, and with no network at all.
+          mkdir pytest
+          printf '[python]\nenabled = true\n' > pytest/config.toml
+          cat > pytest/nb.ipynb <<'NB'
+          {"nbformat": 4, "nbformat_minor": 5, "metadata": {"language_info": {"name": "python"}}, "cells": [
+            {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null,
+             "source": "import ucnb, pyarrow\nprint('python says', ucnb.sql('SELECT 40 + 2 AS a').to_pylist())"}]}
+          NB
+          docker run --rm --read-only --tmpfs /tmp --network none -v "$PWD/pytest:/pytest:ro" ucnb:build \
+            --config /pytest/config.toml --local --job py run /pytest/nb.ipynb --python | tee image-py.txt
+          grep -q "python says \[{'a': 42}\]" image-py.txt
           # It exits 1 there, which is right, so the exit code is checked apart from the text.
           code=0
           docker run --rm ucnb:build > lambda.txt 2>&1 || code=$?

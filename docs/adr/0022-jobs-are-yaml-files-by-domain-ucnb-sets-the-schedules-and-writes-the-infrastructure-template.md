@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "0.2"
 last-modified: 2026-12-26
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 0.2 |
 
 ## Reference
 
@@ -31,11 +31,11 @@ confluence-url:
 
 ## Summary
 
-The owner asked for a job scheduling system kept in git and deployed by CI/CD, a status view over CloudWatch and EventBridge, alerts by importance, and a way to tell lineage and dependency between jobs. This record holds the decisions made on 26 December 2026 and the proposal for the part still open. Nothing here is built.
+The owner asked for a job scheduling system kept in git and deployed by CI/CD, a status view, alerts by importance, and a way to tell lineage and dependency between jobs, without Step Functions and built so that the cloud services underneath could be swapped. This record holds the decisions made on 26 December 2026. Nothing here is built yet.
 
 ## Context
 
-Two groups own two different things. Data engineers and end users own jobs: what runs, when, how important it is. A platform team owns where it runs: network, roles, sizes. They should sit in one repository but be approved by different people. EventBridge Scheduler only knows time, so it cannot express that one job follows another, and nothing yet records which tables a job reads or writes.
+Two groups own two different things. Data engineers and end users own jobs: what runs, when, how important it is. A platform team owns where it runs: network, roles, sizes. They should sit in one repository but be approved by different people. A clock-based scheduler cannot express that one job follows another, and nothing yet records which tables a job reads or writes. The more of this that lives in one cloud's own services, the harder it is to move.
 
 ## Decision makers
 
@@ -43,35 +43,43 @@ Two groups own two different things. Data engineers and end users own jobs: what
 
 ## Recommended option
 
-Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<domain>/<job>.yaml`), so CODEOWNERS can give each domain its own approvers; (2) a separate infra YAML in the same repository, from which ucnb writes a CloudFormation template; (3) ucnb sets the schedules itself through the EventBridge Scheduler API, showing a diff before it applies; (4) the status view lives inside ucnb, to be wrapped in a service with sign-in later if wanted; (5) alerts are AWS rules and topics, generated from the job files' importance levels. Proposed for the open part: every run records the tables it read and wrote, taken from the SQL it ran, in its status line; a job file may declare `needs`, and `ucnb jobs check` fails CI on a cycle, an unknown job, or a job that reads a table another job writes without declaring it; a job with `needs` has no clock schedule and is started by an EventBridge rule on the success of what it needs, checking at start that all of them have succeeded for the same run date; `ucnb jobs graph` draws the result.
+Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<domain>/<job>.yaml`), so CODEOWNERS can give each domain its own approvers; (2) a separate infra YAML in the same repository, from which ucnb writes a CloudFormation template; (3) ucnb sets the schedules itself through the scheduler's API (EventBridge Scheduler first), showing a diff before it applies; (4) the status view lives inside ucnb, to be wrapped in a service with sign-in later if wanted; (5) alerts are rules and topics generated from the job files' importance levels; (6) no Step Functions; (7) cloud-neutral where it can be. From (6) and (7), the design: the facts about a run are ucnb's own and travel in plain files. Each run ends with its status line and also writes a small JSON record (job, run date, status, reason, times, peak memory, tables read and written) to object storage, which ucnb can already write on any cloud. The status view and `ucnb jobs status` read those records with DuckDB; a schedule the records show nothing for is a missed run. Lineage comes from the SQL each run executed, so nobody declares it. A job file may declare `needs`; `ucnb jobs check` fails CI on a cycle, an unknown job, or a job that reads a table another job writes without declaring it. A job with `needs` keeps an ordinary schedule and, at start, waits for the records of what it needs for the same run date, up to its own time limit: ordering needs no orchestrator and no cloud event rules. Only three things are cloud-specific, each behind one small part of ucnb: setting schedules, the infrastructure template, and catching a job the platform killed before it could write a record.
 
 ## Options considered + consequences
 
-### Option 1: Job files by domain, schedules by API, infrastructure by generated template, lineage recorded by each run
+### Option 1: Job files by domain; run records in object storage; dependencies by waiting; three cloud-specific edges
 
 **Description:** Recommended option
 
 **Consequences:**
-- Pros: each group approves only its own files; a schedule change needs no stack update; lineage costs job authors nothing because ucnb already has the SQL; dependencies are checked against what jobs really read.
-- Cons: ucnb needs AWS permissions to write schedules; table-level lineage only, and only for SQL (Python cells are opaque); a job with several `needs` relies on a check at start, not on an orchestrator.
+- Pros: each group approves only its own files; status, lineage and dependencies work the same on any cloud and need only a bucket; no orchestrator to deploy; lineage costs job authors nothing.
+- Cons: a waiting job occupies its container until what it needs is done; table-level lineage only, and only for SQL (Python cells are opaque); a job the platform kills leaves no record, so one cloud-specific alarm per platform remains; ucnb needs permission to write schedules.
 
-### Option 2: Step Functions for dependencies
-
-**Description:** Open
-
-**Consequences:**
-- Pros: a real orchestrator: joins, retries and a visual run history.
-- Cons: one state machine per chain to generate and deploy, and a second place to look for status.
-
-### Option 3: Hand-written dependencies only
+### Option 2: Chain jobs with cloud event rules
 
 **Description:** Not chosen
 
 **Consequences:**
-- Pros: simplest to build.
-- Cons: they drift from what the SQL does, and say nothing about lineage.
+- Pros: no waiting container.
+- Cons: ties ordering to one cloud's event service, and a job with several needs still has to check them itself.
 
-### Option 4: Everything, schedules included, in the infrastructure template
+### Option 3: Step Functions
+
+**Description:** Not chosen
+
+**Consequences:**
+- Pros: a real orchestrator: joins, retries, a visual history.
+- Cons: the owner ruled it out: more to deploy, AWS only, and a second place to look for status.
+
+### Option 4: Read status from the cloud's log service
+
+**Description:** Not chosen
+
+**Consequences:**
+- Pros: nothing extra to write.
+- Cons: a different query language and API per cloud, and logs expire; kept only for runs that died without a record.
+
+### Option 5: Everything, schedules included, in the infrastructure template
 
 **Description:** Not chosen
 
@@ -84,3 +92,4 @@ Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<
 | Version | Date | Notes |
 |---------|------|-------|
 | 0.1 | 2026-12-26 | Initial draft of a proposal; nothing is built yet. |
+| 0.2 | 2026-12-26 | No Step Functions and cloud-neutral by the owner's choice: run records in object storage, dependencies by waiting on them. |

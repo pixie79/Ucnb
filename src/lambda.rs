@@ -73,7 +73,13 @@ async fn invoke(
         Args::try_parse_from(std::iter::once("ucnb").chain(args.iter().map(String::as_str)))
             .map_err(|e| bad(e.to_string()))?;
     // --example-config would print and stop, and the job would look done.
-    if matches!(parsed.command, None | Some(Command::Lambda)) || parsed.example_config {
+    let job = matches!(
+        parsed.command,
+        Some(
+            Command::Sql { .. } | Command::Run { .. } | Command::Ask { .. } | Command::Genie { .. }
+        )
+    );
+    if !job || parsed.example_config {
         return Err(bad("\"args\" must be a job: sql, run, ask or genie".into()));
     }
     let mut child = tokio::process::Command::new(exe);

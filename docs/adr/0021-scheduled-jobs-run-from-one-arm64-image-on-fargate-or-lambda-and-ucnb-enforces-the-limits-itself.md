@@ -43,7 +43,7 @@ Left to the platform, a job that runs out of time or memory is killed from outsi
 
 ## Recommended option
 
-ucnb stops inside the platform's limits and reports in one shape. `--timeout` ends the job with exit code 124. `--memory-limit` caps DuckDB, which spills to disk where it can and otherwise fails with its own error, exit code 125. `--job` adds a final JSON line (name, status, seconds, peak memory, message). `ucnb lambda` speaks Lambda's runtime API: each event names one job, run as a fresh child process, with both limits defaulted from the function's own (its deadline less five seconds; 70% of its memory); a failed job fails the invocation with a typed error. One arm64 image, with `lambda` as its default command, serves both platforms. **Not yet run on AWS.**
+ucnb stops inside the platform's limits and reports in one shape. `--timeout` ends the job with exit code 124. `--memory-limit` caps DuckDB, which spills to disk where it can and otherwise fails with its own error, exit code 125. `--job` adds a final JSON line (name, status, seconds, peak memory, message). `ucnb lambda` speaks Lambda's runtime API: each event names one job, run as a fresh child process, with both limits defaulted from the function's own (its deadline less five seconds; 70% of its memory); a failed job fails the invocation with a typed error. One arm64 image, with `lambda` as its default command, serves both platforms; it carries uv and a ready Python environment, so Python cells run with a read-only file system and no network, and `python.requirements` with a private index covers a team's own packages. **Not yet run on AWS.**
 
 ## Options considered + consequences
 
@@ -53,7 +53,7 @@ ucnb stops inside the platform's limits and reports in one shape. `--timeout` en
 
 **Consequences:**
 - Pros: the same reason and the same log line on both platforms; no new dependency; a job cannot leak state into the next, because each is its own process.
-- Cons: a limit set too close can still be beaten by the platform, which leaves no status line, so platform alarms are still needed; the timeout ends the process without unwinding; Python cells do not work in the image, which has no uv.
+- Cons: a limit set too close can still be beaten by the platform, which leaves no status line, so platform alarms are still needed; the timeout ends the process without unwinding; a Python package added on top means building the environment into a derived image (`ucnb python-env`), since nothing can be installed when a job runs.
 
 ### Option 2: Rely on each platform's own signals
 

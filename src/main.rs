@@ -105,6 +105,9 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Build the Python environment the config asks for, now, and print where it
+    /// is: for a container image, so nothing is downloaded when a job runs
+    PythonEnv,
     /// Serve AWS Lambda invocations: each event's `args` is one job's command line
     Lambda,
     /// Run a notebook's SQL cells in order
@@ -227,6 +230,16 @@ async fn run(args: Args) -> Result<()> {
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(Command::PythonEnv) = args.command {
+        let python = ucnb::python::prepare(
+            &ucnb::python::env_root(),
+            &cfg.python.env_packages(),
+            cfg.python.requirements.as_deref(),
+        )
+        .await?;
+        println!("{}", python.display());
+        return Ok(());
+    }
     if args.write && args.command.is_some() {
         // Before sources are attached: for a job, --write is the one switch for every source.
         cfg.server.read_only = false;
@@ -595,7 +608,7 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
-        Command::Genie { .. } | Command::Ask { .. } | Command::Lambda => {
+        Command::Genie { .. } | Command::Ask { .. } | Command::Lambda | Command::PythonEnv => {
             unreachable!("handled before run_job")
         }
         Command::Run {

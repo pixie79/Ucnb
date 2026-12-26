@@ -298,3 +298,46 @@ fn a_job_says_how_it_ended_and_which_limit_it_hit() {
         text(&wrong.stderr)
     );
 }
+
+#[test]
+fn the_python_environment_can_be_built_ahead_of_time() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = dir.path().join("requirements.txt");
+    std::fs::write(&pinned, "six==1.17.0\n").unwrap();
+    let config = dir.path().join("c.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[python]\nenabled = true\nrequirements = {:?}\n",
+            pinned.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = dir.path().join("envs");
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_ucnb"))
+            .args(["--config", config.to_str().unwrap(), "python-env"])
+            .env("UCNB_PYTHON_ENV", &env)
+            .output()
+            .unwrap()
+    };
+    let built = build();
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    // It prints the Python it made, under the folder it was told to use, with the
+    // requirements file's package and pyarrow in it.
+    let python = text(&built.stdout).trim().to_owned();
+    assert!(python.starts_with(env.to_str().unwrap()), "{python}");
+    let has = Command::new(&python)
+        .args(["-c", "import six, pyarrow; print(six.__version__)"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&has.stdout).trim(), "1.17.0", "{}", text(&has.stderr));
+    // Built once: the same request finds it; a changed file makes another.
+    assert_eq!(text(&build().stdout).trim(), python);
+    std::fs::write(&pinned, "six==1.16.0\n").unwrap();
+    assert_ne!(text(&build().stdout).trim(), python);
+}
