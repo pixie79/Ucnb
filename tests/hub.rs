@@ -173,6 +173,21 @@ async fn each_person_gets_a_ucnb_of_their_own() {
             "{extra:?}"
         );
     }
+    // Coming back from Databricks' sign-in page is let through to the session (which
+    // has no sign-in waiting here), though it is another site that sent the browser.
+    let from_elsewhere = |path: &'static str| {
+        let req = hub
+            .http
+            .get(format!("{own}{path}"))
+            .header("x-user", "alice")
+            .header("sec-fetch-site", "cross-site");
+        async move { req.send().await.unwrap().status() }
+    };
+    assert_eq!(
+        from_elsewhere("/api/auth/callback?code=c&state=s").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(from_elsewhere("/api/status").await, StatusCode::FORBIDDEN);
     // Python's own entrance is not reachable from outside, and the notebook page is.
     let res = hub
         .http

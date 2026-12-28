@@ -181,3 +181,147 @@ async fn browser_sign_in_exchanges_the_code_and_renews_the_token() {
     auth.login(Some("pasted".into())).await.unwrap();
     assert_eq!(auth.bearer().await.unwrap(), "pasted");
 }
+
+/// Behind a hub the browser is on another computer, so it comes back to the hub's
+/// address and through it to the session, which knows its own sign-in by its `state`.
+#[tokio::test]
+async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let forms = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let (seen, base) = (forms.clone(), host.clone());
+    let mock = Router::new()
+        .route(
+            "/oidc/.well-known/oauth-authorization-server",
+            get(move || async move {
+                Json(json!({"authorization_endpoint": format!("{base}/oidc/v1/authorize"), "token_endpoint": format!("{base}/oidc/v1/token")}))
+            }),
+        )
+        .route(
+            "/oidc/v1/token",
+            post(move |Form(f): Form<HashMap<String, String>>| async move {
+                seen.lock().unwrap().push(f);
+                Json(json!({"access_token": "access", "refresh_token": "refresh", "expires_in": 3600}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let cfg = Config::parse(&format!(
+        "[workspaces.prod]\nhost = '{host}'\ncatalogs = ['sales']\noauth_client_id = 'ucnb-app'\n"
+    ))
+    .unwrap();
+    let app = App::new(cfg, "session".into(), 8642).unwrap();
+    // A hub session without the hub's address cannot do a browser sign-in at all.
+    app.any_host
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let refused = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("paste a token"),
+        "{refused}"
+    );
+
+    app.hub_url.set("https://ucnb.example.com".into()).unwrap();
+    let started = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    let url = reqwest::Url::parse(started["url"].as_str().expect("an address to open")).unwrap();
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(
+        (q["client_id"].as_str(), q["redirect_uri"].as_str()),
+        ("ucnb-app", "https://ucnb.example.com/api/auth/callback")
+    );
+
+    let back = |query: String, token: &'static str| {
+        let app = Arc::clone(&app);
+        async move {
+            let req = Request::builder()
+                .uri(format!("/api/auth/callback?{query}"))
+                .header(header::HOST, "10.0.0.7:8642")
+                .header(header::AUTHORIZATION, token)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = router(app).oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    // Only the hub may call, and only with the state of the sign-in that was started.
+    assert_eq!(
+        back(format!("code=c&state={}", q["state"]), "Bearer wrong")
+            .await
+            .0,
+        401
+    );
+    let (status, page) = back("code=stolen&state=guess".into(), "Bearer session").await;
+    assert_eq!(status, 400);
+    assert!(
+        !page.contains("stolen") && forms.lock().unwrap().is_empty(),
+        "{page}"
+    );
+    assert_eq!(app.workspaces["prod"].auth.kind(), None);
+
+    // The guess did not end the real sign-in.
+    let (status, page) = back(
+        format!("code=the-code&state={}", q["state"]),
+        "Bearer session",
+    )
+    .await;
+    assert_eq!(
+        (status, page.as_str()),
+        (200, "Signed in. You can close this tab.")
+    );
+    assert_eq!(
+        app.workspaces["prod"].auth.kind().as_deref(),
+        Some("external-browser")
+    );
+    {
+        let sent = forms.lock().unwrap();
+        assert_eq!(sent[0]["code"], "the-code");
+        assert_eq!(
+            sent[0]["redirect_uri"],
+            "https://ucnb.example.com/api/auth/callback"
+        );
+    }
+    // Used once: the same link again is nobody's sign-in.
+    assert_eq!(
+        back(
+            format!("code=the-code&state={}", q["state"]),
+            "Bearer session"
+        )
+        .await
+        .0,
+        400
+    );
+
+    // Refused on Databricks' page: it comes back with no code.
+    let again = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    let url = reqwest::Url::parse(again["url"].as_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let (status, _) = back(
+        format!("error=access_denied&state={}", q["state"]),
+        "Bearer session",
+    )
+    .await;
+    assert_eq!(status, 400);
+    let now = call(&app, "GET", "/api/status", Value::Null).await;
+    assert_eq!(now["workspaces"][0]["sign_in"], "failed", "{now}");
+}

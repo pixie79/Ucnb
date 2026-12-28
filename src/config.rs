@@ -153,6 +153,7 @@ prefix = "prod_"
 # [hub]
 # listen = "127.0.0.1:8640"
 # user_header = "x-forwarded-email"
+# public_url = "https://ucnb.example.com"
 # idle_seconds = 1800
 # spare = 1
 # max_sessions = 20
@@ -222,6 +223,9 @@ pub struct Hub {
     /// How long a request waits for a session to start before the person is shown
     /// "starting" instead. Keep it under the proxy's own time limit.
     pub wait_seconds: u64,
+    /// The address people open the hub at, such as `https://ucnb.example.com`. With it,
+    /// "Sign in with browser" works: Databricks sends the browser back here.
+    pub public_url: Option<String>,
     /// Take the person from an AWS load balancer's signed token instead of a header.
     pub alb: Option<HubAlb>,
     /// Run each session as an ECS task. Without it, sessions are processes on the
@@ -284,6 +288,7 @@ impl Default for Hub {
             spare: 0,
             max_sessions: 20,
             wait_seconds: 20,
+            public_url: None,
             alb: None,
             ecs: None,
         }

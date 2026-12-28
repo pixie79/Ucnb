@@ -53,7 +53,10 @@ impl Auth {
 
     /// Start a browser sign-in (the SDK's `external-browser` flow): where
     /// to send the browser, and what to expect back.
-    pub async fn browser_start(&self) -> Result<BrowserLogin> {
+    ///
+    /// `back` is where the browser returns to when that is not this computer: a hub's
+    /// own address, which the workspace's OAuth app must allow.
+    pub async fn browser_start(&self, back: Option<&str>) -> Result<BrowserLogin> {
         debug_assert!(DEFAULT_REDIRECT_URI.ends_with(&format!(":{REDIRECT_PORT}")));
         // Never redirected: a redirect from the token endpoint would resend
         // the code or the refresh token to another address.
@@ -73,7 +76,10 @@ impl Auth {
         if !web {
             bail!("the workspace's sign-in addresses are not https");
         }
-        Ok(BrowserLogin::start(&cfg, &http).await?)
+        Ok(match back {
+            Some(back) => BrowserLogin::start_with_redirect(&cfg, &http, back).await?,
+            None => BrowserLogin::start(&cfg, &http).await?,
+        })
     }
 
     /// Finish a browser sign-in with the code the browser came back with.
