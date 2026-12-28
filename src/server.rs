@@ -518,13 +518,14 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
     }
-    // From here every earlier sign-in is superseded: one coming back from the browser
-    // finds a later number than its own and does not take effect.
-    app.asked.fetch_add(1, Ordering::Relaxed);
     {
         // Before any waiting: a browser sign-in still out with its browser is given up,
         // whichever workspace it was for (it could no longer take effect), and said so.
         let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        // From here every earlier sign-in is superseded: one coming back from the
+        // browser finds a later number than its own and does not take effect. Counted
+        // under the lock, so that what is cleared next is never a later one.
+        app.asked.fetch_add(1, Ordering::Relaxed);
         if let Some((other, ..)) = waiting.take()
             && let Ok((_, was)) = app.workspace(Some(&other))
         {
