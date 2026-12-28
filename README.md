@@ -465,7 +465,7 @@ ucnb hub --config /etc/ucnb/config.toml
 
 | Setting | Meaning |
 |---|---|
-| `user_header` | The header in which the proxy in front names the signed-in person. Required. |
+| `user_header` | The header in which the proxy in front names the signed-in person. Needed unless `[hub.alb]` is set (see below). |
 | `idle_seconds` | A session nobody has used for this long is stopped. A running query counts as use. Default 1800. |
 | `spare` | Sessions kept started and unclaimed, so the next person does not wait. Default 0. |
 | `max_sessions` | The most sessions at once, spares included. One more person is told to try later. Default 20. |
