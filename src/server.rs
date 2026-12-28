@@ -91,6 +91,9 @@ pub struct App {
     /// Held while a workspace's credentials are being put in place, by a pasted token or
     /// a returned browser sign-in, so that they land whole and in the order asked for.
     signing: tokio::sync::Mutex<()>,
+    /// Counts sign-ins asked for, by either way. One that was still finding out where
+    /// to sign in when a later one was asked for gives way to it.
+    asked: std::sync::atomic::AtomicU64,
     /// How long a browser sign-in may take, in seconds.
     pub sign_in_seconds: std::sync::atomic::AtomicU64,
     /// The browser sign-in that is waiting to come back through the hub, and when it
@@ -195,6 +198,7 @@ impl App {
             finishing: AtomicBool::new(false),
             sign_in_seconds: std::sync::atomic::AtomicU64::new(300),
             signing: Default::default(),
+            asked: Default::default(),
             returning: Default::default(),
             http: reqwest::Client::new(),
             py: Py::default(),
@@ -520,6 +524,7 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
     }
+    app.asked.fetch_add(1, Ordering::Relaxed);
     let signing = app.signing.lock().await;
     {
         let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
@@ -563,6 +568,7 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
     match app.hub.get() {
         Some(Some(hub)) => {
+            let mine = app.asked.fetch_add(1, Ordering::Relaxed) + 1;
             let login = ws
                 .auth
                 .browser_start(Some(&format!("{hub}/api/auth/callback")))
@@ -575,6 +581,11 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
                     return Err(
                         anyhow!("a sign-in is just being finished: try again in a moment").into(),
                     );
+                }
+                // Asking the workspace where to sign in took a moment: if a token was
+                // pasted or another sign-in started meanwhile, that one stands.
+                if app.asked.load(Ordering::Relaxed) != mine {
+                    return Err(anyhow!("another sign-in was started in its place").into());
                 }
                 // A newer attempt takes the place of one that was left unfinished.
                 let displaced =

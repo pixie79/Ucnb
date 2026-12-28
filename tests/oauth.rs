@@ -194,6 +194,8 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         .route(
             "/oidc/.well-known/oauth-authorization-server",
             get(move || async move {
+                // Slow enough for a second sign-in to be asked for meanwhile.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 Json(json!({"authorization_endpoint": format!("{base}/oidc/v1/authorize"), "token_endpoint": format!("{base}/oidc/v1/token")}))
             }),
         )
@@ -375,6 +377,35 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     assert_eq!(status, 400);
     let now = call(&app, "GET", "/api/status", Value::Null).await;
     assert_eq!(sign_in(&now, "prod").0, "failed", "{now}");
+
+    // Two asked for almost at once: the earlier, still finding out where to sign in,
+    // gives way to the later.
+    let earlier = tokio::spawn({
+        let app = Arc::clone(&app);
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/auth/browser",
+                json!({"workspace": "dev"}),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let later = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    let earlier = earlier.await.unwrap();
+    assert!(
+        earlier["error"].as_str().unwrap().contains("in its place"),
+        "{earlier}"
+    );
+    assert!(later["url"].is_string(), "{later}");
 
     // Started and never finished (the tab was closed): given up on by itself.
     app.sign_in_seconds
