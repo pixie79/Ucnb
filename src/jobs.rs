@@ -1,6 +1,6 @@
 //! Job files: one YAML file per scheduled job, at `jobs/<domain>/<job>.yaml`, so
 //! that each domain's folder can have its own approvers. This module reads and
-//! checks them; nothing here talks to a scheduler or a cloud.
+//! checks them; nothing here talks to a scheduler or a cloud (see `schedule`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -72,6 +72,10 @@ pub struct Job {
     #[serde(default)]
     pub workspace: Vec<String>,
 }
+
+/// The names in the time zone database (2026f): UTC and every area/place.
+/// Made by scripts/timezones.py; a new zone is rare, and until this list has it, it is refused.
+const ZONES: &str = include_str!("timezones.txt");
 
 fn utc() -> String {
     "UTC".to_owned()
@@ -181,17 +185,10 @@ impl Job {
             out.push("python applies to a notebook (run), not to a file of SQL".into());
         }
         out.extend(cron_problem(&self.schedule));
-        // The names are the time zone database's: an area and a place, or UTC.
-        let zone = &self.timezone;
-        let zone_ok = zone == "UTC"
-            || zone.split('/').count() >= 2
-                && zone.split('/').all(|part| !part.is_empty())
-                && zone
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "/_-+".contains(c));
-        if !zone_ok {
+        if !ZONES.lines().any(|zone| zone == self.timezone) {
             out.push(format!(
-                "timezone {zone:?} must be UTC or a name such as Europe/London"
+                "timezone {:?} is not a time zone: use UTC or an area and place from the time zone database, such as Europe/London",
+                self.timezone
             ));
         }
         if self.timeout == 0 {
@@ -551,7 +548,7 @@ mod tests {
             ("jobs/trading.v2/daily.yaml", DAILY),
             (
                 "jobs/trading/zone.yaml",
-                &DAILY.replace("Europe/London", "Europe//London"),
+                &DAILY.replace("Europe/London", "Europe/Londn"),
             ),
             (
                 "jobs/trading/size.yaml",

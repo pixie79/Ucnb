@@ -344,7 +344,7 @@ params:
 | `run` or `sql` | The notebook or the file of SQL to run, as a path from the repository's top folder. One of the two. |
 | `out` | Where results go: a folder for a notebook, a file for SQL. Optional. |
 | `schedule` | Five cron fields: minute, hour, day of month, month, day of week. Numbers, `*`, ranges, lists and `/step`. |
-| `timezone` | The zone the schedule is read in, such as `Europe/London`. Default `UTC`. |
+| `timezone` | The zone the schedule is read in: `UTC`, or an area and place from the time zone database such as `Europe/London`. A name that is not in the database is refused. Default `UTC`. |
 | `platform` | `lambda` (up to 900 seconds and 10,240 MB) or `fargate` (any length). |
 | `timeout` | Seconds the job may take. |
 | `memory_mb` | Memory for the job's container. Lambda: 128 to 10,240. Fargate: one of its set sizes (512, whole GB up to 30, every 4 GB from 32 to 60, every 8 GB from 64 to 120, or 244 GB). |
@@ -365,9 +365,84 @@ circle. It exits 1 if there is any problem and otherwise prints the jobs
 as a table, so it is the check to run in CI on every pull request. Add
 `--root <folder>` if the repository is not the current folder.
 
-This step only reads and checks the files. Setting the schedules, the
-run history, the status page and alerts are the next steps (PLAN.md
-phases 19 to 23).
+### Schedules
+
+`ucnb` sets the schedules itself, in EventBridge Scheduler, from the job
+files. Where jobs run is described once, by whoever runs the platform, in
+`infra/platform.yaml` (a different folder so that it can have different
+code owners):
+
+```yaml
+region: eu-west-1
+schedule_group: ucnb-jobs
+scheduler_role: arn:aws:iam::123456789012:role/ucnb-scheduler
+job_root: /work
+lambda:
+  function: arn:aws:lambda:eu-west-1:123456789012:function:ucnb-jobs
+  memory_mb: 4096
+  timeout: 900
+fargate:
+  cluster: arn:aws:ecs:eu-west-1:123456789012:cluster/ucnb
+  task_definition: arn:aws:ecs:eu-west-1:123456789012:task-definition/ucnb
+  container: ucnb
+  subnets: [subnet-0abc, subnet-0def]
+  security_groups: [sg-0abc]
+```
+
+| Field | Meaning |
+|---|---|
+| `schedule_group` | A schedule group for ucnb's jobs and nothing else. It must exist already. `default` is refused. |
+| `scheduler_role` | The role EventBridge Scheduler uses to start a job: it must be allowed to invoke the function and to run the task (with `iam:PassRole` for the task's roles). |
+| `job_root` | The folder in the image that holds this repository, so `sql/prices.sql` runs as `/work/sql/prices.sql`. Build the job image from the ucnb image plus the repository. |
+| `lambda` | The one function that runs every Lambda job, with its memory and timeout: the ceiling for those jobs. Leave out if there is none. |
+| `fargate` | Cluster, task definition, the container's name in it, subnets and security groups. `public_ip: true` if the subnets have no NAT. Leave out if there is none. |
+
+```zsh
+ucnb jobs plan
+```
+
+```zsh
+ucnb jobs apply
+```
+
+`plan` prints what would change and changes nothing; `apply` prints the
+same lines and does them:
+
+```
+create  trading.daily-stakes  cron(15 6 * * ? *) Europe/London
+update  risk.exposure  (ScheduleExpression, Target.Input)
+delete  risk.retired
+```
+
+Both run every check first, and with `infra/platform.yaml` present so
+does `ucnb jobs check`: a Lambda job must fit the function's memory and
+end at least 5 seconds inside its timeout, and a schedule may limit the
+day of the month or the day of the week but not both (EventBridge cannot
+do both). The usual pipeline is `check` and `plan` on a pull request and
+`apply` on merge.
+
+What to know:
+
+- **A schedule with no job file is deleted.** That is how a removed job
+  stops running, and why the group must be ucnb's alone.
+- Each job gets one schedule named `domain.job`. A Lambda job is sent
+  `{"job": ..., "args": [...]}`; a Fargate job gets the same arguments as
+  the container's command, with CPU and memory for that run from
+  `memory_mb` (the smallest CPU size Fargate sells with that memory).
+  `--memory-limit` is set to 70% of `memory_mb`.
+- If a job cannot be started, EventBridge tries 3 more times within an
+  hour and then gives up. A job that starts and fails is not run again by
+  the schedule. Lambda has a setting of its own that runs a failed
+  function twice more: set the function's retry attempts to 0.
+- AWS credentials come from the usual places (environment, profile, the
+  CI job's role). They need `scheduler:ListSchedules`, `GetSchedule`,
+  `CreateSchedule`, `UpdateSchedule`, `DeleteSchedule` on the group and
+  `iam:PassRole` on the scheduler role.
+- `apply` stops at the first change AWS refuses; run it again once the
+  cause is fixed, and it carries on from what is left.
+
+The run history, the status page and alerts are the next steps (PLAN.md
+phases 19 to 23, less 22).
 
 ## Genie cells
 

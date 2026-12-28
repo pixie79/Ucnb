@@ -11,6 +11,7 @@ pub mod ipynb;
 pub mod job;
 pub mod jobs;
 pub mod python;
+pub mod schedule;
 pub mod server;
 pub mod sharing;
 pub mod sources;

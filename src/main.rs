@@ -73,6 +73,18 @@ enum JobsAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Show what `apply` would change in the scheduler, and change nothing
+    Plan {
+        /// The repository's top folder, which holds jobs/ and infra/platform.yaml
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Make the scheduler match the job files: add, change and remove schedules
+    Apply {
+        /// The repository's top folder, which holds jobs/ and infra/platform.yaml
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
 }
 
 /// Exit codes a scheduler can tell apart; any other failure is 1.
@@ -136,6 +148,51 @@ enum Command {
         #[arg(long)]
         python: bool,
     },
+}
+
+/// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
+async fn jobs(action: &JobsAction) -> Result<()> {
+    use ucnb::schedule::{Infra, Scheduler};
+    let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
+        action;
+    let (jobs, mut problems) = ucnb::jobs::load(root)?;
+    // The platform's settings are checked with the jobs whenever they are there, so a
+    // job that does not fit is caught in review and not on deployment.
+    let platform = root.join("infra").join("platform.yaml");
+    let infra = match action {
+        JobsAction::Check { .. } if !platform.is_file() => None,
+        _ => Some(Infra::load(&platform)?),
+    };
+    if let Some(infra) = &infra {
+        problems.extend(ucnb::schedule::problems(infra, &jobs));
+    }
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    if !problems.is_empty() {
+        bail!("{} problem(s) in the job files", problems.len());
+    }
+    let (JobsAction::Plan { .. } | JobsAction::Apply { .. }, Some(infra)) = (action, &infra) else {
+        println!("{}", ucnb::jobs::table(&jobs));
+        eprintln!("{} job(s), no problems", jobs.len());
+        return Ok(());
+    };
+    let scheduler = Scheduler::new(infra).await?;
+    let (steps, same) = scheduler.plan(infra, &jobs).await?;
+    let apply = matches!(action, JobsAction::Apply { .. });
+    for step in &steps {
+        println!("{step}");
+        if apply {
+            // Stops at the first refusal: what is printed above it has been done.
+            scheduler.apply(step).await?;
+        }
+    }
+    eprintln!(
+        "{} schedule(s) {}, {same} already right",
+        steps.len(),
+        if apply { "changed" } else { "to change" }
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -240,20 +297,8 @@ async fn run(args: Args) -> Result<()> {
         print!("{}", config::EXAMPLE);
         return Ok(());
     }
-    if let Some(Command::Jobs {
-        action: JobsAction::Check { root },
-    }) = &args.command
-    {
-        let (jobs, problems) = ucnb::jobs::load(root)?;
-        for problem in &problems {
-            eprintln!("{problem}");
-        }
-        if !problems.is_empty() {
-            bail!("{} problem(s) in the job files", problems.len());
-        }
-        println!("{}", ucnb::jobs::table(&jobs));
-        eprintln!("{} job(s), no problems", jobs.len());
-        return Ok(());
+    if let Some(Command::Jobs { action }) = &args.command {
+        return jobs(action).await;
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

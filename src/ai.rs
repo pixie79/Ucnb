@@ -147,19 +147,21 @@ pub fn converse_url(ai: &Ai) -> Result<reqwest::Url> {
 }
 
 /// Sign a Bedrock request with AWS keys (Signature Version 4).
-fn sign(
+pub(crate) fn sign(
     req: reqwest::RequestBuilder,
+    method: &str,
     url: &reqwest::Url,
     body: &[u8],
     keys: &aws_credential_types::Credentials,
     region: &str,
+    service: &str,
 ) -> Result<reqwest::RequestBuilder> {
     use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
     let identity = keys.clone().into();
     let params = aws_sigv4::sign::v4::SigningParams::builder()
         .identity(&identity)
         .region(region)
-        .name("bedrock")
+        .name(service)
         .time(std::time::SystemTime::now())
         .settings(SigningSettings::default())
         .build()?
@@ -173,7 +175,7 @@ fn sign(
         ("content-type", "application/json"),
     ];
     let signable = SignableRequest::new(
-        "POST",
+        method,
         url.as_str(),
         headers.into_iter(),
         SignableBody::Bytes(body),
@@ -224,7 +226,7 @@ async fn bedrock(ai: &Ai, keys: Option<&str>, prompt: &str, schema: &str) -> Res
         .request(Method::POST, url.clone())
         .header("content-type", "application/json")
         .body(body.clone());
-    let res = sign(req, &url, &body, &credentials, region)?
+    let res = sign(req, "POST", &url, &body, &credentials, region, "bedrock")?
         .send()
         .await
         .context("cannot reach Bedrock")?;
@@ -333,10 +335,12 @@ mod tests {
         let keys = aws_credential_types::Credentials::new("AKID", "sk", None, None, "test");
         let req = sign(
             reqwest::Client::new().post(url.clone()),
+            "POST",
             &url,
             b"{}",
             &keys,
             "eu-west-1",
+            "bedrock",
         )
         .unwrap()
         .build()
