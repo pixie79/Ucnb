@@ -424,6 +424,7 @@ impl Scheduler {
             &self.keys,
             &self.region,
             "scheduler",
+            "application/json",
         )?
         .send()
         .await

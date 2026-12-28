@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.1"
+version: "0.2"
 last-modified: 2026-12-28
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.1 |
+| **Document version** | 0.2 |
 
 ## Reference
 
@@ -84,3 +84,4 @@ Chosen by the owner (28 December 2026): one ucnb per person behind a hub, starte
 | Version | Date | Notes |
 |---------|------|-------|
 | 0.1 | 2026-12-28 | Initial draft of a proposal; nothing is built yet. |
+| 0.2 | 2026-12-28 | Phase 25 is built (v0.11). Sessions can be ECS tasks: Fargate, or a named capacity provider. The hub keeps no database: its tasks carry `startedBy` and a tag naming their person, and each task's secret is in its own run settings, so a restarted hub reads everything back from ECS; the cost is that whoever may describe tasks in the cluster can read those secrets. Stopping a hub leaves its tasks running for the next one. A request that would wait too long for a start is shown a page that retries. Behind an AWS load balancer the person is taken from its signed token, checked with aws-lc-rs (already in the build) against the load balancer's published key, its ARN and the expiry; a trusted header remains for other proxies. |

@@ -5,11 +5,12 @@
 //! Who is asking is told by the proxy in front (a load balancer or sign-in proxy that
 //! has logged the person in), in a header. The hub must be reachable from that proxy only.
 //!
-//! shortcut: sessions are processes on this machine, under the hub's own OS user, so
-//! they are kept apart from each other only as far as one user's processes are. Fine for
-//! a trusted team on one machine; a container per person (ECS) is PLAN.md phase 25.
+//! Where a session runs is a setting: a process on the hub's own machine (one trusted
+//! team, or a test), or an ECS task each (`[hub.ecs]`), which is the one to use when
+//! people must be kept apart.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,30 +29,62 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 
+/// Where a session runs.
+enum Home {
+    /// A process on this machine, with its working folder and home: nothing of the
+    /// hub's own sign-ins is in it.
+    Process {
+        child: tokio::process::Child,
+        dir: PathBuf,
+    },
+    /// An ECS task, by its ARN.
+    Task(String),
+}
+
 /// One person's ucnb, or a spare waiting for its person.
 struct Session {
-    port: u16,
-    /// The secret this ucnb wants on every call; only the hub knows it.
+    addr: SocketAddr,
+    /// The secret this ucnb wants on every call; only the hub knows it (and, for a
+    /// task, whoever may describe tasks in the cluster).
     token: String,
-    child: tokio::process::Child,
-    /// Its working folder and home: nothing of the hub's own sign-ins is in it.
-    dir: PathBuf,
+    home: Home,
     used: Instant,
     /// Held by each request on its way through, so a running query is not "idle".
     busy: Arc<()>,
+    /// A task that ECS says has stopped.
+    gone: bool,
 }
 
 impl Session {
+    fn new(addr: SocketAddr, token: String, home: Home) -> Session {
+        Session {
+            addr,
+            token,
+            home,
+            used: Instant::now(),
+            busy: Arc::new(()),
+            gone: false,
+        }
+    }
+
     fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        !self.gone
+            && match &mut self.home {
+                Home::Process { child, .. } => matches!(child.try_wait(), Ok(None)),
+                Home::Task(_) => true,
+            }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        // shortcut: on Windows the folder can outlive this while the process ends.
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // A task is stopped by asking ECS (`Hub::stop`), and is left running when the
+        // hub itself stops: the next hub finds it again.
+        if let Home::Process { child, dir } = &mut self.home {
+            let _ = child.start_kill();
+            // shortcut: on Windows the folder can outlive this while the process ends.
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -67,18 +100,22 @@ pub struct Hub {
     /// Wakes the keeper: a spare was taken.
     taken: tokio::sync::Notify,
     started: AtomicU64,
+    ecs: Option<crate::ecs::Ecs>,
+    alb: Option<crate::alb::Alb>,
     client: Client<HttpConnector, Body>,
 }
 
 impl Hub {
-    pub fn new(cfg: &Config, config_path: PathBuf) -> Result<Arc<Hub>> {
-        let user_header = cfg
-            .hub
-            .user_header
-            .clone()
-            .filter(|h| !h.is_empty())
-            .context("hub mode needs user_header under [hub]: the header in which the proxy in front names the signed-in person")?
-            .to_ascii_lowercase();
+    pub async fn new(cfg: &Config, config_path: PathBuf) -> Result<Arc<Hub>> {
+        let named = cfg.hub.user_header.clone().filter(|h| !h.is_empty());
+        let user_header = match (&cfg.hub.alb, named) {
+            (Some(_), None) => crate::alb::HEADER.to_owned(),
+            (None, Some(header)) => header.to_ascii_lowercase(),
+            (Some(_), Some(_)) => bail!("hub mode: give user_header or [hub.alb], not both"),
+            (None, None) => bail!(
+                "hub mode needs to know who is asking: [hub.alb] behind an AWS load balancer, or user_header under [hub], the header in which the proxy in front names the signed-in person"
+            ),
+        };
         // One shared sign-in would give everyone that person's access to the data.
         if let Some((name, _)) = cfg.workspaces.iter().find(|(_, w)| w.profile.is_some()) {
             bail!(
@@ -93,12 +130,89 @@ impl Hub {
             spares: Default::default(),
             taken: Default::default(),
             started: Default::default(),
+            alb: cfg.hub.alb.as_ref().map(crate::alb::Alb::new).transpose()?,
+            ecs: match &cfg.hub.ecs {
+                Some(ecs) => Some(crate::ecs::Ecs::new(ecs).await?),
+                None => None,
+            },
             client: Client::builder(hyper_util::rt::TokioExecutor::new()).build_http(),
         }))
     }
 
-    /// Start one ucnb and wait until it answers.
-    async fn start(&self) -> Result<Session> {
+    /// Start a session for `user`, or a spare, and wait until it answers.
+    async fn start(&self, user: Option<&str>) -> Result<Session> {
+        let Some(ecs) = &self.ecs else {
+            return self.start_process().await;
+        };
+        let token = crate::server::new_session_token()?;
+        let arn = ecs.run(&token, user).await?;
+        let up = async {
+            let addr = SocketAddr::new(ecs.wait(&arn).await?, ecs.port());
+            // Running is not yet listening.
+            for _ in 0..600 {
+                if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                    return Ok(addr);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            bail!(
+                "the session's task runs but does not answer on {addr}: check that its security group lets the hub in"
+            )
+        };
+        match up.await {
+            Ok(addr) => Ok(Session::new(addr, token, Home::Task(arn))),
+            Err(e) => {
+                // Not left running, and paid for, with nobody able to use it.
+                let _ = ecs.stop(&arn, "did not start").await;
+                Err(e)
+            }
+        }
+    }
+
+    /// End a session for good.
+    async fn stop(&self, session: Session, why: &str) {
+        if let (Some(ecs), Home::Task(arn)) = (&self.ecs, &session.home)
+            && !session.gone
+            && let Err(e) = ecs.stop(arn, why).await
+        {
+            tracing::warn!("cannot stop {arn}: {e:#}");
+        }
+    }
+
+    /// Find the sessions an earlier hub left running, so that a restart loses nobody's
+    /// work and no task is left running unseen.
+    async fn adopt(&self) -> Result<()> {
+        let Some(ecs) = &self.ecs else {
+            return Ok(());
+        };
+        for task in ecs.mine().await? {
+            match (task.running, task.ip, task.token) {
+                (true, Some(ip), Some(token)) => {
+                    let session =
+                        Session::new(SocketAddr::new(ip, ecs.port()), token, Home::Task(task.arn));
+                    match task.user {
+                        Some(user) => {
+                            tracing::info!(user, "session found again");
+                            self.people
+                                .lock()
+                                .await
+                                .insert(user, Arc::new(Mutex::new(Some(session))));
+                        }
+                        None => self.spares.lock().await.push(session),
+                    }
+                }
+                // Caught half started: nothing would ever use it.
+                _ => {
+                    ecs.stop(&task.arn, "left half started by an earlier hub")
+                        .await?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Start one ucnb on this machine and wait until it answers.
+    async fn start_process(&self) -> Result<Session> {
         // shortcut: the port is free now and could be taken before ucnb binds it; the
         // session then ends at once and the request fails with a plain message.
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -153,14 +267,12 @@ impl Hub {
                 });
             }
         }
-        let mut session = Session {
-            port,
+        let child = cmd.spawn().context("cannot start a session")?;
+        let mut session = Session::new(
+            ([127, 0, 0, 1], port).into(),
             token,
-            child: cmd.spawn().context("cannot start a session")?,
-            dir,
-            used: Instant::now(),
-            busy: Arc::new(()),
-        };
+            Home::Process { child, dir },
+        );
         for _ in 0..600 {
             if !session.alive() {
                 bail!("a session ended as it started: see the hub's log");
@@ -177,7 +289,16 @@ impl Hub {
     }
 
     /// Where this person's ucnb is, starting one (or handing them a spare) if need be.
-    async fn session(&self, user: &str) -> Result<(u16, String, Arc<()>)> {
+    /// `None` while it is still starting.
+    async fn session(
+        self: &Arc<Self>,
+        user: &str,
+    ) -> Result<Option<(SocketAddr, String, Arc<()>)>> {
+        if self.ecs.is_some() && !crate::ecs::tag_ok(user) {
+            bail!(
+                "the name {user:?} cannot be used: a session is labelled with it, and labels take letters, digits and + - = . _ : / @"
+            );
+        }
         let slot = {
             let mut people = self.people.lock().await;
             if !people.contains_key(user) && people.len() >= self.cfg.max_sessions {
@@ -188,27 +309,99 @@ impl Hub {
             }
             Arc::clone(people.entry(user.to_owned()).or_default())
         };
-        let mut slot = slot.lock().await;
+        let wait = Duration::from_secs(self.cfg.wait_seconds);
+        // Held elsewhere for this long, it is being started.
+        let Ok(mut place) = tokio::time::timeout(wait, Arc::clone(&slot).lock_owned()).await else {
+            return Ok(None);
+        };
         // One that died (out of memory, say) is replaced: its tables are gone with it.
-        if !slot.as_mut().is_some_and(Session::alive) {
-            let spare = self.spares.lock().await.pop();
-            self.taken.notify_one();
-            *slot = Some(match spare {
-                Some(mut spare) => match spare.alive() {
-                    true => spare,
-                    false => self.start().await?,
-                },
-                None => self.start().await?,
-            });
+        if !place.as_mut().is_some_and(Session::alive) {
+            if let Some(dead) = place.take() {
+                self.stop(dead, "ended").await;
+            }
+            let spare = {
+                let mut spares = self.spares.lock().await;
+                spares.retain_mut(Session::alive);
+                spares.pop()
+            };
+            match spare {
+                Some(spare) => {
+                    // So that a later hub knows whose it is.
+                    if let (Some(ecs), Home::Task(arn)) = (&self.ecs, &spare.home)
+                        && let Err(e) = ecs.tag(arn, user).await
+                    {
+                        self.spares.lock().await.push(spare);
+                        return Err(e);
+                    }
+                    self.taken.notify_one();
+                    *place = Some(spare);
+                }
+                None => {
+                    // Started apart from this request, which may give up waiting (a
+                    // container takes a minute or more) while the start carries on.
+                    let (hub, name) = (Arc::clone(self), user.to_owned());
+                    let starting = tokio::spawn(async move {
+                        let started = hub.start(Some(&name)).await;
+                        if let Err(e) = &started {
+                            tracing::warn!(user = name, "session did not start: {e:#}");
+                        }
+                        *place = Some(started?);
+                        anyhow::Ok(())
+                    });
+                    match tokio::time::timeout(wait, starting).await {
+                        Ok(done) => done??,
+                        Err(_) => return Ok(None),
+                    }
+                    place = slot.lock_owned().await;
+                }
+            }
             tracing::info!(user, "session started");
         }
-        let session = slot.as_mut().context("no session")?;
+        let session = place.as_mut().context("no session")?;
         session.used = Instant::now();
-        Ok((
-            session.port,
+        Ok(Some((
+            session.addr,
             session.token.clone(),
             Arc::clone(&session.busy),
-        ))
+        )))
+    }
+
+    /// A task can stop on its own (out of memory, its machine reclaimed): ask ECS which
+    /// have, so that they are replaced and not waited on.
+    async fn mark_stopped_tasks(&self) {
+        let Some(ecs) = &self.ecs else {
+            return;
+        };
+        let arn = |s: &Session| match &s.home {
+            Home::Task(arn) => Some(arn.clone()),
+            Home::Process { .. } => None,
+        };
+        let mut asked: Vec<String> = self.spares.lock().await.iter().filter_map(arn).collect();
+        for slot in self.people.lock().await.values() {
+            if let Ok(place) = slot.try_lock() {
+                asked.extend(place.as_ref().and_then(arn));
+            }
+        }
+        let up: Vec<String> = match ecs.describe(&asked).await {
+            Ok(tasks) => tasks
+                .into_iter()
+                .filter(|t| !t.stopped)
+                .map(|t| t.arn)
+                .collect(),
+            Err(e) => return tracing::warn!("cannot ask ECS about the sessions: {e:#}"),
+        };
+        // Only those asked about: one started since is not in the answer either.
+        let gone = |s: &mut Session| {
+            if arn(s).is_some_and(|a| asked.contains(&a) && !up.contains(&a)) {
+                s.gone = true;
+            }
+        };
+        self.spares.lock().await.iter_mut().for_each(gone);
+        for slot in self.people.lock().await.values() {
+            if let Ok(mut place) = slot.try_lock() {
+                place.as_mut().map(gone);
+            }
+        }
     }
 
     /// Stop what has sat idle, and keep the spares topped up. Runs for as long as the hub.
@@ -216,6 +409,8 @@ impl Hub {
         let idle = Duration::from_secs(self.cfg.idle_seconds);
         let tick = (idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(30));
         loop {
+            self.mark_stopped_tasks().await;
+            let mut stopped = Vec::new();
             let mut people = self.people.lock().await;
             people.retain(|user, slot| {
                 // Locked means starting or in use this instant: leave it.
@@ -228,13 +423,17 @@ impl Hub {
                     }
                     None => true,
                 };
-                if stop && slot.take().is_some() {
+                if stop && let Some(session) = slot.take() {
                     tracing::info!(user, "session stopped");
+                    stopped.push(session);
                 }
                 !stop
             });
             let running = people.len();
             drop(people);
+            for session in stopped {
+                self.stop(session, "idle").await;
+            }
             // Started outside the locks, so nobody waits behind a spare.
             let mut have = {
                 let mut spares = self.spares.lock().await;
@@ -242,7 +441,7 @@ impl Hub {
                 spares.len()
             };
             while have < self.cfg.spare && running + have < self.cfg.max_sessions {
-                match self.start().await {
+                match self.start(None).await {
                     Ok(spare) => self.spares.lock().await.push(spare),
                     Err(e) => {
                         tracing::warn!("cannot start a spare session: {e:#}");
@@ -284,7 +483,9 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
             return refuse(StatusCode::NOT_FOUND, "not found");
         }
         match text(&hub.user_header).map(str::trim) {
-            Some(user) if !user.is_empty() && user.len() <= 256 => user.to_owned(),
+            Some(user) if !user.is_empty() && (hub.alb.is_some() || user.len() <= 256) => {
+                user.to_owned()
+            }
             _ => {
                 return refuse(
                     StatusCode::UNAUTHORIZED,
@@ -293,19 +494,47 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
             }
         }
     };
+    // With a load balancer in front, what the header held is its token, to be checked.
+    let user = match &hub.alb {
+        Some(alb) => match alb.user(&user).await {
+            Ok(user) => user,
+            Err(e) => {
+                tracing::warn!("sign-in refused: {e:#}");
+                return refuse(StatusCode::UNAUTHORIZED, &format!("not signed in: {e:#}"));
+            }
+        },
+        None => user,
+    };
     if req.uri().path() == "/hub/status" {
         let sessions = hub.people.lock().await.len();
         let spares = hub.spares.lock().await.len();
         return axum::Json(serde_json::json!({"sessions": sessions, "spares": spares}))
             .into_response();
     }
-    let (port, token, _busy) = match hub.session(&user).await {
-        Ok(found) => found,
+    let (addr, token, _busy) = match hub.session(&user).await {
+        Ok(Some(found)) => found,
+        // The page asks again by itself; a call from the page is told to.
+        Ok(None) if req.method() == Method::GET && !req.uri().path().starts_with("/api/") => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<!doctype html><meta http-equiv=refresh content=3><title>ucnb</title><p>Your session is starting. This page will open it when it is ready.",
+            )
+                .into_response();
+        }
+        Ok(None) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "5")],
+                axum::Json(serde_json::json!({"error": "your session is starting: try again in a few seconds"})),
+            )
+                .into_response();
+        }
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
     };
     let rest = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let (Ok(uri), Ok(bearer)) = (
-        format!("http://127.0.0.1:{port}{rest}").parse(),
+        format!("http://{addr}{rest}").parse(),
         HeaderValue::from_str(&format!("Bearer {token}")),
     ) else {
         return refuse(StatusCode::BAD_REQUEST, "bad request");
@@ -318,6 +547,8 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
         Ok(res) => res.map(Body::new).into_response(),
         Err(e) => {
             tracing::warn!(user, "session did not answer: {e}");
+            // Ended, perhaps: look now, not at the next round.
+            hub.taken.notify_one();
             refuse(
                 StatusCode::BAD_GATEWAY,
                 "your session did not answer: try again",
@@ -327,7 +558,8 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
 }
 
 pub async fn serve(cfg: &Config, config_path: PathBuf) -> Result<()> {
-    let hub = Hub::new(cfg, config_path)?;
+    let hub = Hub::new(cfg, config_path).await?;
+    hub.adopt().await?;
     let listener = tokio::net::TcpListener::bind(cfg.hub.listen)
         .await
         .with_context(|| format!("cannot listen on {}", cfg.hub.listen))?;
