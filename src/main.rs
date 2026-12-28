@@ -65,6 +65,16 @@ struct Args {
     example_config: bool,
 }
 
+#[derive(Subcommand)]
+enum JobsAction {
+    /// Check every job file and list the jobs; for CI, before anything is deployed
+    Check {
+        /// The repository's top folder, which holds jobs/
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+}
+
 /// Exit codes a scheduler can tell apart; any other failure is 1.
 const EXIT_TIMEOUT: u8 = 124;
 const EXIT_OUT_OF_MEMORY: u8 = 125;
@@ -104,6 +114,11 @@ enum Command {
         /// Write the whole result to a .csv, .parquet or .json file
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Work with the job files under jobs/<domain>/<job>.yaml
+    Jobs {
+        #[command(subcommand)]
+        action: JobsAction,
     },
     /// Build the Python environment the config asks for, now, and print where it
     /// is: for a container image, so nothing is downloaded when a job runs
@@ -223,6 +238,21 @@ async fn run(args: Args) -> Result<()> {
     }
     if args.example_config {
         print!("{}", config::EXAMPLE);
+        return Ok(());
+    }
+    if let Some(Command::Jobs {
+        action: JobsAction::Check { root },
+    }) = &args.command
+    {
+        let (jobs, problems) = ucnb::jobs::load(root)?;
+        for problem in &problems {
+            eprintln!("{problem}");
+        }
+        if !problems.is_empty() {
+            bail!("{} problem(s) in the job files", problems.len());
+        }
+        println!("{}", ucnb::jobs::table(&jobs));
+        eprintln!("{} job(s), no problems", jobs.len());
         return Ok(());
     }
     tracing_subscriber::fmt()
@@ -608,7 +638,11 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
             };
             job::run_sql(&app.engine, &text, read_only, out.as_deref(), &mut stdout)
         }
-        Command::Genie { .. } | Command::Ask { .. } | Command::Lambda | Command::PythonEnv => {
+        Command::Genie { .. }
+        | Command::Ask { .. }
+        | Command::Lambda
+        | Command::PythonEnv
+        | Command::Jobs { .. } => {
             unreachable!("handled before run_job")
         }
         Command::Run {

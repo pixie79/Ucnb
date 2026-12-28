@@ -417,3 +417,46 @@ fn the_python_environment_can_be_built_ahead_of_time() {
     std::fs::write(&pinned, "six\n-e /tmp/project\n").unwrap();
     assert!(text(&build().stderr).contains("editable install"));
 }
+
+#[test]
+fn job_files_are_checked_before_anything_is_deployed() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |path: &str, text: &str| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    put("notebooks/daily.ipynb", "{}");
+    put(
+        "jobs/trading/daily-stakes.yaml",
+        "description: Stakes by sport for yesterday\nrun: notebooks/daily.ipynb\nout: /tmp/out\nschedule: \"15 6 * * *\"\ntimezone: Europe/London\nplatform: fargate\ntimeout: 3600\nmemory_mb: 8192\nimportance: critical\n",
+    );
+    let root = dir.path().to_str().unwrap();
+    let good = ucnb(&["jobs", "check", "--root", root]);
+    assert!(good.status.success(), "{}", text(&good.stderr));
+    let out = text(&good.stdout);
+    assert!(
+        out.contains("trading/daily-stakes") && out.contains("critical"),
+        "{out}"
+    );
+    assert!(text(&good.stderr).contains("1 job(s), no problems"));
+
+    // One mistake in one file: said with the file's name, and the check fails.
+    put(
+        "jobs/risk/exposure.yaml",
+        "sql: sql/exposure.sql\nschedule: \"0 * * * *\"\nplatform: lambda\ntimeout: 1200\nmemory_mb: 1024\nneeds: [trading/daily-stakes]\n",
+    );
+    let bad = ucnb(&["jobs", "check", "--root", root]);
+    assert_eq!(bad.status.code(), Some(1));
+    let said = text(&bad.stderr).replace('\\', "/");
+    assert!(
+        said.contains("jobs/risk/exposure.yaml: sql/exposure.sql does not exist"),
+        "{said}"
+    );
+    assert!(
+        said.contains("jobs/risk/exposure.yaml: timeout 1200 is more than Lambda allows"),
+        "{said}"
+    );
+    assert!(said.contains("2 problem(s) in the job files"), "{said}");
+    assert!(text(&bad.stdout).is_empty());
+}

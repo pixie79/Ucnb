@@ -9,6 +9,7 @@ pub mod engine;
 pub mod extensions;
 pub mod ipynb;
 pub mod job;
+pub mod jobs;
 pub mod python;
 pub mod server;
 pub mod sharing;

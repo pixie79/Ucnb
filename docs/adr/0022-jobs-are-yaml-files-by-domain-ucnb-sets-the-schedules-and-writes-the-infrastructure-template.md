@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.3"
+version: "0.4"
 last-modified: 2026-12-26
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.3 |
+| **Document version** | 0.4 |
 
 ## Reference
 
@@ -31,7 +31,7 @@ confluence-url:
 
 ## Summary
 
-The owner asked for a job scheduling system kept in git and deployed by CI/CD, a status view, alerts by importance, and a way to tell lineage and dependency between jobs, without Step Functions and built so that the cloud services underneath could be swapped. This record holds the decisions made on 26 December 2026. Nothing here is built yet.
+The owner asked for a job scheduling system kept in git and deployed by CI/CD, a status view, alerts by importance, and a way to tell lineage and dependency between jobs, without Step Functions and built so that the cloud services underneath could be swapped. This record holds the decisions made on 26 December 2026. Built so far: the job files and their check.
 
 ## Context
 
@@ -94,3 +94,4 @@ Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<
 | 0.1 | 2026-12-26 | Initial draft of a proposal; nothing is built yet. |
 | 0.2 | 2026-12-26 | No Step Functions and cloud-neutral by the owner's choice: run records in object storage, dependencies by waiting on them. |
 | 0.3 | 2026-12-26 | Run records are folded into a Parquet table, one file per date, rewritten hourly, by the owner's choice; the cloud's logs stay as the live alerting path. |
+| 0.4 | 2026-12-26 | Job files and `ucnb jobs check` are built (v0.8): schedules are five cron fields plus a time zone, cloud-neutral, to be translated for each scheduler; the rest is still to build. |
