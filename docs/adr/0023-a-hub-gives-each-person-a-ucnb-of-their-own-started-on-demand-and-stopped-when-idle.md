@@ -1,0 +1,86 @@
+---
+Title: A hub gives each person a ucnb of their own, started on demand and stopped when idle
+Space: ARCH
+Parent: ADRs
+Layout: article
+
+type: adr
+adr-id: "0023"
+status: Draft
+architectural-significance: HIGH
+domain: ucnb
+decision-makers: ["Mark Olliver (pixie79), author"]
+superseded-by:
+version: "0.1"
+last-modified: 2026-12-28
+confluence-url:
+---
+
+# ADR-0023: A hub gives each person a ucnb of their own, started on demand and stopped when idle
+
+| | |
+|---|---|
+| **State** | Draft |
+| **Architectural Significance** | HIGH |
+| **Domain** | ucnb |
+| **Document version** | 0.1 |
+
+## Reference
+
+[PLAN.md](../../PLAN.md) (build phases and test plan) and the [README](../../README.md).
+
+## Summary
+
+The owner wants ucnb as a service for a team, with the aim of cheaper exploration and job runs than Databricks compute. ucnb is built for one person: one engine, one set of sign-ins, one Python. Rather than rebuild it to hold many people, a small hub in front starts one ucnb per person and passes their requests to it. Phase 24 (the hub itself, sessions as processes on its machine) is built in v0.10; containers on ECS, verified sign-in from the load balancer, Databricks browser sign-in through the hub and notebooks in a bucket are the phases after.
+
+## Context
+
+ucnb listens on this computer only and is opened with a secret in the link. Everything in it is single-user by design: DuckDB runs inside the process, so one person's runaway query would take down everyone sharing it; Python cells are not sandboxed (ADR-0011), so sharing a process would let anyone run code as everyone; and data access must stay each person's own, under their own Unity Catalog permissions. Exploratory users are idle most of the time, so what costs money is a session left running.
+
+## Decision makers
+
+- Mark Olliver (pixie79), author — primary decision maker
+
+## Recommended option
+
+Chosen by the owner (28 December 2026): one ucnb per person behind a hub, started on demand, with an optional hot spare. `ucnb hub` is the same binary. It is told who is asking by the proxy in front (a load balancer or sign-in proxy that has already signed the person in) in a configured header, and must be reachable from that proxy only. It keeps a session per person, starts one on their first request (or hands them a waiting spare and starts another behind it), stops a session nobody has used for `idle_seconds`, and never runs more than `max_sessions`. Each session is given a secret only the hub knows, and the hub puts it on every request it passes on, so a session answers nobody else. Because the browser now carries the person's sign-in on every request, the hub refuses API calls that another site caused. A session starts signed out of Databricks: it gets a home folder of its own and none of the hub's `DATABRICKS_` variables, and the hub refuses to start if the config names a shared profile. Where sessions run is the one part that changes by platform: processes on the hub's machine first (enough for one trusted team on one machine, and for tests), then a container per person on ECS, Fargate first for its stronger isolation and no machines to keep, with an EC2 scaling group as a later setting for cheaper idle users and faster starts.
+
+## Options considered + consequences
+
+### Option 1: A hub in front of one ucnb per person
+
+**Description:** Recommended option
+
+**Consequences:**
+- Pros: ucnb itself barely changes; each person keeps their own engine, memory limit, Python and sign-ins, so one person cannot break or read another's session; idle people cost nothing once stopped; the hot spare hides the start time.
+- Cons: a stopped session loses its tables and local files, so notebooks must live elsewhere (the Databricks workspace today, a bucket later); one container per active person costs more than a shared process would; the hub is one more thing to run.
+
+### Option 2: One ucnb process shared by everyone
+
+**Description:** Not chosen
+
+**Consequences:**
+- Pros: cheapest per idle person; one thing to run.
+- Cons: a rebuild: sign-in and sessions inside ucnb, an engine and sign-ins per person, limits per person inside one process, local file reads confined, and Python cells switched off or put in containers anyway.
+
+### Option 3: An existing hub (JupyterHub, a Kubernetes operator)
+
+**Description:** Not chosen
+
+**Consequences:**
+- Pros: mature spawners and sign-in.
+- Cons: a second product to deploy and learn for what is a few hundred lines here; ucnb would stop being one binary.
+
+### Option 4: Host ucnb as a Databricks App
+
+**Description:** Not chosen
+
+**Consequences:**
+- Pros: sign-in and the person's token are provided.
+- Cons: one shared container, so every problem of the shared process; small sizes; and the point is to spend less on Databricks compute. Not checked in detail.
+
+## Document version history
+
+| Version | Date | Notes |
+|---------|------|-------|
+| 0.1 | 2026-12-28 | Initial draft of a proposal; nothing is built yet. |

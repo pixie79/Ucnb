@@ -135,6 +135,9 @@ enum Command {
     /// Build the Python environment the config asks for, now, and print where it
     /// is: for a container image, so nothing is downloaded when a job runs
     PythonEnv,
+    /// One address for a team: a ucnb for each signed-in person, started when they
+    /// arrive and stopped when idle. Needs --config with a [hub] section
+    Hub,
     /// Serve AWS Lambda invocations: each event's `args` is one job's command line
     Lambda,
     /// Run a notebook's SQL cells in order
@@ -199,7 +202,7 @@ async fn jobs(action: &JobsAction) -> Result<()> {
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     // A job is one command that ends; the Lambda loop serves many and has no end.
-    let job = !matches!(args.command, None | Some(Command::Lambda));
+    let job = !matches!(args.command, None | Some(Command::Lambda | Command::Hub));
     let report = Arc::new(Report {
         job: args.job.clone().filter(|_| job),
         started: std::time::Instant::now(),
@@ -305,6 +308,12 @@ async fn run(args: Args) -> Result<()> {
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(Command::Hub) = args.command {
+        let path = args
+            .config
+            .context("ucnb hub needs --config: every session is started with the same file")?;
+        return ucnb::hub::serve(&cfg, std::path::absolute(path)?).await;
+    }
     if let Some(Command::PythonEnv) = args.command {
         let python = ucnb::python::prepare(
             &ucnb::python::env_root(),
@@ -401,7 +410,12 @@ async fn run(args: Args) -> Result<()> {
         Some(l) => l.local_addr()?.port(),
         None => 0,
     };
-    let session = server::new_session_token()?;
+    // A hub gives each session the secret it will call it with.
+    let session = match std::env::var("UCNB_SESSION_TOKEN") {
+        Ok(given) if given.len() >= 32 => given,
+        Ok(_) => bail!("UCNB_SESSION_TOKEN must be at least 32 characters"),
+        Err(_) => server::new_session_token()?,
+    };
     let app = App::new(cfg, session.clone(), port)?;
     if let Some(limit) = &args.memory_limit {
         app.engine.limit_memory(limit)?;
@@ -686,6 +700,7 @@ fn run_job(app: &App, command: Command, read_only: bool) -> Result<()> {
         Command::Genie { .. }
         | Command::Ask { .. }
         | Command::Lambda
+        | Command::Hub
         | Command::PythonEnv
         | Command::Jobs { .. } => {
             unreachable!("handled before run_job")

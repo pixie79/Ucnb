@@ -146,6 +146,17 @@ prefix = "prod_"
 # as SQL through ucnb. There is no Spark: it is translated by SQLFrame.
 # spark = true
 
+# `ucnb hub`: one address for a team. Each person gets a ucnb of their own,
+# started on their first visit and stopped when idle. It must sit behind a
+# proxy that signs people in and names them in a header, and be reachable
+# from that proxy only: the hub believes the header.
+# [hub]
+# listen = "127.0.0.1:8640"
+# user_header = "x-forwarded-email"
+# idle_seconds = 1800
+# spare = 1
+# max_sessions = 20
+
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
 # space_id = "<genie-space-id>"
@@ -176,6 +187,34 @@ pub struct Config {
     /// Python cells.
     #[serde(default)]
     pub python: Python,
+    /// `ucnb hub`: one address for many people.
+    #[serde(default)]
+    pub hub: Hub,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Hub {
+    pub listen: std::net::SocketAddr,
+    /// The header in which the proxy in front names the signed-in person.
+    pub user_header: Option<String>,
+    /// A session nobody has used for this long is stopped.
+    pub idle_seconds: u64,
+    /// Sessions kept started and unclaimed, so the next person does not wait.
+    pub spare: usize,
+    pub max_sessions: usize,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self {
+            listen: ([127, 0, 0, 1], 8640).into(),
+            user_header: None,
+            idle_seconds: 1800,
+            spare: 0,
+            max_sessions: 20,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

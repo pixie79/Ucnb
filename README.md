@@ -444,6 +444,53 @@ What to know:
 The run history, the status page and alerts are the next steps (PLAN.md
 phases 19 to 23, less 22).
 
+## Hub: ucnb for a team
+
+`ucnb hub` gives a team one address. Each person who arrives gets a ucnb
+of their own (their own engine, memory, Python and Databricks sign-in),
+started on their first visit and stopped when they have been idle.
+
+```toml
+[hub]
+listen = "127.0.0.1:8640"
+user_header = "x-forwarded-email"
+idle_seconds = 1800
+spare = 1
+max_sessions = 20
+```
+
+```zsh
+ucnb hub --config /etc/ucnb/config.toml
+```
+
+| Setting | Meaning |
+|---|---|
+| `user_header` | The header in which the proxy in front names the signed-in person. Required. |
+| `idle_seconds` | A session nobody has used for this long is stopped. A running query counts as use. Default 1800. |
+| `spare` | Sessions kept started and unclaimed, so the next person does not wait. Default 0. |
+| `max_sessions` | The most sessions at once, spares included. One more person is told to try later. Default 20. |
+
+**The hub does not sign anyone in.** It believes the header. Put it
+behind a proxy that signs people in and sets that header itself (a load
+balancer with single sign-on, or oauth2-proxy), and make sure the hub
+can be reached from that proxy only. Anyone who can reach the hub
+directly can name themselves as anyone.
+
+What to know:
+
+- Every session is started with the hub's config file, so sources,
+  limits and the allowlist are the same for everyone.
+- A session starts signed out of Databricks: people paste a token in the
+  sign-in panel for now. The hub will not start if the config names a
+  `profile`, since that would give everyone one person's access.
+- A stopped session loses its tables and its files. Save notebooks to
+  the Databricks workspace from the notebook.
+- `GET /hub/status` returns how many sessions and spares are running.
+- Sessions are processes on the hub's machine, under the hub's own
+  user. That keeps people's work apart but is not a security boundary:
+  with Python cells on, treat everyone on a hub as trusting each other.
+  A container per person is the next step (PLAN.md phase 25).
+
 ## Genie cells
 
 Ask a Genie space a question. Genie answers once on Databricks (one

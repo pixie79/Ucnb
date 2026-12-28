@@ -7,6 +7,7 @@ pub mod config;
 pub mod dbx;
 pub mod engine;
 pub mod extensions;
+pub mod hub;
 pub mod ipynb;
 pub mod job;
 pub mod jobs;
