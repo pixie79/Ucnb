@@ -151,7 +151,8 @@ fn run_executes_python_cells_only_with_the_flag_and_the_config() {
     // Its output is not read: a Python that outlived the job would hold those pipes open
     // and hang this test where it should fail it.
     let stopped = Command::new(env!("CARGO_BIN_EXE_ucnb"))
-        .args(["--local", "--config", on, "--timeout", "8", "run"])
+        // Long enough for Python to start first, even on a slow Windows machine.
+        .args(["--local", "--config", on, "--timeout", "20", "run"])
         .args([busy.to_str().unwrap(), "--python"])
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .stdout(std::process::Stdio::null())
