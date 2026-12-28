@@ -576,13 +576,27 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
     match app.hub.get() {
         Some(Some(hub)) => {
-            // Refused before it takes a number, which would supersede the one finishing.
-            if app.finishing.load(Ordering::Relaxed) {
-                return Err(
-                    anyhow!("a sign-in is just being finished: try again in a moment").into(),
-                );
-            }
-            let mine = app.asked.fetch_add(1, Ordering::Relaxed) + 1;
+            // Its place in the order is taken, and whatever was waiting retired, in one
+            // step and before any waiting of its own.
+            let mine = {
+                let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+                // Refused before it takes a number, which would supersede the one
+                // whose code is being exchanged this moment.
+                if app.finishing.load(Ordering::Relaxed) {
+                    return Err(
+                        anyhow!("a sign-in is just being finished: try again in a moment").into(),
+                    );
+                }
+                // Told at once, not left waiting for a browser that can no longer come
+                // back. If it was for this workspace, this one says "pending" again below.
+                if let Some((other, ..)) = waiting.take()
+                    && let Ok((_, was)) = app.workspace(Some(&other))
+                {
+                    was.set_error(Some("another sign-in was started in its place".to_owned()));
+                    was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                }
+                app.asked.fetch_add(1, Ordering::Relaxed) + 1
+            };
             let login = ws
                 .auth
                 .browser_start(Some(&format!("{hub}/api/auth/callback")))
@@ -591,29 +605,12 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
             let state = login.state().to_owned();
             {
                 let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
-                if app.finishing.load(Ordering::Relaxed) {
-                    return Err(
-                        anyhow!("a sign-in is just being finished: try again in a moment").into(),
-                    );
-                }
                 // Asking the workspace where to sign in took a moment: if a token was
-                // pasted or another sign-in started meanwhile, that one stands.
+                // pasted or another sign-in asked for meanwhile, that one stands.
                 if app.asked.load(Ordering::Relaxed) != mine {
                     return Err(anyhow!("another sign-in was started in its place").into());
                 }
-                // A newer attempt takes the place of one that was left unfinished.
-                let displaced =
-                    waiting.replace((name.to_owned(), login, std::time::Instant::now(), mine));
-                // Both said while the lock is held, so that what the page is told is in
-                // the order things happened. The displaced one is told at once, not left
-                // waiting for a browser that can no longer come back.
-                if let Some((other, ..)) = displaced
-                    && other != name
-                    && let Ok((_, was)) = app.workspace(Some(&other))
-                {
-                    was.set_error(Some("another sign-in was started in its place".to_owned()));
-                    was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
-                }
+                *waiting = Some((name.to_owned(), login, std::time::Instant::now(), mine));
                 ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
             }
             // Never finished (the tab was closed, say): given up on, as the listener on
