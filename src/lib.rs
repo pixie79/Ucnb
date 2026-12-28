@@ -1,10 +1,12 @@
 //! ucnb: a single-binary notebook over Databricks Unity Catalog, on DuckDB.
 
 pub mod ai;
+pub mod alb;
 pub mod archive;
 pub mod auth;
 pub mod config;
 pub mod dbx;
+pub mod ecs;
 pub mod engine;
 pub mod extensions;
 pub mod hub;

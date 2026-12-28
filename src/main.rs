@@ -29,6 +29,11 @@ struct Args {
     /// Port to listen on (overrides the config)
     #[arg(long)]
     port: Option<u16>,
+    /// Listen on this address instead of this computer only (0.0.0.0 for all). For a
+    /// session a hub starts in a container: it needs UCNB_SESSION_TOKEN, and a network
+    /// that lets only the hub in
+    #[arg(long, env = "UCNB_LISTEN", value_name = "IP")]
+    listen: Option<std::net::IpAddr>,
     /// Use only these workspaces from the config (repeat, or separate with
     /// commas). --profile and --token need exactly one.
     #[arg(long, env = "UCNB_WORKSPACE", global = true, value_delimiter = ',')]
@@ -385,14 +390,25 @@ async fn run(args: Args) -> Result<()> {
     }
     let job = args.command.is_some();
 
-    // Loopback only: this server runs SQL with the user's credentials.
+    // A hub gives each session the secret it will call it with.
+    let given = std::env::var("UCNB_SESSION_TOKEN").ok();
+    if given.as_ref().is_some_and(|t| t.len() < 32) {
+        bail!("UCNB_SESSION_TOKEN must be at least 32 characters");
+    }
+    if args.listen.is_some() && given.is_none() {
+        // The link with the secret in it is printed, and in a container that is a log.
+        bail!("--listen needs UCNB_SESSION_TOKEN: the secret every call must carry");
+    }
+    // Loopback only, unless a hub asks otherwise: this server runs SQL with the
+    // user's credentials.
     let listener = match job {
         true => None,
         false => {
             let port = args.port.unwrap_or(cfg.server.port);
-            let l = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            let at = SocketAddr::new(args.listen.unwrap_or(Ipv4Addr::LOCALHOST.into()), port);
+            let l = tokio::net::TcpListener::bind(at)
                 .await
-                .with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+                .with_context(|| format!("cannot listen on {at}"))?;
             Some(l)
         }
     };
@@ -410,13 +426,17 @@ async fn run(args: Args) -> Result<()> {
         Some(l) => l.local_addr()?.port(),
         None => 0,
     };
-    // A hub gives each session the secret it will call it with.
-    let session = match std::env::var("UCNB_SESSION_TOKEN") {
-        Ok(given) if given.len() >= 32 => given,
-        Ok(_) => bail!("UCNB_SESSION_TOKEN must be at least 32 characters"),
-        Err(_) => server::new_session_token()?,
+    let from_hub = given.is_some();
+    let session = match given {
+        Some(given) => given,
+        None => server::new_session_token()?,
     };
     let app = App::new(cfg, session.clone(), port)?;
+    if args.listen.is_some() {
+        // Reached by its address in the network, not as 127.0.0.1.
+        app.any_host
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(limit) = &args.memory_limit {
         app.engine.limit_memory(limit)?;
     }
@@ -582,7 +602,11 @@ async fn run(args: Args) -> Result<()> {
     };
     app.spawn_refresher();
 
-    println!("ucnb is running. Open:\n\n  http://127.0.0.1:{port}/#token={session}\n");
+    match from_hub {
+        // The hub holds the secret; printed here it would sit in a log.
+        true => println!("ucnb session is listening on port {port}"),
+        false => println!("ucnb is running. Open:\n\n  http://127.0.0.1:{port}/#token={session}\n"),
+    }
     axum::serve(listener, server::router(app))
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.ok();

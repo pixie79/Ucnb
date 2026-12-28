@@ -156,6 +156,22 @@ prefix = "prod_"
 # idle_seconds = 1800
 # spare = 1
 # max_sessions = 20
+# Behind an AWS Application Load Balancer that signs people in, in place of
+# user_header: the load balancer's signed token is checked, so nothing has to
+# be taken on trust.
+# [hub.alb]
+# arn = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/ucnb/0123456789abcdef"
+# region = "eu-west-1"
+# claim = "email"
+# A container per person on ECS instead of a process on the hub's machine.
+# Fargate unless capacity_provider names another (an EC2 scaling group).
+# [hub.ecs]
+# region = "eu-west-1"
+# cluster = "ucnb"
+# task_definition = "ucnb-session"
+# container = "ucnb"
+# subnets = ["subnet-0abc"]
+# security_groups = ["sg-0abc"]
 
 # Genie spaces people can ask from a notebook cell.
 # [genie.sales]
@@ -203,6 +219,60 @@ pub struct Hub {
     /// Sessions kept started and unclaimed, so the next person does not wait.
     pub spare: usize,
     pub max_sessions: usize,
+    /// How long a request waits for a session to start before the person is shown
+    /// "starting" instead. Keep it under the proxy's own time limit.
+    pub wait_seconds: u64,
+    /// Take the person from an AWS load balancer's signed token instead of a header.
+    pub alb: Option<HubAlb>,
+    /// Run each session as an ECS task. Without it, sessions are processes on the
+    /// hub's own machine.
+    pub ecs: Option<HubEcs>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubEcs {
+    pub region: String,
+    pub cluster: String,
+    pub task_definition: String,
+    /// The container's name in the task definition.
+    pub container: String,
+    pub subnets: Vec<String>,
+    #[serde(default)]
+    pub security_groups: Vec<String>,
+    #[serde(default)]
+    pub public_ip: bool,
+    /// The port a session listens on.
+    #[serde(default = "session_port")]
+    pub port: u16,
+    /// Run on this capacity provider (an EC2 scaling group, say) instead of Fargate.
+    #[serde(default)]
+    pub capacity_provider: Option<String>,
+    /// Another address for the ECS API: a stand-in, for tests.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAlb {
+    /// The load balancer that signs people in: only its word is taken.
+    pub arn: String,
+    pub region: String,
+    /// Which of the person's details names them.
+    #[serde(default = "email")]
+    pub claim: String,
+    /// Another address for the load balancer's public keys: a stand-in, for tests.
+    #[serde(default)]
+    pub keys_url: Option<String>,
+}
+
+fn email() -> String {
+    "email".to_owned()
+}
+
+fn session_port() -> u16 {
+    8642
 }
 
 impl Default for Hub {
@@ -213,6 +283,9 @@ impl Default for Hub {
             idle_seconds: 1800,
             spare: 0,
             max_sessions: 20,
+            wait_seconds: 20,
+            alb: None,
+            ecs: None,
         }
     }
 }

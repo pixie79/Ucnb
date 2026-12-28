@@ -79,6 +79,9 @@ pub struct App {
     pub session: String,
     /// Port actually bound, for the Host check.
     pub port: u16,
+    /// Set for a session a hub reaches over the network: the Host check is for a
+    /// browser on this computer, and the session token is still asked of every call.
+    pub any_host: std::sync::atomic::AtomicBool,
     /// For downloads from cloud storage: carries no Databricks credentials.
     http: reqwest::Client,
     py: Py,
@@ -167,6 +170,7 @@ impl App {
             workspaces,
             session,
             port,
+            any_host: AtomicBool::new(false),
             http: reqwest::Client::new(),
             py: Py::default(),
         }))
@@ -348,7 +352,7 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
     let loopback = ["127.0.0.1", "localhost", "[::1]"]
         .iter()
         .any(|h| host == Some(format!("{h}:{}", app.port).as_str()));
-    if !loopback {
+    if !loopback && !app.any_host.load(Ordering::Relaxed) {
         // A page on another site resolving its name to 127.0.0.1 lands here.
         return ApiError(StatusCode::FORBIDDEN, "unexpected Host header".into()).into_response();
     }

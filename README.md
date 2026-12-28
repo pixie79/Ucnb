@@ -465,31 +465,95 @@ ucnb hub --config /etc/ucnb/config.toml
 
 | Setting | Meaning |
 |---|---|
-| `user_header` | The header in which the proxy in front names the signed-in person. Required. |
+| `user_header` | The header in which the proxy in front names the signed-in person. Needed unless `[hub.alb]` is set (see below). |
 | `idle_seconds` | A session nobody has used for this long is stopped. A running query counts as use. Default 1800. |
 | `spare` | Sessions kept started and unclaimed, so the next person does not wait. Default 0. |
 | `max_sessions` | The most sessions at once, spares included. One more person is told to try later. Default 20. |
+| `wait_seconds` | How long a request waits for a session to start before the person is shown "starting" (the page then opens by itself). Keep it under the proxy's own time limit. Default 20. |
 
-**The hub does not sign anyone in.** It believes the header. Put it
-behind a proxy that signs people in and sets that header itself (a load
-balancer with single sign-on, or oauth2-proxy), and make sure the hub
-can be reached from that proxy only. Anyone who can reach the hub
-directly can name themselves as anyone.
+### Who is asking
 
-What to know:
+The hub does not sign anyone in; the proxy in front does. There are two
+ways for the hub to learn who that was.
 
-- Every session is started with the hub's config file, so sources,
-  limits and the allowlist are the same for everyone.
+**An AWS Application Load Balancer** that signs people in (OIDC or
+Cognito) passes a signed token with each request. The hub checks the
+signature against the load balancer's public key, that the token is from
+*your* load balancer and that it has not expired, so a request that did
+not come through it names nobody:
+
+```toml
+[hub.alb]
+arn = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/ucnb/0123456789abcdef"
+region = "eu-west-1"
+claim = "email"
+```
+
+**Any other sign-in proxy** (oauth2-proxy, say) names the person in a
+header, set with `user_header`. The hub believes that header, so it must
+be reachable from that proxy only: anyone who can reach the hub directly
+can name themselves as anyone.
+
+Give one or the other, not both.
+
+### Where sessions run
+
+Without more settings, sessions are processes on the hub's machine,
+under the hub's own user. That keeps people's work apart but is not a
+security boundary: with Python cells on, treat everyone on such a hub as
+trusting each other. It suits one team on one machine, and tests.
+
+With `[hub.ecs]` each session is an ECS task: a container of its own.
+
+```toml
+[hub.ecs]
+region = "eu-west-1"
+cluster = "ucnb"
+task_definition = "ucnb-session"
+container = "ucnb"
+subnets = ["subnet-0abc", "subnet-0def"]
+security_groups = ["sg-0abc"]
+```
+
+| Setting | Meaning |
+|---|---|
+| `task_definition`, `container` | The session's task definition (the ucnb image, with `UCNB_CONFIG` set to the config inside it) and the container's name in it. Its size is each person's memory and CPU. |
+| `subnets`, `security_groups` | Where tasks run. The security group must let the hub in on the session port, and nobody else. `public_ip = true` if the subnets have no NAT. |
+| `port` | The port a session listens on. Default 8642. |
+| `capacity_provider` | Run on this capacity provider (an EC2 scaling group) instead of Fargate: several idle people share a machine, and a warm machine starts a session in seconds. The task definition must use `awsvpc` networking. |
+
+- The hub keeps no database. Its tasks are marked as started by
+  `ucnb-hub` and tagged `ucnb-user` with their person, so a restarted
+  hub finds everyone's session again and nobody loses their work. Run
+  one hub per cluster.
+- A new Fargate task takes a minute or so to start. `spare = 1` hides
+  that from the next person; without a spare they see "Your session is
+  starting" until it is ready.
+- A task that stops on its own (out of memory, its machine reclaimed) is
+  noticed within half a minute and replaced on the person's next
+  request.
+- The hub's role needs `ecs:RunTask`, `DescribeTasks`, `ListTasks`,
+  `StopTask` and `TagResource` on the cluster's tasks, and
+  `iam:PassRole` for the task's roles.
+- The hub talks to a session over plain HTTP inside the network, with a
+  secret per session. That secret is also readable by anyone allowed to
+  describe tasks in the cluster, so keep that permission, and the
+  network path to the tasks, to the hub.
+- Stopping the hub leaves its tasks running for the next hub. If you
+  remove a hub for good, stop the tasks started by `ucnb-hub` yourself.
+
+What to know, wherever sessions run:
+
+- Every session is started with the same config, so sources, limits and
+  the allowlist are the same for everyone.
 - A session starts signed out of Databricks: people paste a token in the
   sign-in panel for now. The hub will not start if the config names a
-  `profile`, since that would give everyone one person's access.
+  `profile`, since that would give everyone one person's access. On ECS,
+  keep Databricks credentials out of the task definition for the same
+  reason.
 - A stopped session loses its tables and its files. Save notebooks to
   the Databricks workspace from the notebook.
 - `GET /hub/status` returns how many sessions and spares are running.
-- Sessions are processes on the hub's machine, under the hub's own
-  user. That keeps people's work apart but is not a security boundary:
-  with Python cells on, treat everyone on a hub as trusting each other.
-  A container per person is the next step (PLAN.md phase 25).
 
 ## Genie cells
 
