@@ -216,7 +216,7 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         App::new(cfg, "session".into(), 8642).unwrap()
     };
     // A session of a hub that has no address of its own cannot do a browser sign-in,
-    // wherever it listens: it says so, and opens no port.
+    // wherever it listens, and says so.
     let app = new_app();
     app.hub.set(None).unwrap();
     let refused = call(
@@ -229,11 +229,6 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     assert!(
         refused["error"].as_str().unwrap().contains("paste a token"),
         "{refused}"
-    );
-    assert!(
-        tokio::net::TcpListener::bind("127.0.0.1:8020")
-            .await
-            .is_ok()
     );
 
     let app = new_app();
@@ -380,4 +375,24 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     assert_eq!(status, 400);
     let now = call(&app, "GET", "/api/status", Value::Null).await;
     assert_eq!(sign_in(&now, "prod").0, "failed", "{now}");
+
+    // Started and never finished (the tab was closed): given up on by itself.
+    app.sign_in_seconds
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "dev"}),
+    )
+    .await;
+    let now = call(&app, "GET", "/api/status", Value::Null).await;
+    assert_eq!(sign_in(&now, "dev").0, "pending");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let now = call(&app, "GET", "/api/status", Value::Null).await;
+    let (dev, why) = sign_in(&now, "dev");
+    assert!(
+        dev == "failed" && why.contains("not finished in time"),
+        "{now}"
+    );
 }

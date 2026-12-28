@@ -88,6 +88,8 @@ pub struct App {
     /// A sign-in has come back and its code is being exchanged: nothing may start
     /// until it is done, or the older one could finish over the newer.
     finishing: AtomicBool,
+    /// How long a browser sign-in may take, in seconds.
+    pub sign_in_seconds: std::sync::atomic::AtomicU64,
     /// The browser sign-in that is waiting to come back through the hub, and when it
     /// was started.
     returning: Mutex<
@@ -188,10 +190,15 @@ impl App {
             any_host: AtomicBool::new(false),
             hub: Default::default(),
             finishing: AtomicBool::new(false),
+            sign_in_seconds: std::sync::atomic::AtomicU64::new(300),
             returning: Default::default(),
             http: reqwest::Client::new(),
             py: Py::default(),
         }))
+    }
+
+    fn sign_in_time(&self) -> Duration {
+        Duration::from_secs(self.sign_in_seconds.load(Ordering::Relaxed))
     }
 
     /// Fetch one source's credential from its store and hand it to DuckDB.
@@ -513,9 +520,6 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     Ok(status(State(app)).await)
 }
 
-/// How long a browser sign-in may take.
-const SIGN_IN_TIME: Duration = Duration::from_secs(300);
-
 /// Record how a browser sign-in ended, and attach the catalogs if it worked.
 async fn signed_in(app: &Arc<App>, name: &str, outcome: Result<()>) {
     let Ok((_, ws)) = app.workspace(Some(name)) else {
@@ -549,7 +553,8 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
                 .browser_start(Some(&format!("{hub}/api/auth/callback")))
                 .await?;
             let url = login.authorize_url().to_owned();
-            let displaced = {
+            let state = login.state().to_owned();
+            {
                 let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
                 if app.finishing.load(Ordering::Relaxed) {
                     return Err(
@@ -557,17 +562,39 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
                     );
                 }
                 // A newer attempt takes the place of one that was left unfinished.
-                waiting.replace((name.to_owned(), login, std::time::Instant::now()))
-            };
-            // Told at once, not left waiting for a browser that can no longer come back.
-            if let Some((other, ..)) = displaced
-                && other != name
-                && let Ok((_, was)) = app.workspace(Some(&other))
-            {
-                was.set_error(Some("another sign-in was started in its place".to_owned()));
-                was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                let displaced =
+                    waiting.replace((name.to_owned(), login, std::time::Instant::now()));
+                // Both said while the lock is held, so that what the page is told is in
+                // the order things happened. The displaced one is told at once, not left
+                // waiting for a browser that can no longer come back.
+                if let Some((other, ..)) = displaced
+                    && other != name
+                    && let Ok((_, was)) = app.workspace(Some(&other))
+                {
+                    was.set_error(Some("another sign-in was started in its place".to_owned()));
+                    was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                }
+                ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
             }
-            ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
+            // Never finished (the tab was closed, say): given up on, as the listener on
+            // this computer would. Only this attempt: a later one has another state.
+            let (app2, name2) = (Arc::clone(&app), name.to_owned());
+            tokio::spawn(async move {
+                tokio::time::sleep(app2.sign_in_time()).await;
+                let Ok(mut waiting) = app2.returning.lock() else {
+                    return;
+                };
+                if waiting
+                    .as_ref()
+                    .is_some_and(|(_, login, _)| login.state() == state)
+                {
+                    *waiting = None;
+                    if let Ok((_, ws)) = app2.workspace(Some(&name2)) {
+                        ws.set_error(Some("the sign-in was not finished in time".to_owned()));
+                        ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                    }
+                }
+            });
             return Ok(Json(json!({"url": url})));
         }
         // The browser is on another computer: it cannot come back to this one's port.
@@ -595,9 +622,10 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
         };
         let outcome = async {
             // The SDK serves the redirect and checks `state`.
-            let code = tokio::time::timeout(SIGN_IN_TIME, login.wait_for_redirect(&listener))
-                .await
-                .map_err(|_| anyhow!("the sign-in was not finished in time"))??;
+            let code =
+                tokio::time::timeout(app2.sign_in_time(), login.wait_for_redirect(&listener))
+                    .await
+                    .map_err(|_| anyhow!("the sign-in was not finished in time"))??;
             drop(listener);
             ws.auth.browser_finish(login, &code).await
         }
@@ -651,7 +679,7 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
     }
     let _finishing = Finishing(&app.finishing);
     let outcome = match q.get("code") {
-        _ if started.elapsed() > SIGN_IN_TIME => {
+        _ if started.elapsed() > app.sign_in_time() => {
             Err(anyhow!("the sign-in was not finished in time"))
         }
         Some(code) => match app.workspace(Some(&name)) {
