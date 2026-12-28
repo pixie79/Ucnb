@@ -98,13 +98,7 @@ pub struct App {
     pub sign_in_seconds: std::sync::atomic::AtomicU64,
     /// The browser sign-in that is waiting to come back through the hub, and when it
     /// was started.
-    returning: Mutex<
-        Option<(
-            String,
-            community_databricks_core::auth::BrowserLogin,
-            std::time::Instant,
-        )>,
-    >,
+    returning: Mutex<Option<Waiting>>,
     /// For downloads from cloud storage: carries no Databricks credentials.
     http: reqwest::Client,
     py: Py,
@@ -524,17 +518,18 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
     }
+    // From here every earlier sign-in is superseded: one coming back from the browser
+    // finds a later number than its own and does not take effect.
     app.asked.fetch_add(1, Ordering::Relaxed);
-    let signing = app.signing.lock().await;
     {
+        // Before any waiting: a browser sign-in still out with its browser is given up.
         let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        // A browser sign-in still waiting for its browser is given up: this takes its
-        // place. One that is just finishing has the lock above, and this waited for it.
         if waiting.as_ref().is_some_and(|(other, ..)| other == name) {
             *waiting = None;
             ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
         }
     }
+    let signing = app.signing.lock().await;
     app.connect(name, token).await?;
     drop(signing);
     Ok(status(State(app)).await)
@@ -561,6 +556,15 @@ async fn signed_in(app: &Arc<App>, name: &str, outcome: Result<()>) {
     }
 }
 
+/// A browser sign-in that is out with the person's browser: its workspace, the SDK's
+/// half of it, when it was started, and its number among the sign-ins asked for.
+type Waiting = (
+    String,
+    community_databricks_core::auth::BrowserLogin,
+    std::time::Instant,
+    u64,
+);
+
 /// Start a browser sign-in. The answer is the address to open; the
 /// browser comes back to a one-off listener on the redirect port, or,
 /// behind a hub, to the hub's own address (`auth_callback`).
@@ -568,6 +572,12 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
     match app.hub.get() {
         Some(Some(hub)) => {
+            // Refused before it takes a number, which would supersede the one finishing.
+            if app.finishing.load(Ordering::Relaxed) {
+                return Err(
+                    anyhow!("a sign-in is just being finished: try again in a moment").into(),
+                );
+            }
             let mine = app.asked.fetch_add(1, Ordering::Relaxed) + 1;
             let login = ws
                 .auth
@@ -589,7 +599,7 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
                 }
                 // A newer attempt takes the place of one that was left unfinished.
                 let displaced =
-                    waiting.replace((name.to_owned(), login, std::time::Instant::now()));
+                    waiting.replace((name.to_owned(), login, std::time::Instant::now(), mine));
                 // Both said while the lock is held, so that what the page is told is in
                 // the order things happened. The displaced one is told at once, not left
                 // waiting for a browser that can no longer come back.
@@ -612,7 +622,7 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
                 };
                 if waiting
                     .as_ref()
-                    .is_some_and(|(_, login, _)| login.state() == state)
+                    .is_some_and(|(_, login, ..)| login.state() == state)
                 {
                     *waiting = None;
                     if let Ok((_, ws)) = app2.workspace(Some(&name2)) {
@@ -682,7 +692,7 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
         // Left waiting if wrong: a guess must not end someone's sign-in.
         let matches = waiting
             .as_ref()
-            .is_some_and(|(_, login, _)| same(login.state().as_bytes(), state));
+            .is_some_and(|(_, login, ..)| same(login.state().as_bytes(), state));
         if matches {
             app.finishing.store(true, Ordering::Relaxed);
             waiting.take()
@@ -690,7 +700,7 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
             None
         }
     };
-    let Some((name, login, started)) = ours else {
+    let Some((name, login, started, mine)) = ours else {
         return page(
             StatusCode::BAD_REQUEST,
             "This is not the sign-in that is being waited for.",
@@ -706,6 +716,10 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
     let _finishing = Finishing(&app.finishing);
     let _signing = app.signing.lock().await;
     let outcome = match q.get("code") {
+        // A token was pasted, or another sign-in asked for, since this one set out.
+        _ if app.asked.load(Ordering::Relaxed) != mine => {
+            Err(anyhow!("another sign-in was started in its place"))
+        }
         _ if started.elapsed() > app.sign_in_time() => {
             Err(anyhow!("the sign-in was not finished in time"))
         }

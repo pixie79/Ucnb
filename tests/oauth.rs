@@ -189,6 +189,8 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let forms = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = held.clone();
     let (seen, base) = (forms.clone(), host.clone());
     let mock = Router::new()
         .route(
@@ -203,8 +205,8 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
             "/oidc/v1/token",
             post(move |Form(f): Form<HashMap<String, String>>| async move {
                 seen.lock().unwrap().push(f);
-                // Slow enough for something else to be tried meanwhile.
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                // Held until the test has tried something else meanwhile.
+                gate.acquire().await.unwrap().forget();
                 Json(json!({"access_token": "access", "refresh_token": "refresh", "expires_in": 3600}))
             }),
         );
@@ -316,7 +318,9 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         format!("code=the-code&state={}", q["state"]),
         "Bearer session",
     ));
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    while forms.lock().unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let early = call(
         &app,
         "POST",
@@ -331,6 +335,7 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
             .contains("just being finished"),
         "{early}"
     );
+    held.add_permits(1);
     let (status, page) = returning.await.unwrap();
     assert_eq!(
         (status, page.as_str()),
@@ -377,6 +382,32 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     assert_eq!(status, 400);
     let now = call(&app, "GET", "/api/status", Value::Null).await;
     assert_eq!(sign_in(&now, "prod").0, "failed", "{now}");
+
+    // A token pasted after a browser sign-in set out supersedes it: when the browser
+    // comes back, its code is not even exchanged.
+    let out = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
+    )
+    .await;
+    let url = reqwest::Url::parse(out["url"].as_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    call(
+        &app,
+        "POST",
+        "/api/auth/connect",
+        json!({"workspace": "dev", "token": "pasted"}),
+    )
+    .await;
+    let exchanged = forms.lock().unwrap().len();
+    let (status, _) = back(format!("code=late&state={}", q["state"]), "Bearer session").await;
+    assert_eq!(status, 400);
+    assert_eq!(forms.lock().unwrap().len(), exchanged);
+    let now = call(&app, "GET", "/api/status", Value::Null).await;
+    let (prod, why) = sign_in(&now, "prod");
+    assert!(prod == "failed" && why.contains("in its place"), "{now}");
 
     // Two asked for almost at once: the earlier, still finding out where to sign in,
     // gives way to the later.
