@@ -116,10 +116,12 @@ impl Hub {
                 "hub mode needs to know who is asking: [hub.alb] behind an AWS load balancer, or user_header under [hub], the header in which the proxy in front names the signed-in person"
             ),
         };
+        // Read as an address, not as text: "http://localhost.example.com" is not local.
         if let Some(url) = &cfg.hub.public_url
-            && !(url.starts_with("https://")
-                || url.starts_with("http://127.0.0.1")
-                || url.starts_with("http://localhost"))
+            && !reqwest::Url::parse(url).is_ok_and(|u| {
+                let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+                u.scheme() == "https" || (u.scheme() == "http" && local)
+            })
         {
             bail!("hub mode: public_url must be an https address: sign-in codes come back to it");
         }

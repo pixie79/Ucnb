@@ -82,9 +82,12 @@ pub struct App {
     /// Set for a session a hub reaches over the network: the Host check is for a
     /// browser on this computer, and the session token is still asked of every call.
     pub any_host: std::sync::atomic::AtomicBool,
-    /// Set for a session behind a hub with a public address: where a browser sign-in
-    /// comes back to, in place of a listener on this computer.
-    pub hub_url: std::sync::OnceLock<String>,
+    /// Set for a session a hub started, to the hub's public address if it has one:
+    /// where a browser sign-in comes back to, in place of a listener on this computer.
+    pub hub: std::sync::OnceLock<Option<String>>,
+    /// A sign-in has come back and its code is being exchanged: nothing may start
+    /// until it is done, or the older one could finish over the newer.
+    finishing: AtomicBool,
     /// The browser sign-in that is waiting to come back through the hub, and when it
     /// was started.
     returning: Mutex<
@@ -183,7 +186,8 @@ impl App {
             session,
             port,
             any_host: AtomicBool::new(false),
-            hub_url: Default::default(),
+            hub: Default::default(),
+            finishing: AtomicBool::new(false),
             returning: Default::default(),
             http: reqwest::Client::new(),
             py: Py::default(),
@@ -538,24 +542,42 @@ async fn signed_in(app: &Arc<App>, name: &str, outcome: Result<()>) {
 /// behind a hub, to the hub's own address (`auth_callback`).
 async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
-    if let Some(hub) = app.hub_url.get() {
-        let login = ws
-            .auth
-            .browser_start(Some(&format!("{hub}/api/auth/callback")))
-            .await?;
-        let url = login.authorize_url().to_owned();
-        ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
-        // A newer attempt takes the place of one that was left unfinished.
-        *app.returning.lock().map_err(|_| anyhow!("lock poisoned"))? =
-            Some((name.to_owned(), login, std::time::Instant::now()));
-        return Ok(Json(json!({"url": url})));
-    }
-    if app.any_host.load(Ordering::Relaxed) {
+    match app.hub.get() {
+        Some(Some(hub)) => {
+            let login = ws
+                .auth
+                .browser_start(Some(&format!("{hub}/api/auth/callback")))
+                .await?;
+            let url = login.authorize_url().to_owned();
+            let displaced = {
+                let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+                if app.finishing.load(Ordering::Relaxed) {
+                    return Err(
+                        anyhow!("a sign-in is just being finished: try again in a moment").into(),
+                    );
+                }
+                // A newer attempt takes the place of one that was left unfinished.
+                waiting.replace((name.to_owned(), login, std::time::Instant::now()))
+            };
+            // Told at once, not left waiting for a browser that can no longer come back.
+            if let Some((other, ..)) = displaced
+                && other != name
+                && let Ok((_, was)) = app.workspace(Some(&other))
+            {
+                was.set_error(Some("another sign-in was started in its place".to_owned()));
+                was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+            }
+            ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
+            return Ok(Json(json!({"url": url})));
+        }
         // The browser is on another computer: it cannot come back to this one's port.
-        return Err(anyhow!(
-            "browser sign-in is not set up on this hub (it needs public_url under [hub] and an OAuth app that allows it): paste a token instead"
-        )
-        .into());
+        Some(None) => {
+            return Err(anyhow!(
+                "browser sign-in is not set up on this hub (it needs public_url under [hub] and an OAuth app that allows it): paste a token instead"
+            )
+            .into());
+        }
+        None => {}
     }
     let login = ws.auth.browser_start(None).await?;
     // Loopback only, and only while a sign-in is in progress.
@@ -607,7 +629,12 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
         let matches = waiting
             .as_ref()
             .is_some_and(|(_, login, _)| same(login.state().as_bytes(), state));
-        if matches { waiting.take() } else { None }
+        if matches {
+            app.finishing.store(true, Ordering::Relaxed);
+            waiting.take()
+        } else {
+            None
+        }
     };
     let Some((name, login, started)) = ours else {
         return page(
@@ -615,6 +642,14 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
             "This is not the sign-in that is being waited for.",
         );
     };
+    // Lowered however this ends, even if the browser gives up waiting.
+    struct Finishing<'a>(&'a AtomicBool);
+    impl Drop for Finishing<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    let _finishing = Finishing(&app.finishing);
     let outcome = match q.get("code") {
         _ if started.elapsed() > SIGN_IN_TIME => {
             Err(anyhow!("the sign-in was not finished in time"))

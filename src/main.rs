@@ -432,9 +432,10 @@ async fn run(args: Args) -> Result<()> {
         None => server::new_session_token()?,
     };
     let app = App::new(cfg, session.clone(), port)?;
-    // Started by a hub that has an address of its own: browser sign-ins return there.
-    if from_hub && let Some(url) = &app.cfg.hub.public_url {
-        let _ = app.hub_url.set(url.trim_end_matches('/').to_owned());
+    // Started by a hub: browser sign-ins return to the hub's address, if it has one.
+    if from_hub {
+        let url = app.cfg.hub.public_url.as_ref();
+        let _ = app.hub.set(url.map(|u| u.trim_end_matches('/').to_owned()));
     }
     if args.listen.is_some() {
         // Reached by its address in the network, not as 127.0.0.1.

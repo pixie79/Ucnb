@@ -290,6 +290,18 @@ fn a_hub_refuses_to_start_without_knowing_who_is_who() {
     // One shared Databricks sign-in would give everyone the same access.
     let shared = "[hub]\nuser_header = \"x-user\"\n[workspaces.main]\nhost = \"https://x.cloud.databricks.com\"\ncatalogs = [\"a\"]\nprofile = \"DEFAULT\"";
     assert!(run(shared).contains("remove profile"));
+    // Sign-in codes come back to public_url: plain http only on this computer itself.
+    for bad in [
+        "http://ucnb.example.com",
+        "http://localhost.example.com",
+        "http://127.0.0.1@evil.example",
+        "ucnb.example.com",
+    ] {
+        let said = run(&format!(
+            "[hub]\nuser_header = \"x-user\"\npublic_url = \"{bad}\""
+        ));
+        assert!(said.contains("must be an https address"), "{bad}: {said}");
+    }
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ucnb"))
         .arg("hub")
         .output()
@@ -617,6 +629,13 @@ mod ecs {
 
         // Left alone, both are stopped in ECS, and one spare is kept.
         hub.settles(0, 1).await;
+        // The hub forgets a session first and asks ECS to stop it straight after.
+        for _ in 0..50 {
+            if cloud.lock().unwrap().running() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let cloud = cloud.lock().unwrap();
         assert_eq!(cloud.running(), 1);
         assert!(cloud.of("alice").is_empty() && cloud.of("bob").is_empty());

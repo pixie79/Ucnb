@@ -201,19 +201,24 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
             "/oidc/v1/token",
             post(move |Form(f): Form<HashMap<String, String>>| async move {
                 seen.lock().unwrap().push(f);
+                // Slow enough for something else to be tried meanwhile.
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 Json(json!({"access_token": "access", "refresh_token": "refresh", "expires_in": 3600}))
             }),
         );
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
-    let cfg = Config::parse(&format!(
-        "[workspaces.prod]\nhost = '{host}'\ncatalogs = ['sales']\noauth_client_id = 'ucnb-app'\n"
-    ))
-    .unwrap();
-    let app = App::new(cfg, "session".into(), 8642).unwrap();
-    // A hub session without the hub's address cannot do a browser sign-in at all.
-    app.any_host
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let new_app = || {
+        let cfg = Config::parse(&format!(
+            "[workspaces.prod]\nhost = '{host}'\ncatalogs = ['sales']\noauth_client_id = 'ucnb-app'\n[workspaces.dev]\nhost = '{host}'\ncatalogs = ['dev']\noauth_client_id = 'ucnb-app'\n"
+        ))
+        .unwrap();
+        App::new(cfg, "session".into(), 8642).unwrap()
+    };
+    // A session of a hub that has no address of its own cannot do a browser sign-in,
+    // wherever it listens: it says so, and opens no port.
+    let app = new_app();
+    app.hub.set(None).unwrap();
     let refused = call(
         &app,
         "POST",
@@ -225,8 +230,26 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         refused["error"].as_str().unwrap().contains("paste a token"),
         "{refused}"
     );
+    assert!(
+        tokio::net::TcpListener::bind("127.0.0.1:8020")
+            .await
+            .is_ok()
+    );
 
-    app.hub_url.set("https://ucnb.example.com".into()).unwrap();
+    let app = new_app();
+    app.any_host
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    app.hub
+        .set(Some("https://ucnb.example.com".into()))
+        .unwrap();
+    // Starting another workspace's sign-in ends the one that was waiting, and says so.
+    call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "dev"}),
+    )
+    .await;
     let started = call(
         &app,
         "POST",
@@ -240,6 +263,23 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         (q["client_id"].as_str(), q["redirect_uri"].as_str()),
         ("ucnb-app", "https://ucnb.example.com/api/auth/callback")
     );
+
+    let sign_in = |status: &Value, name: &str| {
+        let ws = status["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == name)
+            .unwrap();
+        (
+            ws["sign_in"].as_str().unwrap().to_owned(),
+            ws["auth_error"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    let now = call(&app, "GET", "/api/status", Value::Null).await;
+    assert_eq!(sign_in(&now, "prod").0, "pending");
+    let (dev, why) = sign_in(&now, "dev");
+    assert!(dev == "failed" && why.contains("another sign-in"), "{now}");
 
     let back = |query: String, token: &'static str| {
         let app = Arc::clone(&app);
@@ -273,12 +313,28 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     );
     assert_eq!(app.workspaces["prod"].auth.kind(), None);
 
-    // The guess did not end the real sign-in.
-    let (status, page) = back(
+    // The guess did not end the real sign-in. While its code is being exchanged,
+    // another sign-in cannot start and then be finished over by this one.
+    let returning = tokio::spawn(back(
         format!("code=the-code&state={}", q["state"]),
         "Bearer session",
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let early = call(
+        &app,
+        "POST",
+        "/api/auth/browser",
+        json!({"workspace": "prod"}),
     )
     .await;
+    assert!(
+        early["error"]
+            .as_str()
+            .unwrap()
+            .contains("just being finished"),
+        "{early}"
+    );
+    let (status, page) = returning.await.unwrap();
     assert_eq!(
         (status, page.as_str()),
         (200, "Signed in. You can close this tab.")
@@ -323,5 +379,5 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
     .await;
     assert_eq!(status, 400);
     let now = call(&app, "GET", "/api/status", Value::Null).await;
-    assert_eq!(now["workspaces"][0]["sign_in"], "failed", "{now}");
+    assert_eq!(sign_in(&now, "prod").0, "failed", "{now}");
 }
