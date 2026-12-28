@@ -511,10 +511,23 @@ struct ConnectBody {
 }
 
 async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
-    let (name, _) = app.workspace(b.workspace.as_deref())?;
+    let (name, ws) = app.workspace(b.workspace.as_deref())?;
     let token = b.token.map(|t| t.trim().to_owned());
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
+    }
+    {
+        let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        // A browser sign-in that is just finishing would put its own credentials
+        // over these a moment later.
+        if app.finishing.load(Ordering::Relaxed) {
+            return Err(anyhow!("a sign-in is just being finished: try again in a moment").into());
+        }
+        // And one still waiting for its browser is given up: this takes its place.
+        if waiting.as_ref().is_some_and(|(other, ..)| other == name) {
+            *waiting = None;
+            ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+        }
     }
     app.connect(name, token).await?;
     Ok(status(State(app)).await)
