@@ -318,9 +318,16 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
         format!("code=the-code&state={}", q["state"]),
         "Bearer session",
     ));
-    while forms.lock().unwrap().is_empty() {
+    for _ in 0..500 {
+        if !forms.lock().unwrap().is_empty() {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        !forms.lock().unwrap().is_empty(),
+        "the code was never exchanged"
+    );
     let early = call(
         &app,
         "POST",

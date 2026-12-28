@@ -513,7 +513,7 @@ struct ConnectBody {
 }
 
 async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
-    let (name, ws) = app.workspace(b.workspace.as_deref())?;
+    let (name, _) = app.workspace(b.workspace.as_deref())?;
     let token = b.token.map(|t| t.trim().to_owned());
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
@@ -522,11 +522,14 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     // finds a later number than its own and does not take effect.
     app.asked.fetch_add(1, Ordering::Relaxed);
     {
-        // Before any waiting: a browser sign-in still out with its browser is given up.
+        // Before any waiting: a browser sign-in still out with its browser is given up,
+        // whichever workspace it was for (it could no longer take effect), and said so.
         let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        if waiting.as_ref().is_some_and(|(other, ..)| other == name) {
-            *waiting = None;
-            ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+        if let Some((other, ..)) = waiting.take()
+            && let Ok((_, was)) = app.workspace(Some(&other))
+        {
+            was.set_error(Some("another sign-in was started in its place".to_owned()));
+            was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
         }
     }
     let signing = app.signing.lock().await;
