@@ -329,20 +329,6 @@ async fn behind_a_hub_the_browser_comes_back_through_the_hub() {
             .contains("just being finished"),
         "{early}"
     );
-    let pasted = call(
-        &app,
-        "POST",
-        "/api/auth/connect",
-        json!({"workspace": "prod", "token": "pasted"}),
-    )
-    .await;
-    assert!(
-        pasted["error"]
-            .as_str()
-            .unwrap()
-            .contains("just being finished"),
-        "{pasted}"
-    );
     let (status, page) = returning.await.unwrap();
     assert_eq!(
         (status, page.as_str()),

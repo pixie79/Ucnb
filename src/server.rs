@@ -88,6 +88,9 @@ pub struct App {
     /// A sign-in has come back and its code is being exchanged: nothing may start
     /// until it is done, or the older one could finish over the newer.
     finishing: AtomicBool,
+    /// Held while a workspace's credentials are being put in place, by a pasted token or
+    /// a returned browser sign-in, so that they land whole and in the order asked for.
+    signing: tokio::sync::Mutex<()>,
     /// How long a browser sign-in may take, in seconds.
     pub sign_in_seconds: std::sync::atomic::AtomicU64,
     /// The browser sign-in that is waiting to come back through the hub, and when it
@@ -191,6 +194,7 @@ impl App {
             hub: Default::default(),
             finishing: AtomicBool::new(false),
             sign_in_seconds: std::sync::atomic::AtomicU64::new(300),
+            signing: Default::default(),
             returning: Default::default(),
             http: reqwest::Client::new(),
             py: Py::default(),
@@ -516,20 +520,18 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
     }
+    let signing = app.signing.lock().await;
     {
         let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
-        // A browser sign-in that is just finishing would put its own credentials
-        // over these a moment later.
-        if app.finishing.load(Ordering::Relaxed) {
-            return Err(anyhow!("a sign-in is just being finished: try again in a moment").into());
-        }
-        // And one still waiting for its browser is given up: this takes its place.
+        // A browser sign-in still waiting for its browser is given up: this takes its
+        // place. One that is just finishing has the lock above, and this waited for it.
         if waiting.as_ref().is_some_and(|(other, ..)| other == name) {
             *waiting = None;
             ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
         }
     }
     app.connect(name, token).await?;
+    drop(signing);
     Ok(status(State(app)).await)
 }
 
@@ -691,6 +693,7 @@ async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>)
         }
     }
     let _finishing = Finishing(&app.finishing);
+    let _signing = app.signing.lock().await;
     let outcome = match q.get("code") {
         _ if started.elapsed() > app.sign_in_time() => {
             Err(anyhow!("the sign-in was not finished in time"))
