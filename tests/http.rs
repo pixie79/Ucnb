@@ -951,22 +951,27 @@ async fn ask_goes_to_an_openai_style_server_or_bedrock_with_no_workspace() {
 /// at many slightly different moments must each end it, asked for once.
 #[test]
 fn a_cancel_is_never_lost() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let engine = Arc::new(ucnb::engine::Engine::open(100).unwrap());
     for i in 0..200u64 {
-        let running = Arc::clone(&engine);
+        let (running, flag) = (Arc::clone(&engine), Arc::new(AtomicBool::new(false)));
+        let stop = Arc::clone(&flag);
         let query = std::thread::spawn(move || {
+            let sql = "SELECT count(*) FROM range(100000000000) a, range(1000) b";
             running
-                .run(
-                    "SELECT count(*) FROM range(100000000000) a, range(1000) b",
-                    true,
-                    Some("q"),
-                )
+                .run_stoppable(sql, true, Some("q"), stop)
                 .map(drop)
                 .map_err(|e| e.to_string())
         });
         std::thread::sleep(std::time::Duration::from_micros(i * 7 % 900));
+        // Every other time as Python's shutdown does it: the flag it shares with its
+        // queries is set first, and only then is each one cancelled.
+        let shared_first = i % 2 == 1;
+        if shared_first {
+            flag.store(true, Ordering::Relaxed);
+        }
         let started = std::time::Instant::now();
-        while !engine.cancel("q") {
+        while !engine.cancel("q") && !(shared_first && query.is_finished()) {
             // A query that ended by itself, or never came to be listed, fails the test
             // here and does not hang it.
             assert!(
