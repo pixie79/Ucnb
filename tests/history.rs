@@ -418,6 +418,7 @@ async fn records_and_folds_work_in_a_bucket() {
     // The day's file, the fold's own record waiting for the next fold, and the two
     // that were not ucnb's.
     let shared = bucket;
+    let early = "prod/history/runs/2020-01-01/";
     {
         let mut bucket = shared.lock().unwrap();
         let odd: Vec<String> = bucket
@@ -444,7 +445,6 @@ async fn records_and_folds_work_in_a_bucket() {
 
         // A fold that passes its time limit while reading stops there: while its own
         // record is being written it publishes no day file and removes no record.
-        let early = "prod/history/runs/2020-01-01/";
         for n in 0..3 {
             let record = format!(r#"{{"run":"old/job@{n}","job":"old/job"}}"#);
             bucket.insert(format!("{early}{n}.json"), record.into_bytes());
