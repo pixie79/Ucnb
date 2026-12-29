@@ -13,11 +13,146 @@ use reqwest::{Method, StatusCode};
 
 use crate::config::HubNotebooks;
 
-pub struct Store {
-    cfg: HubNotebooks,
+/// A bucket, over the S3 API. Keys must hold only letters, digits, `.`, `-`, `_` and
+/// `/`: characters every signer and every store writes the same way.
+pub struct Bucket {
+    bucket: String,
+    region: String,
+    endpoint: Option<String>,
     http: reqwest::Client,
     /// Asked on every call: a role's keys are replaced every few hours.
     keys: SharedCredentialsProvider,
+}
+
+impl Bucket {
+    pub async fn new(bucket: &str, region: &str, endpoint: Option<&str>) -> Result<Bucket> {
+        let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        Ok(Bucket {
+            bucket: bucket.to_owned(),
+            region: region.to_owned(),
+            endpoint: endpoint.map(str::to_owned),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()?,
+            keys: aws
+                .credentials_provider()
+                .context("no AWS credentials were found")?,
+        })
+    }
+
+    /// One call. Not found is an answer, not an error; anything else refused is.
+    async fn call(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let mut url: reqwest::Url = match &self.endpoint {
+            Some(endpoint) => {
+                format!("{}/{}/{key}", endpoint.trim_end_matches('/'), self.bucket).parse()?
+            }
+            None => format!(
+                "https://{}.s3.{}.amazonaws.com/{key}",
+                self.bucket, self.region
+            )
+            .parse()?,
+        };
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let keys = self
+            .keys
+            .provide_credentials()
+            .await
+            .map_err(|e| anyhow!("no AWS credentials were found: {e}"))?;
+        let kind = "application/octet-stream";
+        let req = self
+            .http
+            .request(method.clone(), url.clone())
+            .header("content-type", kind)
+            .body(body.clone());
+        let res = crate::ai::sign(
+            req,
+            method.as_str(),
+            &url,
+            &body,
+            &keys,
+            &self.region,
+            "s3",
+            kind,
+        )?
+        .send()
+        .await
+        .with_context(|| format!("cannot reach the bucket {:?}", self.bucket))?;
+        let status = res.status();
+        let bytes = res.bytes().await?.to_vec();
+        if !status.is_success() && status != StatusCode::NOT_FOUND {
+            let text = String::from_utf8_lossy(&bytes);
+            let code = between(&text, "Code")
+                .first()
+                .copied()
+                .unwrap_or("no reason given");
+            bail!("the bucket {:?} refused ({status}): {code}", self.bucket);
+        }
+        Ok((status, bytes))
+    }
+
+    fn missing(&self) -> anyhow::Error {
+        anyhow!("there is no bucket {:?}", self.bucket)
+    }
+
+    /// Every key that starts with `prefix`.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let mut query = vec![("list-type", "2"), ("prefix", prefix)];
+            if let Some(token) = &next {
+                query.push(("continuation-token", token));
+            }
+            let (status, xml) = self.call(Method::GET, "", &query, Vec::new()).await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(self.missing());
+            }
+            let xml = String::from_utf8_lossy(&xml);
+            found.extend(between(&xml, "Key").into_iter().map(str::to_owned));
+            next = between(&xml, "NextContinuationToken")
+                .first()
+                .map(|t| t.replace("&amp;", "&"));
+            if next.is_none() {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// An object's bytes, or `None` if there is none of that key.
+    pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let (status, bytes) = self.call(Method::GET, key, &[], Vec::new()).await?;
+        Ok((status != StatusCode::NOT_FOUND).then_some(bytes))
+    }
+
+    pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        let (status, _) = self.call(Method::PUT, key, &[], bytes).await?;
+        match status == StatusCode::NOT_FOUND {
+            true => Err(self.missing()),
+            false => Ok(()),
+        }
+    }
+
+    /// Gone already is as good as removed.
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        self.call(Method::DELETE, key, &[], Vec::new())
+            .await
+            .map(drop)
+    }
+}
+
+/// A hub's notebooks: a folder in a bucket for each person.
+pub struct Store {
+    bucket: Bucket,
+    prefix: String,
 }
 
 /// A name as one piece of an object's key, using only characters that every signer and
@@ -59,124 +194,44 @@ fn between<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
 
 impl Store {
     pub async fn new(cfg: &HubNotebooks) -> Result<Store> {
-        let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         Ok(Store {
-            cfg: cfg.clone(),
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(60))
-                .build()?,
-            keys: aws
-                .credentials_provider()
-                .context("no AWS credentials were found")?,
+            bucket: Bucket::new(&cfg.bucket, &cfg.region, cfg.endpoint.as_deref()).await?,
+            prefix: cfg.prefix.trim_matches('/').to_owned(),
         })
     }
 
     /// One person's folder, ending in `/`.
     fn folder(&self, user: &str) -> String {
-        let prefix = self.cfg.prefix.trim_matches('/');
-        match prefix.is_empty() {
+        match self.prefix.is_empty() {
             true => format!("{}/", escape(user)),
-            false => format!("{prefix}/{}/", escape(user)),
+            false => format!("{}/{}/", self.prefix, escape(user)),
         }
-    }
-
-    async fn call(
-        &self,
-        method: Method,
-        key: &str,
-        query: &[(&str, &str)],
-        body: Vec<u8>,
-    ) -> Result<(StatusCode, String)> {
-        let cfg = &self.cfg;
-        let mut url: reqwest::Url = match &cfg.endpoint {
-            Some(endpoint) => {
-                format!("{}/{}/{key}", endpoint.trim_end_matches('/'), cfg.bucket).parse()?
-            }
-            None => format!(
-                "https://{}.s3.{}.amazonaws.com/{key}",
-                cfg.bucket, cfg.region
-            )
-            .parse()?,
-        };
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        let keys = self
-            .keys
-            .provide_credentials()
-            .await
-            .map_err(|e| anyhow!("no AWS credentials were found: {e}"))?;
-        let kind = "application/json";
-        let req = self
-            .http
-            .request(method.clone(), url.clone())
-            .header("content-type", kind)
-            .body(body.clone());
-        let res = crate::ai::sign(
-            req,
-            method.as_str(),
-            &url,
-            &body,
-            &keys,
-            &cfg.region,
-            "s3",
-            kind,
-        )?
-        .send()
-        .await
-        .context("cannot reach the notebook store")?;
-        let status = res.status();
-        let text = res.text().await?;
-        if !status.is_success() && status != StatusCode::NOT_FOUND {
-            let code = between(&text, "Code")
-                .first()
-                .copied()
-                .unwrap_or("no reason given");
-            bail!("the notebook store refused ({status}): {code}");
-        }
-        Ok((status, text))
     }
 
     /// The names of this person's notebooks.
     pub async fn list(&self, user: &str) -> Result<Vec<String>> {
         let folder = self.folder(user);
-        let mut names = Vec::new();
-        let mut next: Option<String> = None;
-        loop {
-            let mut query = vec![("list-type", "2"), ("prefix", folder.as_str())];
-            if let Some(token) = &next {
-                query.push(("continuation-token", token));
-            }
-            let (status, xml) = self.call(Method::GET, "", &query, Vec::new()).await?;
-            if status == StatusCode::NOT_FOUND {
-                bail!("the notebook store has no bucket {:?}", self.cfg.bucket);
-            }
-            names.extend(
-                between(&xml, "Key")
-                    .into_iter()
-                    .filter_map(|key| unescape(key.strip_prefix(&folder)?))
-                    .filter(|name| crate::ipynb::safe_name(name).is_ok()),
-            );
-            next = between(&xml, "NextContinuationToken")
-                .first()
-                .map(|t| t.replace("&amp;", "&"));
-            if next.is_none() {
-                names.sort();
-                return Ok(names);
-            }
-        }
+        let mut names: Vec<String> = self
+            .bucket
+            .list(&folder)
+            .await?
+            .iter()
+            .filter_map(|key| unescape(key.strip_prefix(&folder)?))
+            .filter(|name| crate::ipynb::safe_name(name).is_ok())
+            .collect();
+        names.sort();
+        Ok(names)
     }
 
-    /// One notebook's bytes, or `None` if this person has none of that name.
+    /// One notebook's text, or `None` if this person has none of that name.
     pub async fn get(&self, user: &str, name: &str) -> Result<Option<String>> {
         let key = format!(
             "{}{}",
             self.folder(user),
             escape(crate::ipynb::safe_name(name)?)
         );
-        let (status, text) = self.call(Method::GET, &key, &[], Vec::new()).await?;
-        Ok((status != StatusCode::NOT_FOUND).then_some(text))
+        let found = self.bucket.get(&key).await?;
+        Ok(found.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub async fn put(&self, user: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
@@ -185,11 +240,7 @@ impl Store {
             self.folder(user),
             escape(crate::ipynb::safe_name(name)?)
         );
-        let (status, _) = self.call(Method::PUT, &key, &[], bytes).await?;
-        if status == StatusCode::NOT_FOUND {
-            bail!("the notebook store has no bucket {:?}", self.cfg.bucket);
-        }
-        Ok(())
+        self.bucket.put(&key, bytes).await
     }
 }
 

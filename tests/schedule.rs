@@ -317,4 +317,23 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
         !ok && err.contains("the schedule group \"missing\" does not exist"),
         "{err}"
     );
+
+    // Asked to, the platform also gets the hourly schedule that folds the run history.
+    write(
+        "infra/platform.yaml",
+        &format!("{}fold_history: lambda\n", platform("ucnb-jobs")),
+    );
+    let (ok, out, err) = run("apply").await;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("create  fold-history  cron(7 * * * ? *) UTC"),
+        "{out}"
+    );
+    let store = store.lock().unwrap();
+    let event: Value =
+        serde_json::from_str(store["fold-history"]["Target"]["Input"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        event,
+        json!({"job": "fold-history", "args": ["--job", "fold-history", "--timeout", "600", "jobs", "fold"]})
+    );
 }

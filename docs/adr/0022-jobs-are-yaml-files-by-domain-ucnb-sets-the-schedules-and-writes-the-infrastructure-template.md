@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.5"
+version: "0.6"
 last-modified: 2026-12-26
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.5 |
+| **Document version** | 0.6 |
 
 ## Reference
 
@@ -96,3 +96,4 @@ Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<
 | 0.3 | 2026-12-26 | Run records are folded into a Parquet table, one file per date, rewritten hourly, by the owner's choice; the cloud's logs stay as the live alerting path. |
 | 0.4 | 2026-12-26 | Job files and `ucnb jobs check` are built (v0.8): schedules are five cron fields plus a time zone, cloud-neutral, to be translated for each scheduler; the rest is still to build. |
 | 0.5 | 2026-12-26 | Schedules are built (v0.9): `ucnb jobs plan` and `apply` call EventBridge Scheduler's API, signed by ucnb itself with no AWS SDK crate for it. One schedule per job in a schedule group that holds nothing else, so that a schedule with no job file is removed; the group `default` is refused. The platform's settings are `infra/platform.yaml`, owned apart from the job files. An update replaces a schedule whole; only the settings ucnb sets are compared, so the service's own defaults do not show as changes. Time zones are checked against the time zone database's names, kept in the binary. |
+| 0.6 | 2026-12-26 | Run history is built (v0.14). A named run writes its record when it ends, from the same place that prints the status line, so a run ended by its time limit records too; the write has its own thread and a short time limit and can only warn. Records go under `runs/<date>/` and `ucnb jobs fold` rewrites `days/<date>.parquet` from the day's file plus the waiting records, one row per run id, writing the file before removing the records so that a failure repeats work and never loses it. Kept in a folder or over the S3 API (which other stores also speak) and written by ucnb itself, not through DuckDB, because the time-limit thread cannot use an engine that is busy. Lineage is not in the record yet. |

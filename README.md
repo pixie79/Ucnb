@@ -396,6 +396,7 @@ fargate:
 | `job_root` | The folder in the image that holds this repository, so `sql/prices.sql` runs as `/work/sql/prices.sql`. Build the job image from the ucnb image plus the repository. |
 | `lambda` | The one function that runs every Lambda job, with its memory and timeout: the ceiling for those jobs. Leave out if there is none. |
 | `fargate` | Cluster, task definition, the container's name in it, subnets and security groups. `public_ip: true` if the subnets have no NAT. Leave out if there is none. |
+| `fold_history` | `lambda` or `fargate`: keep an hourly schedule that runs `ucnb jobs fold` there (see Run history). Leave out for none. |
 
 ```zsh
 ucnb jobs plan
@@ -441,8 +442,57 @@ What to know:
 - `apply` stops at the first change AWS refuses; run it again once the
   cause is fixed, and it carries on from what is left.
 
-The run history, the status page and alerts are the next steps (PLAN.md
-phases 19 to 23, less 22).
+### Run history
+
+Give ucnb somewhere to keep it, and every run that has a name (`--job`,
+which `ucnb jobs apply` sets for each scheduled job) leaves a record of
+how it ended:
+
+```toml
+[history]
+url = "s3://ucnb-history/prod"
+region = "eu-west-1"
+```
+
+`url` is a bucket and folder, or a plain folder on disk. A record is a
+small JSON file, `runs/<date>/<job>__<time>-<id>.json`, with the job,
+when it started and ended, its status (`ok`, `error`, `timeout`,
+`out_of_memory`), the reason, its peak memory and where it ran. It is
+written when the run ends, including when the time limit ends it.
+
+A run the platform kills outright (Lambda's own timeout, a container
+out of memory) writes nothing. Its missing record is the sign: the
+schedule says it should have run, and there is no run.
+
+Every hour, `ucnb jobs fold` gathers the day's records into one Parquet
+file, `days/<date>.parquet`, and removes them:
+
+```zsh
+ucnb jobs fold
+```
+
+That makes the history a table any engine can read, however many runs
+there have been:
+
+```sql
+SELECT job, status, count(*) AS runs, max(seconds) AS slowest
+FROM read_parquet('s3://ucnb-history/prod/days/*.parquet')
+WHERE started >= now() - INTERVAL 7 DAY
+GROUP BY ALL ORDER BY job, status;
+```
+
+- To have the fold scheduled with the jobs, add `fold_history: lambda`
+  (or `fargate`) to `infra/platform.yaml`: `ucnb jobs apply` then keeps
+  an hourly schedule called `fold-history`.
+- Folding is safe to repeat. A run is never counted twice, and a record
+  written while a fold is under way is taken by the next one.
+- A job's role needs `s3:PutObject` under `runs/`. The fold's needs
+  `s3:ListBucket`, and `s3:GetObject`, `s3:PutObject` and
+  `s3:DeleteObject` under the folder.
+- A record that cannot be written is a warning on the run, never a
+  failure of it.
+- Not in the record yet: the tables a run read and wrote. That, the
+  status page and alerts are the next steps (PLAN.md phases 19 to 23).
 
 ## Hub: ucnb for a team
 

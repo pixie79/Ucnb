@@ -142,7 +142,12 @@ async fn invoke(
     let job = matches!(
         parsed.command,
         Some(
-            Command::Sql { .. } | Command::Run { .. } | Command::Ask { .. } | Command::Genie { .. }
+            Command::Sql { .. }
+                | Command::Run { .. }
+                | Command::Ask { .. }
+                | Command::Genie { .. }
+                // Housekeeping the platform schedules like any job.
+                | Command::Jobs { action: crate::JobsAction::Fold }
         )
     );
     if !job || parsed.example_config {

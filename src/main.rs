@@ -90,6 +90,9 @@ enum JobsAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Gather the run records into one Parquet file per day (run this hourly). Needs
+    /// [history] in the config
+    Fold,
 }
 
 /// Exit codes a scheduler can tell apart; any other failure is 1.
@@ -159,10 +162,22 @@ enum Command {
 }
 
 /// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
-async fn jobs(action: &JobsAction) -> Result<()> {
+async fn jobs(action: &JobsAction, config: Option<&std::path::Path>) -> Result<()> {
     use ucnb::schedule::{Infra, Scheduler};
     let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
-        action;
+        action
+    else {
+        let cfg = Config::load(config)?;
+        let history = cfg
+            .history
+            .context("ucnb jobs fold needs [history] in the config: where the run records are")?;
+        // So that this run, too, leaves its record.
+        let _ = HISTORY.set(history.clone());
+        let place = ucnb::history::Place::open(&history).await?;
+        let (runs, days) = ucnb::history::fold(&place).await?;
+        eprintln!("{runs} run(s) folded into {days} day file(s)");
+        return Ok(());
+    };
     let (jobs, mut problems) = ucnb::jobs::load(root)?;
     // The platform's settings are checked with the jobs whenever they are there, so a
     // job that does not fit is caught in review and not on deployment.
@@ -211,6 +226,7 @@ async fn main() -> std::process::ExitCode {
     let report = Arc::new(Report {
         job: args.job.clone().filter(|_| job),
         started: std::time::Instant::now(),
+        began: std::time::SystemTime::now(),
         said: std::sync::atomic::AtomicBool::new(false),
     });
     if let Some(seconds) = args.timeout.filter(|_| job) {
@@ -250,11 +266,17 @@ async fn main() -> std::process::ExitCode {
     code.into()
 }
 
+/// Where run records go, once the config has been read. Set apart from `Report`, which
+/// exists before there is a config: the time limit must hold while the config loads.
+static HISTORY: std::sync::OnceLock<config::History> = std::sync::OnceLock::new();
+
 /// How a job ended, said once: by the job itself or by its time limit, whichever is first.
 struct Report {
-    /// The name given with --job; without one there is no status line.
+    /// The name given with --job; without one there is no status line and no record.
     job: Option<String>,
     started: std::time::Instant,
+    /// The same moment by the calendar, for the record.
+    began: std::time::SystemTime,
     said: std::sync::atomic::AtomicBool,
 }
 
@@ -279,6 +301,15 @@ impl Report {
                 line["peak_memory_mb"] = mb.into();
             }
             eprintln!("{line}");
+            // Last, and never in the way: the run has ended as it has, recorded or not.
+            if let Some(history) = HISTORY.get() {
+                let written =
+                    ucnb::history::record(name, status, message, self.began, peak_memory_mb())
+                        .and_then(|(file, record)| ucnb::history::write(history, file, &record));
+                if let Err(e) = written {
+                    eprintln!("Warning: this run's record was not written: {e:#}");
+                }
+            }
         }
         true
     }
@@ -306,13 +337,16 @@ async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     if let Some(Command::Jobs { action }) = &args.command {
-        return jobs(action).await;
+        return jobs(action, args.config.as_deref()).await;
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(history) = &cfg.history {
+        let _ = HISTORY.set(history.clone());
+    }
     if let Some(Command::Hub) = args.command {
         let path = args
             .config
