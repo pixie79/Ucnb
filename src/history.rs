@@ -396,6 +396,12 @@ async fn fold_date(
     crate::engine::halted()?;
     let db = duckdb::Connection::open_in_memory()?;
     crate::engine::watch(&db);
+    // Anything it must spill goes to the fold's own folder: the working folder may
+    // not be writable (Lambda's is not).
+    db.execute_batch(&format!(
+        "SET temp_directory = {}",
+        crate::sql::quote_lit(&scratch.join("spill").to_string_lossy())
+    ))?;
     if let Some(limit) = memory_limit {
         db.execute_batch(&format!(
             "SET memory_limit = {}",
