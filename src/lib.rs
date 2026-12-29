@@ -19,4 +19,5 @@ pub mod server;
 pub mod sharing;
 pub mod sources;
 pub mod sql;
+pub mod store;
 pub mod udf;

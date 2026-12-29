@@ -164,6 +164,13 @@ prefix = "prod_"
 # arn = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/app/ucnb/0123456789abcdef"
 # region = "eu-west-1"
 # claim = "email"
+# Keep each person's notebooks in a bucket, in a folder of their own, so they
+# are still there after their session has stopped. Only the hub reads and
+# writes the bucket.
+# [hub.notebooks]
+# bucket = "ucnb-notebooks"
+# region = "eu-west-1"
+# prefix = "notebooks"
 # A container per person on ECS instead of a process on the hub's machine.
 # Fargate unless capacity_provider names another (an EC2 scaling group).
 # [hub.ecs]
@@ -228,6 +235,8 @@ pub struct Hub {
     pub public_url: Option<String>,
     /// Take the person from an AWS load balancer's signed token instead of a header.
     pub alb: Option<HubAlb>,
+    /// Keep each person's notebooks in a bucket, so they outlive a session.
+    pub notebooks: Option<HubNotebooks>,
     /// Run each session as an ECS task. Without it, sessions are processes on the
     /// hub's own machine.
     pub ecs: Option<HubEcs>,
@@ -275,6 +284,19 @@ fn email() -> String {
     "email".to_owned()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubNotebooks {
+    pub bucket: String,
+    pub region: String,
+    /// A folder in the bucket to keep them under.
+    #[serde(default)]
+    pub prefix: String,
+    /// Another store that speaks the S3 API (MinIO, R2), or a stand-in for tests.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
 fn session_port() -> u16 {
     8642
 }
@@ -290,6 +312,7 @@ impl Default for Hub {
             wait_seconds: 20,
             public_url: None,
             alb: None,
+            notebooks: None,
             ecs: None,
         }
     }

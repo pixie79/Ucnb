@@ -102,6 +102,7 @@ pub struct Hub {
     started: AtomicU64,
     ecs: Option<crate::ecs::Ecs>,
     alb: Option<crate::alb::Alb>,
+    store: Option<crate::store::Store>,
     client: Client<HttpConnector, Body>,
 }
 
@@ -140,6 +141,10 @@ impl Hub {
             taken: Default::default(),
             started: Default::default(),
             alb: cfg.hub.alb.as_ref().map(crate::alb::Alb::new).transpose()?,
+            store: match &cfg.hub.notebooks {
+                Some(notebooks) => Some(crate::store::Store::new(notebooks).await?),
+                None => None,
+            },
             ecs: match &cfg.hub.ecs {
                 Some(ecs) => Some(crate::ecs::Ecs::new(ecs).await?),
                 None => None,
@@ -523,6 +528,26 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
         return axum::Json(serde_json::json!({"sessions": sessions, "spares": spares}))
             .into_response();
     }
+    // Notebooks kept by the hub are answered here: the person's session is not asked,
+    // and not even started for it.
+    if let Some(store) = &hub.store
+        && let Some(rest) = req.uri().path().strip_prefix("/api/notebooks")
+    {
+        let name = rest.strip_prefix('/').map(|n| {
+            percent_encoding::percent_decode_str(n)
+                .decode_utf8_lossy()
+                .into_owned()
+        });
+        let method = req.method().clone();
+        return match notebooks(store, &user, method, name, req).await {
+            Ok(done) => done,
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"error": format!("{e:#}")})),
+            )
+                .into_response(),
+        };
+    }
     let (addr, token, _busy) = match hub.session(&user).await {
         Ok(Some(found)) => found,
         // The page asks again by itself; a call from the page is told to.
@@ -567,6 +592,39 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
             )
         }
     }
+}
+
+/// The three notebook calls the page makes, answered from the store as a session
+/// would answer them from its folder.
+async fn notebooks(
+    store: &crate::store::Store,
+    user: &str,
+    method: Method,
+    name: Option<String>,
+    req: Request,
+) -> Result<Response> {
+    use crate::ipynb;
+    Ok(match (method, name) {
+        (Method::GET, None) => axum::Json(store.list(user).await?).into_response(),
+        (Method::GET, Some(name)) => {
+            let text = store
+                .get(user, &name)
+                .await?
+                .with_context(|| format!("there is no notebook called {name:?}"))?;
+            axum::Json(ipynb::from_ipynb(serde_json::from_str(&text)?)?).into_response()
+        }
+        (Method::PUT, Some(name)) => {
+            // As large as the page may send a session.
+            let body = axum::body::to_bytes(req.into_body(), crate::server::BODY_LIMIT)
+                .await
+                .map_err(|_| anyhow::anyhow!("the notebook is too large to save"))?;
+            let notebook: ipynb::Notebook = serde_json::from_slice(&body)?;
+            let file = serde_json::to_vec_pretty(&ipynb::to_ipynb(&notebook))?;
+            store.put(user, &name, file).await?;
+            axum::Json(serde_json::json!({"saved": name})).into_response()
+        }
+        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "not allowed"),
+    })
 }
 
 pub async fn serve(cfg: &Config, config_path: PathBuf) -> Result<()> {
