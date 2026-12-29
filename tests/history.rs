@@ -275,6 +275,13 @@ async fn records_and_folds_work_in_a_bucket() {
     use std::sync::{Arc, Mutex};
 
     type Bucket = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+    // On for the last part: reading is slow, and so is taking a run's record.
+    static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    async fn slow(millis: u64) {
+        if SLOW.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        }
+    }
     fn signed(headers: &HeaderMap) -> Result<(), StatusCode> {
         let auth = headers
             .get("authorization")
@@ -322,6 +329,7 @@ async fn records_and_folds_work_in_a_bucket() {
         P(key): P<String>,
     ) -> Result<Vec<u8>, StatusCode> {
         signed(&h)?;
+        slow(700).await;
         b.lock()
             .unwrap()
             .get(&key)
@@ -335,6 +343,9 @@ async fn records_and_folds_work_in_a_bucket() {
         body: axum::body::Bytes,
     ) -> Result<(), StatusCode> {
         signed(&h)?;
+        if key.contains("/runs/") {
+            slow(3000).await;
+        }
         b.lock().unwrap().insert(key, body.to_vec());
         Ok(())
     }
@@ -406,28 +417,60 @@ async fn records_and_folds_work_in_a_bucket() {
     );
     // The day's file, the fold's own record waiting for the next fold, and the two
     // that were not ucnb's.
-    let mut bucket = bucket.lock().unwrap();
-    let odd: Vec<String> = bucket
-        .keys()
-        .filter(|k| k.contains("/notes"))
-        .cloned()
-        .collect();
-    assert_eq!(odd.len(), 2, "{odd:?}");
-    assert_eq!(bucket[&odd[0]], br#"{"run":"not/ours"}"#);
-    bucket.retain(|k, _| !k.contains("/notes"));
+    let shared = bucket;
+    {
+        let mut bucket = shared.lock().unwrap();
+        let odd: Vec<String> = bucket
+            .keys()
+            .filter(|k| k.contains("/notes"))
+            .cloned()
+            .collect();
+        assert_eq!(odd.len(), 2, "{odd:?}");
+        assert_eq!(bucket[&odd[0]], br#"{"run":"not/ours"}"#);
+        bucket.retain(|k, _| !k.contains("/notes"));
+        let keys: Vec<&String> = bucket.keys().collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(
+            keys[0].starts_with("prod/history/days/20")
+                && keys[0].ends_with(".parquet")
+                && keys[0].matches('/').count() == 4,
+            "{keys:?}"
+        );
+        assert!(
+            keys[1].contains("/runs/") && keys[1].contains("/fold-history__"),
+            "{keys:?}"
+        );
+        assert_eq!(&bucket[keys[0]][..4], b"PAR1");
+
+        // A fold that passes its time limit while reading stops there: while its own
+        // record is being written it publishes no day file and removes no record.
+        let early = "prod/history/runs/2020-01-01/";
+        for n in 0..3 {
+            let record = format!(r#"{{"run":"old/job@{n}","job":"old/job"}}"#);
+            bucket.insert(format!("{early}{n}.json"), record.into_bytes());
+        }
+    }
+    SLOW.store(true, std::sync::atomic::Ordering::SeqCst);
+    let late = tokio::task::spawn_blocking(move || {
+        ucnb(
+            &config,
+            &["--job", "fold-history", "--timeout", "1", "jobs", "fold"],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(late.status.code(), Some(124), "{}", text(&late.stderr));
+    let bucket = shared.lock().unwrap();
     let keys: Vec<&String> = bucket.keys().collect();
-    assert_eq!(keys.len(), 2, "{keys:?}");
-    assert!(
-        keys[0].starts_with("prod/history/days/20")
-            && keys[0].ends_with(".parquet")
-            && keys[0].matches('/').count() == 4,
+    assert_eq!(
+        keys.iter().filter(|k| k.starts_with(early)).count(),
+        3,
         "{keys:?}"
     );
     assert!(
-        keys[1].contains("/runs/") && keys[1].contains("/fold-history__"),
+        !keys.iter().any(|k| k.contains("/days/2020-01-01/")),
         "{keys:?}"
     );
-    assert_eq!(&bucket[keys[0]][..4], b"PAR1");
 }
 
 /// A job past its time limit does no more work while its record is being written,

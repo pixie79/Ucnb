@@ -380,7 +380,9 @@ async fn fold_date(
         }
     }
     // A database of its own, in memory, that sees nothing but this fold's folder.
+    crate::engine::halted()?;
     let db = duckdb::Connection::open_in_memory()?;
+    crate::engine::watch(&db);
     if let Some(limit) = memory_limit {
         db.execute_batch(&format!(
             "SET memory_limit = {}",
@@ -426,6 +428,8 @@ async fn fold_date(
         .chars()
         .filter(char::is_ascii_digit)
         .collect();
+    // A fold past its time limit publishes nothing more and removes nothing more.
+    crate::engine::halted()?;
     place
         .put(
             &format!("days/{date}/{stamp}-{random}.parquet"),
@@ -433,6 +437,7 @@ async fn fold_date(
         )
         .await?;
     for name in files.iter().chain(taken) {
+        crate::engine::halted()?;
         place.delete(name).await?;
     }
     Ok((rows.len(), left))

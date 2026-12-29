@@ -253,10 +253,12 @@ async fn main() -> std::process::ExitCode {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             let message = format!("stopped: the job ran past its {seconds} second limit");
-            // Before the record is written, which can take seconds: a job reported as
-            // stopped must not carry on meanwhile. Harmless if the job has just ended.
-            ucnb::engine::halt();
-            if report.say("timeout", Some(&message)) {
+            // Claimed first, so the error the stopped job returns cannot be reported in
+            // place of the timeout. Then stopped before the record is written, which can
+            // take seconds: a job reported as stopped must not carry on meanwhile.
+            if report.claim() {
+                ucnb::engine::halt();
+                report.tell("timeout", Some(&message));
                 std::process::exit(EXIT_TIMEOUT.into());
             }
         });
@@ -299,9 +301,18 @@ struct Report {
 impl Report {
     /// Print the error and the status line. False if the other side already has.
     fn say(&self, status: &str, message: Option<&str>) -> bool {
-        if self.said.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return false;
+        self.claim() && {
+            self.tell(status, message);
+            true
         }
+    }
+
+    /// Take the right to report how the run ended. False if the other side has it.
+    fn claim(&self) -> bool {
+        !self.said.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn tell(&self, status: &str, message: Option<&str>) {
         if let Some(message) = message {
             eprintln!("Error: {message}");
         }
@@ -327,7 +338,6 @@ impl Report {
                 }
             }
         }
-        true
     }
 }
 

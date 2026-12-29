@@ -58,6 +58,14 @@ pub fn halted() -> Result<()> {
     Ok(())
 }
 
+/// Have `halt` interrupt this connection too.
+pub fn watch(conn: &Connection) {
+    if let Ok(mut open) = OPEN.lock() {
+        open.retain(|handle| handle.strong_count() > 0);
+        open.push(Arc::downgrade(&conn.interrupt_handle()));
+    }
+}
+
 /// Stop every query in this process and let none start, for good. For the moment a
 /// job's time limit passes: the process ends soon after, and until then (while the
 /// run's record is written) the job must not carry on with the work it was stopped in.
@@ -219,10 +227,7 @@ impl Engine {
             .lock()
             .map_err(|_| anyhow!("engine lock poisoned"))?
             .try_clone()?;
-        if let Ok(mut open) = OPEN.lock() {
-            open.retain(|handle| handle.strong_count() > 0);
-            open.push(Arc::downgrade(&conn.interrupt_handle()));
-        }
+        watch(&conn);
         // Variables belong to a connection, so each new one gets them again.
         for (name, value) in self
             .vars
