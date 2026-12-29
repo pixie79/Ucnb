@@ -400,6 +400,8 @@ impl Engine {
             halted()?;
             conn.execute_batch(s)?;
         }
+        // The last one is the caller's to run, at once.
+        halted()?;
         Ok(last)
     }
 
@@ -459,6 +461,7 @@ impl Engine {
                 (conn.interrupt_handle(), Arc::clone(&stop), Stop::default()),
             );
         let _registered = Registered(&self.running, Some(id));
+        halted()?;
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("Query cancelled.");
         }
