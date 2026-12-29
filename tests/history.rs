@@ -382,6 +382,16 @@ async fn records_and_folds_work_in_a_bucket() {
         );
         assert!(keys.iter().any(|k| k.contains("/risk.slow__")), "{keys:?}");
     }
+    // A name ucnb never gives a file, whose `#` would make a request for it reach the
+    // other object here instead: neither is read as a record or removed.
+    {
+        let mut bucket = bucket.lock().unwrap();
+        let first = bucket.keys().next().unwrap();
+        let date = first[..=first.rfind('/').unwrap()].to_owned();
+        assert!(date.ends_with('/') && date.contains("/runs/20"), "{date}");
+        bucket.insert(format!("{date}notes#.json"), b"{}".to_vec());
+        bucket.insert(format!("{date}notes"), br#"{"run":"not/ours"}"#.to_vec());
+    }
     let cfg = config.clone();
     let folded =
         tokio::task::spawn_blocking(move || ucnb(&cfg, &["--job", "fold-history", "jobs", "fold"]))
@@ -389,8 +399,22 @@ async fn records_and_folds_work_in_a_bucket() {
             .unwrap();
     assert!(folded.status.success(), "{}", text(&folded.stderr));
     assert!(text(&folded.stderr).contains("3 run(s) folded into 1 day file(s)"));
-    // The day's file, and the fold's own record, waiting for the next fold.
-    let bucket = bucket.lock().unwrap();
+    assert!(
+        text(&folded.stderr).contains("1 file(s) under runs/ are not run records"),
+        "{}",
+        text(&folded.stderr)
+    );
+    // The day's file, the fold's own record waiting for the next fold, and the two
+    // that were not ucnb's.
+    let mut bucket = bucket.lock().unwrap();
+    let odd: Vec<String> = bucket
+        .keys()
+        .filter(|k| k.contains("/notes"))
+        .cloned()
+        .collect();
+    assert_eq!(odd.len(), 2, "{odd:?}");
+    assert_eq!(bucket[&odd[0]], br#"{"run":"not/ours"}"#);
+    bucket.retain(|k, _| !k.contains("/notes"));
     let keys: Vec<&String> = bucket.keys().collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!(
@@ -404,4 +428,74 @@ async fn records_and_folds_work_in_a_bucket() {
         "{keys:?}"
     );
     assert_eq!(&bucket[keys[0]][..4], b"PAR1");
+}
+
+/// A job past its time limit does no more work while its record is being written,
+/// however long that takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_past_its_limit_stops_before_its_record_is_written() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    std::fs::create_dir(&made).unwrap();
+    let count = {
+        let made = made.clone();
+        move || std::fs::read_dir(&made).unwrap().count()
+    };
+    // A store that is slow to take the record, and notes how far the job had got.
+    let seen: Arc<Mutex<Option<usize>>> = Default::default();
+    let (noted, counted) = (seen.clone(), count.clone());
+    let s3 = axum::Router::new().fallback(move || {
+        let (noted, counted) = (noted.clone(), counted.clone());
+        async move {
+            *noted.lock().unwrap() = Some(counted());
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, s3).await.unwrap() });
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[history]\nurl = \"s3://runs-bucket/h\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    // Far more short statements than fit in the limit, each leaving a file.
+    let sql: String = (0..5000)
+        .map(|n| {
+            format!(
+                "COPY (SELECT sum(i) FROM range(3000000) t(i)) TO '{}/{n}.csv';",
+                made.display().to_string().replace('\\', "/")
+            )
+        })
+        .collect();
+    let file = dir.path().join("many.sql");
+    std::fs::write(&file, sql).unwrap();
+    let late = tokio::task::spawn_blocking(move || {
+        let file = file.to_str().unwrap();
+        ucnb(
+            &config,
+            &[
+                "--write",
+                "--job",
+                "risk/many",
+                "--timeout",
+                "1",
+                "sql",
+                "--file",
+                file,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(late.status.code(), Some(124), "{}", text(&late.stderr));
+    let at_limit = seen.lock().unwrap().expect("the record was sent");
+    // One statement may have been under way as the limit passed.
+    assert!(
+        count() <= at_limit + 1,
+        "{at_limit} file(s) at the limit, {} at the end",
+        count()
+    );
 }

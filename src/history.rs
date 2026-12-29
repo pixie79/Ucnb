@@ -251,19 +251,31 @@ fn is_date(text: &str) -> bool {
     text.len() == 10 && text.chars().all(|c| c.is_ascii_digit() || c == '-')
 }
 
-/// What there is for each date: its files under `top`, by `<date>` then `<file>`.
-async fn by_date(place: &Place, top: &str, ending: &str) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut dates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+/// What there is for each date: its files under `top`, by `<date>` then `<file>`, and
+/// how many more have a name ucnb never gives a file. Those are not touched: a name
+/// with other characters (`#`, say) may not reach the same object when asked for.
+async fn by_date(
+    place: &Place,
+    top: &str,
+    ending: &str,
+) -> Result<(BTreeMap<String, Vec<String>>, usize)> {
+    let (mut dates, mut odd): (BTreeMap<String, Vec<String>>, usize) = Default::default();
     for name in place.names(top).await? {
         let mut parts = name.split('/').skip(1);
         if let (Some(date), Some(file), None) = (parts.next(), parts.next(), parts.next())
             && is_date(date)
             && file.ends_with(ending)
         {
-            dates.entry(date.to_owned()).or_default().push(name);
+            match file
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            {
+                true => dates.entry(date.to_owned()).or_default().push(name),
+                false => odd += 1,
+            }
         }
     }
-    Ok(dates)
+    Ok((dates, odd))
 }
 
 /// Gather the waiting records into each date's Parquet file. Returns how many records
@@ -275,8 +287,8 @@ async fn by_date(place: &Place, top: &str, ending: &str) -> Result<BTreeMap<Stri
 /// leave a run in two files for a while (the next fold makes them one again, and a
 /// reader takes one row per `run`) but can never lose one.
 pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<Folded> {
-    let mut waiting = by_date(place, "runs", ".json").await?;
-    let mut days = by_date(place, "days", ".parquet").await?;
+    let (mut waiting, odd) = by_date(place, "runs", ".json").await?;
+    let (mut days, _) = by_date(place, "days", ".parquet").await?;
     // A date left with more than one file (two folds at once) is made one again, new
     // records or not.
     for (date, files) in &days {
@@ -284,7 +296,10 @@ pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<Folded> {
             waiting.entry(date.clone()).or_default();
         }
     }
-    let mut folded = Folded::default();
+    let mut folded = Folded {
+        left: odd,
+        ..Default::default()
+    };
     if waiting.is_empty() {
         return Ok(folded);
     }

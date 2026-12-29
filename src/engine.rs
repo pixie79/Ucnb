@@ -45,6 +45,37 @@ impl QueryResult {
 type Running = Arc<Mutex<HashMap<String, (Arc<InterruptHandle>, Stop, Stop)>>>;
 type Stop = Arc<std::sync::atomic::AtomicBool>;
 
+/// Set when the job's time limit has passed: nothing more may start.
+static HALTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Every open connection's interrupt, for `halt`. One that has closed is dropped.
+static OPEN: Mutex<Vec<std::sync::Weak<InterruptHandle>>> = Mutex::new(Vec::new());
+
+/// An error once `halt` has been called.
+pub fn halted() -> Result<()> {
+    if HALTED.load(std::sync::atomic::Ordering::SeqCst) {
+        bail!("stopped: the job is over its time limit");
+    }
+    Ok(())
+}
+
+/// Stop every query in this process and let none start, for good. For the moment a
+/// job's time limit passes: the process ends soon after, and until then (while the
+/// run's record is written) the job must not carry on with the work it was stopped in.
+pub fn halt() {
+    HALTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Again and again: an interrupt that lands just before a statement starts is lost.
+    std::thread::spawn(|| {
+        loop {
+            if let Ok(open) = OPEN.lock() {
+                open.iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .for_each(|handle| handle.interrupt());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+}
+
 pub struct Engine {
     root: Mutex<Connection>,
     max_rows: usize,
@@ -182,11 +213,16 @@ impl Engine {
     /// A fresh connection to the same database, so a long query never
     /// blocks token refresh or catalog browsing.
     fn conn(&self) -> Result<Connection> {
+        halted()?;
         let conn = self
             .root
             .lock()
             .map_err(|_| anyhow!("engine lock poisoned"))?
             .try_clone()?;
+        if let Ok(mut open) = OPEN.lock() {
+            open.retain(|handle| handle.strong_count() > 0);
+            open.push(Arc::downgrade(&conn.interrupt_handle()));
+        }
         // Variables belong to a connection, so each new one gets them again.
         for (name, value) in self
             .vars
@@ -356,6 +392,7 @@ impl Engine {
         }
         let last = statements.pop().context("nothing to run")?;
         for s in &statements {
+            halted()?;
             conn.execute_batch(s)?;
         }
         Ok(last)

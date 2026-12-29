@@ -59,6 +59,10 @@ impl Bucket {
             )
             .parse()?,
         };
+        // `#` or `?` in a key would cut the path short and name another object.
+        if url.fragment().is_some() || url.query().is_some() {
+            bail!("the key {key:?} cannot be used: it holds # or ?");
+        }
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }

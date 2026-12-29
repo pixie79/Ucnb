@@ -253,6 +253,9 @@ async fn main() -> std::process::ExitCode {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             let message = format!("stopped: the job ran past its {seconds} second limit");
+            // Before the record is written, which can take seconds: a job reported as
+            // stopped must not carry on meanwhile. Harmless if the job has just ended.
+            ucnb::engine::halt();
             if report.say("timeout", Some(&message)) {
                 std::process::exit(EXIT_TIMEOUT.into());
             }
