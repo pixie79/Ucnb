@@ -311,12 +311,21 @@ impl Engine {
     /// Stop the query registered as `id`. `false` if it is not running.
     pub fn cancel(&self, id: &str) -> bool {
         let entry = self.running.lock().ok().and_then(|m| m.get(id).cloned());
-        entry
-            .inspect(|(handle, stop)| {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let Some((handle, stop)) = entry else {
+            return false;
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.interrupt();
+        // DuckDB only stops a statement that is running: an interrupt that lands in the
+        // instant before it starts is lost, and the query would then run to its end.
+        // So keep asking until this run is over (it holds the other copies of `stop`).
+        std::thread::spawn(move || {
+            while Arc::strong_count(&stop) > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 handle.interrupt();
-            })
-            .is_some()
+            }
+        });
+        true
     }
 
     /// Check and run everything but the last statement; return the last.

@@ -945,3 +945,37 @@ async fn ask_goes_to_an_openai_style_server_or_bedrock_with_no_workspace() {
             .contains("\"amount\" INTEGER")
     );
 }
+
+/// DuckDB only stops a statement that is running, so a cancel that lands in the
+/// instant before the statement starts used to be lost, and the query ran on. Cancels
+/// at many slightly different moments must each end it, asked for once.
+#[test]
+fn a_cancel_is_never_lost() {
+    let engine = Arc::new(ucnb::engine::Engine::open(100).unwrap());
+    for i in 0..200u64 {
+        let running = Arc::clone(&engine);
+        let query = std::thread::spawn(move || {
+            running
+                .run(
+                    "SELECT count(*) FROM range(100000000000) a, range(1000) b",
+                    true,
+                    Some("q"),
+                )
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+        std::thread::sleep(std::time::Duration::from_micros(i * 7 % 900));
+        while !engine.cancel("q") {
+            std::thread::yield_now();
+        }
+        let asked = std::time::Instant::now();
+        while !query.is_finished() {
+            assert!(
+                asked.elapsed().as_secs() < 10,
+                "cancel {i} was lost: the query is still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(query.join().unwrap().unwrap_err(), "Query cancelled.");
+    }
+}
