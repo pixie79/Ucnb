@@ -945,3 +945,64 @@ async fn ask_goes_to_an_openai_style_server_or_bedrock_with_no_workspace() {
             .contains("\"amount\" INTEGER")
     );
 }
+
+/// DuckDB only stops a statement that is running, so a cancel that lands in the
+/// instant before the statement starts used to be lost, and the query ran on. Cancels
+/// at many slightly different moments must each end it, asked for once.
+#[test]
+fn a_cancel_is_never_lost() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let engine = Arc::new(ucnb::engine::Engine::open(100).unwrap());
+    for i in 0..200u64 {
+        let (running, flag) = (Arc::clone(&engine), Arc::new(AtomicBool::new(false)));
+        let stop = Arc::clone(&flag);
+        let query = std::thread::spawn(move || {
+            let sql = "SELECT count(*) FROM range(100000000000) a, range(1000) b";
+            running
+                .run_stoppable(sql, true, Some("q"), stop)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+        std::thread::sleep(std::time::Duration::from_micros(i * 7 % 900));
+        // Every other time as Python's shutdown does it: the flag it shares with its
+        // queries is set first, and only then is each one cancelled.
+        let shared_first = i % 2 == 1;
+        if shared_first {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let started = std::time::Instant::now();
+        while !engine.cancel("q") && !(shared_first && query.is_finished()) {
+            // A query that ended by itself, or never came to be listed, fails the test
+            // here and does not hang it.
+            assert!(
+                !query.is_finished(),
+                "run {i} ended before it could be cancelled"
+            );
+            assert!(started.elapsed().as_secs() < 10, "run {i} never started");
+            std::thread::yield_now();
+        }
+        // Asked twice, as an impatient person does: still one thread seeing it through.
+        engine.cancel("q");
+        let asked = std::time::Instant::now();
+        while !query.is_finished() {
+            assert!(
+                asked.elapsed().as_secs() < 10,
+                "cancel {i} was lost: the query is still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(query.join().unwrap().unwrap_err(), "Query cancelled.");
+    }
+    // Each cancel's thread ended with its query: none of the 200 is left.
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let threads: usize = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap();
+        assert!(threads < 100, "{threads} threads are still running");
+    }
+}

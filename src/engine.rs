@@ -39,8 +39,11 @@ impl QueryResult {
     }
 }
 
-/// Per running query: DuckDB's interrupt, and a flag for work done before DuckDB starts.
-type Running = Mutex<HashMap<String, (Arc<InterruptHandle>, Arc<std::sync::atomic::AtomicBool>)>>;
+/// Per running query: DuckDB's interrupt, a flag for work done before DuckDB starts
+/// (which the caller may share between runs), and this run's own mark that a cancel
+/// is being seen through. Shared with the thread that does so (see `cancel`).
+type Running = Arc<Mutex<HashMap<String, (Arc<InterruptHandle>, Stop, Stop)>>>;
+type Stop = Arc<std::sync::atomic::AtomicBool>;
 
 pub struct Engine {
     root: Mutex<Connection>,
@@ -138,7 +141,7 @@ impl Engine {
             archives,
             fetchers: Mutex::default(),
             max_rows,
-            running: Mutex::default(),
+            running: Default::default(),
             vars: Mutex::default(),
         })
     }
@@ -311,12 +314,33 @@ impl Engine {
     /// Stop the query registered as `id`. `false` if it is not running.
     pub fn cancel(&self, id: &str) -> bool {
         let entry = self.running.lock().ok().and_then(|m| m.get(id).cloned());
-        entry
-            .inspect(|(handle, stop)| {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                handle.interrupt();
-            })
-            .is_some()
+        let Some((handle, stop, seen_through)) = entry else {
+            return false;
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.interrupt();
+        // DuckDB only stops a statement that is running: an interrupt that lands in the
+        // instant before it starts is lost, and the query would then run to its end.
+        // So the first cancel of a run keeps asking until that run is no longer listed
+        // (the same id may by then belong to a later run, which is left alone). The
+        // run's own mark says whether that is under way: `stop` may have been set
+        // already by whoever shares it.
+        if !seen_through.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let (running, id) = (Arc::clone(&self.running), id.to_owned());
+            std::thread::spawn(move || {
+                let listed = || {
+                    running.lock().is_ok_and(|map| {
+                        map.get(&id)
+                            .is_some_and(|(_, _, mark)| Arc::ptr_eq(mark, &seen_through))
+                    })
+                };
+                while listed() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    handle.interrupt();
+                }
+            });
+        }
+        true
     }
 
     /// Check and run everything but the last statement; return the last.
@@ -388,7 +412,10 @@ impl Engine {
         self.running
             .lock()
             .map_err(|_| anyhow!("engine lock poisoned"))?
-            .insert(id.to_owned(), (conn.interrupt_handle(), Arc::clone(&stop)));
+            .insert(
+                id.to_owned(),
+                (conn.interrupt_handle(), Arc::clone(&stop), Stop::default()),
+            );
         let _registered = Registered(&self.running, Some(id));
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("Query cancelled.");
@@ -434,7 +461,10 @@ impl Engine {
                 .running
                 .lock()
                 .map_err(|_| anyhow!("engine lock poisoned"))?;
-            map.insert(id.to_owned(), (conn.interrupt_handle(), Arc::clone(&stop)));
+            map.insert(
+                id.to_owned(),
+                (conn.interrupt_handle(), Arc::clone(&stop), Stop::default()),
+            );
         }
         let _registered = Registered(&self.running, id);
         let prepared = self.with_archives(text, &stop);

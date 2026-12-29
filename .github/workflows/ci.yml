@@ -28,6 +28,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # A whole run takes about half of this; a test that hangs fails here, not in six hours.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
