@@ -66,11 +66,24 @@ impl Place {
         match self {
             Place::Dir(dir) => {
                 let path = dir.join(name);
-                std::fs::create_dir_all(path.parent().context("no folder")?)?;
+                let folder = path.parent().context("no folder")?;
+                std::fs::create_dir_all(folder)?;
                 // Whole or not at all: a reader never sees half a file.
                 let part = path.with_extension("part");
-                std::fs::write(&part, bytes)?;
-                Ok(std::fs::rename(part, path)?)
+                // And on the disk before this returns: a fold removes what the file
+                // was made from straight after, and a power cut must not lose both.
+                let mut file = std::fs::File::create(&part)?;
+                std::io::Write::write_all(&mut file, &bytes)?;
+                file.sync_all()?;
+                std::fs::rename(part, &path)?;
+                // The file's name, and its date folder's, live in the folders above.
+                // shortcut: Unix only, Windows cannot sync a folder; a folder made
+                // higher up for the very first write is not synced either.
+                #[cfg(unix)]
+                for above in [Some(folder), folder.parent()].into_iter().flatten() {
+                    std::fs::File::open(above)?.sync_all()?;
+                }
+                Ok(())
             }
             Place::Bucket(bucket, prefix) => bucket.put(&format!("{prefix}{name}"), bytes).await,
         }
