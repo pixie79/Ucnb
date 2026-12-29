@@ -329,11 +329,37 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
         out.contains("create  fold-history  cron(7 * * * ? *) UTC"),
         "{out}"
     );
+    {
+        let store = store.lock().unwrap();
+        let event: Value =
+            serde_json::from_str(store["fold-history"]["Target"]["Input"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            event,
+            json!({"job": "fold-history", "args": ["--job", "fold-history", "--timeout", "600", "jobs", "fold"]})
+        );
+    }
+    // On Fargate it gets a memory limit of its own, as any job does there.
+    write(
+        "infra/platform.yaml",
+        &format!("{}fold_history: fargate\n", platform("ucnb-jobs")),
+    );
+    let (ok, out, err) = run("apply").await;
+    assert!(ok && out.contains("update  fold-history"), "{out}{err}");
     let store = store.lock().unwrap();
-    let event: Value =
+    let task: Value =
         serde_json::from_str(store["fold-history"]["Target"]["Input"].as_str().unwrap()).unwrap();
     assert_eq!(
-        event,
-        json!({"job": "fold-history", "args": ["--job", "fold-history", "--timeout", "600", "jobs", "fold"]})
+        task["containerOverrides"][0]["command"],
+        json!([
+            "--job",
+            "fold-history",
+            "--timeout",
+            "600",
+            "--memory-limit",
+            "716MB",
+            "jobs",
+            "fold"
+        ])
     );
 }

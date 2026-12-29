@@ -179,6 +179,28 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
         text(&read.stdout)
     );
 
+    // Two files for the date and no new record (two folds at once, then quiet): the
+    // next fold still makes them one. A file under runs/ that is no record is left
+    // there, and said.
+    std::fs::copy(day, date.join("00000000000000-twin.parquet")).unwrap();
+    let stray = again_path.with_file_name("notes.json");
+    std::fs::write(&stray, "not a record").unwrap();
+    let tidied = ucnb(&config, &["jobs", "fold"]);
+    assert!(tidied.status.success(), "{}", text(&tidied.stderr));
+    assert!(
+        text(&tidied.stderr).contains("0 run(s) folded into 1 day file(s)"),
+        "{}",
+        text(&tidied.stderr)
+    );
+    assert!(
+        text(&tidied.stderr).contains("1 file(s) under runs/ are not run records"),
+        "{}",
+        text(&tidied.stderr)
+    );
+    assert_eq!(files().len(), 1);
+    assert!(stray.exists());
+    std::fs::remove_file(&stray).unwrap();
+
     // Nothing waiting: nothing to do, and no error.
     let idle = ucnb(&config, &["jobs", "fold"]);
     assert!(
@@ -222,6 +244,20 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
         !unreadable.status.success() && text(&unreadable.stderr).contains("cannot read"),
         "{}",
         text(&unreadable.stderr)
+    );
+
+    // A folder that an address would tidy away is refused, not written to in one
+    // place and looked for in another.
+    std::fs::write(
+        &config,
+        "[history]\nurl = \"s3://bucket/prod/../history\"\nregion = \"eu-west-1\"\n",
+    )
+    .unwrap();
+    let dotted = ucnb(&config, &["jobs", "fold"]);
+    assert!(
+        !dotted.status.success() && text(&dotted.stderr).contains("no . or .. step"),
+        "{}",
+        text(&dotted.stderr)
     );
 
     // Without [history] there is nowhere to fold.

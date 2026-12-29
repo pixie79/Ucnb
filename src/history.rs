@@ -35,12 +35,19 @@ impl Place {
         };
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
         let prefix = prefix.trim_matches('/');
-        // What a key may hold: see `Bucket`.
-        if !prefix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
-        {
-            bail!("[history] url: the folder may hold only letters, digits, . _ - and /");
+        // What a key may hold: see `Bucket`. And no `.`, `..` or empty step: an address
+        // is tidied on its way to the store and a listing's prefix is not, so records
+        // would be written in one place and looked for in another.
+        let plain = |step: &str| {
+            !matches!(step, "" | "." | "..")
+                && step
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        if !prefix.is_empty() && !prefix.split('/').all(plain) {
+            bail!(
+                "[history] url: the folder may hold only letters, digits, . _ - and /, with no . or .. step"
+            );
         }
         let region = cfg
             .region
@@ -267,12 +274,20 @@ async fn by_date(place: &Place, top: &str, ending: &str) -> Result<BTreeMap<Stri
 /// records and files removed. So two folds at once, or one that fails half way, can
 /// leave a run in two files for a while (the next fold makes them one again, and a
 /// reader takes one row per `run`) but can never lose one.
-pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<(usize, usize)> {
-    let waiting = by_date(place, "runs", ".json").await?;
-    if waiting.is_empty() {
-        return Ok((0, 0));
-    }
+pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<Folded> {
+    let mut waiting = by_date(place, "runs", ".json").await?;
     let mut days = by_date(place, "days", ".parquet").await?;
+    // A date left with more than one file (two folds at once) is made one again, new
+    // records or not.
+    for (date, files) in &days {
+        if files.len() > 1 {
+            waiting.entry(date.clone()).or_default();
+        }
+    }
+    let mut folded = Folded::default();
+    if waiting.is_empty() {
+        return Ok(folded);
+    }
     // A folder of this fold's own, that nobody else could have made or can look into.
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
@@ -283,7 +298,6 @@ pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<(usize, u
     std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
     make.create(&scratch)
         .with_context(|| format!("cannot make {}", scratch.display()))?;
-    let mut count = 0;
     let mut outcome = Ok(());
     for (date, records) in &waiting {
         let files = days.remove(date).unwrap_or_default();
@@ -298,7 +312,11 @@ pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<(usize, u
         )
         .await
         {
-            Ok(rows) => count += rows,
+            Ok((runs, left)) => {
+                folded.runs += runs;
+                folded.left += left;
+                folded.days += 1;
+            }
             Err(e) => {
                 outcome = Err(e.context(format!("folding {date}")));
                 break;
@@ -306,7 +324,18 @@ pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<(usize, u
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
-    outcome.map(|()| (count, waiting.len()))
+    outcome.map(|()| folded)
+}
+
+/// What a fold did.
+#[derive(Default)]
+pub struct Folded {
+    /// Run records taken into a day's file.
+    pub runs: usize,
+    /// Dates whose file was made anew.
+    pub days: usize,
+    /// Files under `runs/` that are not a run's record, left where they are.
+    pub left: usize,
 }
 
 async fn fold_date(
@@ -317,15 +346,22 @@ async fn fold_date(
     scratch: &std::path::Path,
     random: &str,
     memory_limit: Option<&str>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     let mut rows = Vec::new();
+    // Only what goes into the day's file is removed afterwards. A file that is not a
+    // run's record is left where it is, to be looked at, and counted.
+    let (mut taken, mut left) = (Vec::new(), 0);
     for name in records {
-        // Gone since it was listed (another fold took it), or not a record: skipped.
-        if let Some(bytes) = place.get(name).await?
-            && let Ok(row) = serde_json::from_slice::<Value>(&bytes)
-            && row["run"].is_string()
-        {
-            rows.push(row);
+        // Gone since it was listed: another fold took it.
+        let Some(bytes) = place.get(name).await? else {
+            continue;
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(row) if row["run"].is_string() => {
+                rows.push(row);
+                taken.push(name);
+            }
+            _ => left += 1,
         }
     }
     // A database of its own, in memory, that sees nothing but this fold's folder.
@@ -381,10 +417,10 @@ async fn fold_date(
             std::fs::read(&new)?,
         )
         .await?;
-    for name in files.iter().chain(records) {
+    for name in files.iter().chain(taken) {
         place.delete(name).await?;
     }
-    Ok(rows.len())
+    Ok((rows.len(), left))
 }
 
 #[cfg(test)]

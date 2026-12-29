@@ -297,13 +297,20 @@ fn fold_schedule(infra: &Infra) -> Result<Option<Value>> {
         _ => 600,
     };
     let timeout = timeout.to_string();
-    let args = ["--job", FOLD, "--timeout", &timeout, "jobs", "fold"];
+    const MEMORY_MB: u32 = 1024;
+    let mut args = vec!["--job", FOLD, "--timeout", &timeout];
+    // As for any job: 70% for DuckDB. In Lambda, ucnb takes it from the function's size.
+    let limit = format!("{}MB", MEMORY_MB * 7 / 10);
+    if platform == Platform::Fargate {
+        args.extend(["--memory-limit", &limit]);
+    }
+    args.extend(["jobs", "fold"]);
     schedule(
         infra,
         FOLD,
-        args.map(str::to_owned).to_vec(),
+        args.into_iter().map(str::to_owned).collect(),
         platform,
-        1024,
+        MEMORY_MB,
         // Past the hour, when the runs that start on it have had time to end.
         "cron(7 * * * ? *)",
         "UTC",

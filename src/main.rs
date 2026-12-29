@@ -178,8 +178,17 @@ async fn jobs(
         // So that this run, too, leaves its record.
         let _ = HISTORY.set(history.clone());
         let place = ucnb::history::Place::open(&history).await?;
-        let (runs, days) = ucnb::history::fold(&place, memory_limit).await?;
-        eprintln!("{runs} run(s) folded into {days} day file(s)");
+        let folded = ucnb::history::fold(&place, memory_limit).await?;
+        eprintln!(
+            "{} run(s) folded into {} day file(s)",
+            folded.runs, folded.days
+        );
+        if folded.left > 0 {
+            eprintln!(
+                "Warning: {} file(s) under runs/ are not run records and were left in place",
+                folded.left
+            );
+        }
         return Ok(());
     };
     let (jobs, mut problems) = ucnb::jobs::load(root)?;
