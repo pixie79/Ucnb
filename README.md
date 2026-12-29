@@ -496,6 +496,32 @@ can name themselves as anyone.
 
 Give one or the other, not both.
 
+### Signing in to Databricks
+
+Each person signs in to Databricks as themselves, inside their own
+session. Pasting a token always works. For "Sign in with browser", the
+browser has to come back to the hub, which takes two settings:
+
+```toml
+[hub]
+public_url = "https://ucnb.example.com"
+
+[workspaces.prod]
+host = "https://dbc-1234.cloud.databricks.com"
+catalogs = ["sales"]
+oauth_client_id = "your-app-client-id"
+```
+
+- `public_url` is the address people open the hub at.
+- `oauth_client_id` is a custom OAuth app in your Databricks account
+  (a public client, with no secret) whose redirect URL is
+  `https://ucnb.example.com/api/auth/callback`. Databricks' own
+  `databricks-cli` client only allows a redirect to the person's own
+  computer, so it cannot be used through a hub.
+
+The tokens stay in the person's session, in memory, and go when the
+session stops.
+
 ### Where sessions run
 
 Without more settings, sessions are processes on the hub's machine,
@@ -546,8 +572,7 @@ What to know, wherever sessions run:
 
 - Every session is started with the same config, so sources, limits and
   the allowlist are the same for everyone.
-- A session starts signed out of Databricks: people paste a token in the
-  sign-in panel for now. The hub will not start if the config names a
+- A session starts signed out of Databricks. The hub will not start if the config names a
   `profile`, since that would give everyone one person's access. On ECS,
   keep Databricks credentials out of the task definition for the same
   reason.

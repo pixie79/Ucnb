@@ -82,6 +82,23 @@ pub struct App {
     /// Set for a session a hub reaches over the network: the Host check is for a
     /// browser on this computer, and the session token is still asked of every call.
     pub any_host: std::sync::atomic::AtomicBool,
+    /// Set for a session a hub started, to the hub's public address if it has one:
+    /// where a browser sign-in comes back to, in place of a listener on this computer.
+    pub hub: std::sync::OnceLock<Option<String>>,
+    /// A sign-in has come back and its code is being exchanged: nothing may start
+    /// until it is done, or the older one could finish over the newer.
+    finishing: AtomicBool,
+    /// Held while a workspace's credentials are being put in place, by a pasted token or
+    /// a returned browser sign-in, so that they land whole and in the order asked for.
+    signing: tokio::sync::Mutex<()>,
+    /// Counts sign-ins asked for, by either way. One that was still finding out where
+    /// to sign in when a later one was asked for gives way to it.
+    asked: std::sync::atomic::AtomicU64,
+    /// How long a browser sign-in may take, in seconds.
+    pub sign_in_seconds: std::sync::atomic::AtomicU64,
+    /// The browser sign-in that is waiting to come back through the hub, and when it
+    /// was started.
+    returning: Mutex<Option<Waiting>>,
     /// For downloads from cloud storage: carries no Databricks credentials.
     http: reqwest::Client,
     py: Py,
@@ -171,9 +188,19 @@ impl App {
             session,
             port,
             any_host: AtomicBool::new(false),
+            hub: Default::default(),
+            finishing: AtomicBool::new(false),
+            sign_in_seconds: std::sync::atomic::AtomicU64::new(300),
+            signing: Default::default(),
+            asked: Default::default(),
+            returning: Default::default(),
             http: reqwest::Client::new(),
             py: Py::default(),
         }))
+    }
+
+    fn sign_in_time(&self) -> Duration {
+        Duration::from_secs(self.sign_in_seconds.load(Ordering::Relaxed))
     }
 
     /// Fetch one source's credential from its store and hand it to DuckDB.
@@ -491,15 +518,132 @@ async fn auth_connect(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     if token.as_deref() == Some("") {
         return Err(anyhow!("paste a token first").into());
     }
+    {
+        // Before any waiting: a browser sign-in still out with its browser is given up,
+        // whichever workspace it was for (it could no longer take effect), and said so.
+        let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        // From here every earlier sign-in is superseded: one coming back from the
+        // browser finds a later number than its own and does not take effect. Counted
+        // under the lock, so that what is cleared next is never a later one.
+        app.asked.fetch_add(1, Ordering::Relaxed);
+        if let Some((other, ..)) = waiting.take()
+            && let Ok((_, was)) = app.workspace(Some(&other))
+        {
+            was.set_error(Some("another sign-in was started in its place".to_owned()));
+            was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+        }
+    }
+    let signing = app.signing.lock().await;
     app.connect(name, token).await?;
+    drop(signing);
     Ok(status(State(app)).await)
 }
 
+/// Record how a browser sign-in ended, and attach the catalogs if it worked.
+async fn signed_in(app: &Arc<App>, name: &str, outcome: Result<()>) {
+    let Ok((_, ws)) = app.workspace(Some(name)) else {
+        return;
+    };
+    match outcome {
+        Ok(()) => {
+            // Signed in even if attaching fails; that error shows in the UI.
+            let attached = app.sync_token(name).await;
+            ws.set_error(attached.as_ref().err().map(|e| format!("{e:#}")));
+            ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
+            tracing::info!("{name}: signed in with the browser");
+        }
+        Err(e) => {
+            tracing::info!("{name}: browser sign-in was not completed: {e:#}");
+            ws.set_error(Some(format!("{e:#}")));
+            ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A browser sign-in that is out with the person's browser: its workspace, the SDK's
+/// half of it, when it was started, and its number among the sign-ins asked for.
+type Waiting = (
+    String,
+    community_databricks_core::auth::BrowserLogin,
+    std::time::Instant,
+    u64,
+);
+
 /// Start a browser sign-in. The answer is the address to open; the
-/// browser comes back to a one-off listener on the redirect port.
+/// browser comes back to a one-off listener on the redirect port, or,
+/// behind a hub, to the hub's own address (`auth_callback`).
 async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
     let (name, ws) = app.workspace(b.workspace.as_deref())?;
-    let login = ws.auth.browser_start().await?;
+    match app.hub.get() {
+        Some(Some(hub)) => {
+            // Its place in the order is taken, and whatever was waiting retired, in one
+            // step and before any waiting of its own.
+            let mine = {
+                let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+                // Refused before it takes a number, which would supersede the one
+                // whose code is being exchanged this moment.
+                if app.finishing.load(Ordering::Relaxed) {
+                    return Err(
+                        anyhow!("a sign-in is just being finished: try again in a moment").into(),
+                    );
+                }
+                // Told at once, not left waiting for a browser that can no longer come
+                // back. If it was for this workspace, this one says "pending" again below.
+                if let Some((other, ..)) = waiting.take()
+                    && let Ok((_, was)) = app.workspace(Some(&other))
+                {
+                    was.set_error(Some("another sign-in was started in its place".to_owned()));
+                    was.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                }
+                app.asked.fetch_add(1, Ordering::Relaxed) + 1
+            };
+            let login = ws
+                .auth
+                .browser_start(Some(&format!("{hub}/api/auth/callback")))
+                .await?;
+            let url = login.authorize_url().to_owned();
+            let state = login.state().to_owned();
+            {
+                let mut waiting = app.returning.lock().map_err(|_| anyhow!("lock poisoned"))?;
+                // Asking the workspace where to sign in took a moment: if a token was
+                // pasted or another sign-in asked for meanwhile, that one stands.
+                if app.asked.load(Ordering::Relaxed) != mine {
+                    return Err(anyhow!("another sign-in was started in its place").into());
+                }
+                *waiting = Some((name.to_owned(), login, std::time::Instant::now(), mine));
+                ws.sign_in.store(SIGN_IN_PENDING, Ordering::Relaxed);
+            }
+            // Never finished (the tab was closed, say): given up on, as the listener on
+            // this computer would. Only this attempt: a later one has another state.
+            let (app2, name2) = (Arc::clone(&app), name.to_owned());
+            tokio::spawn(async move {
+                tokio::time::sleep(app2.sign_in_time()).await;
+                let Ok(mut waiting) = app2.returning.lock() else {
+                    return;
+                };
+                if waiting
+                    .as_ref()
+                    .is_some_and(|(_, login, ..)| login.state() == state)
+                {
+                    *waiting = None;
+                    if let Ok((_, ws)) = app2.workspace(Some(&name2)) {
+                        ws.set_error(Some("the sign-in was not finished in time".to_owned()));
+                        ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
+                    }
+                }
+            });
+            return Ok(Json(json!({"url": url})));
+        }
+        // The browser is on another computer: it cannot come back to this one's port.
+        Some(None) => {
+            return Err(anyhow!(
+                "browser sign-in is not set up on this hub (it needs public_url under [hub] and an OAuth app that allows it): paste a token instead"
+            )
+            .into());
+        }
+        None => {}
+    }
+    let login = ws.auth.browser_start(None).await?;
     // Loopback only, and only while a sign-in is in progress.
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, REDIRECT_PORT))
         .await
@@ -514,31 +658,88 @@ async fn auth_browser(State(app): S, Json(b): Json<ConnectBody>) -> Api {
             return;
         };
         let outcome = async {
-            // The SDK serves the redirect and checks `state`; five minutes to finish.
+            // The SDK serves the redirect and checks `state`.
             let code =
-                tokio::time::timeout(Duration::from_secs(300), login.wait_for_redirect(&listener))
+                tokio::time::timeout(app2.sign_in_time(), login.wait_for_redirect(&listener))
                     .await
                     .map_err(|_| anyhow!("the sign-in was not finished in time"))??;
             drop(listener);
             ws.auth.browser_finish(login, &code).await
         }
         .await;
-        match outcome {
-            Ok(()) => {
-                // Signed in even if attaching fails; that error shows in the UI.
-                let attached = app2.sync_token(&name).await;
-                ws.set_error(attached.as_ref().err().map(|e| format!("{e:#}")));
-                ws.sign_in.store(SIGN_IN_DONE, Ordering::Relaxed);
-                tracing::info!("{name}: signed in with the browser");
-            }
-            Err(e) => {
-                tracing::info!("{name}: browser sign-in was not completed: {e:#}");
-                ws.set_error(Some(format!("{e:#}")));
-                ws.sign_in.store(SIGN_IN_FAILED, Ordering::Relaxed);
-            }
-        }
+        signed_in(&app2, &name, outcome).await;
     });
     Ok(Json(json!({"url": url})))
+}
+
+/// Where the browser comes back to after signing in to Databricks, behind a hub. The
+/// request arrives from Databricks' page, so what proves it is ours is the `state`
+/// that only the sign-in we started carries.
+async fn auth_callback(State(app): S, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    // Nothing from the request is echoed back.
+    let page = |status: StatusCode, text: &'static str| {
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response()
+    };
+    let state = q.get("state").map(String::as_bytes).unwrap_or_default();
+    let ours = {
+        let Ok(mut waiting) = app.returning.lock() else {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, "Sign-in failed.");
+        };
+        // Left waiting if wrong: a guess must not end someone's sign-in.
+        let matches = waiting
+            .as_ref()
+            .is_some_and(|(_, login, ..)| same(login.state().as_bytes(), state));
+        if matches {
+            app.finishing.store(true, Ordering::Relaxed);
+            waiting.take()
+        } else {
+            None
+        }
+    };
+    let Some((name, login, started, mine)) = ours else {
+        return page(
+            StatusCode::BAD_REQUEST,
+            "This is not the sign-in that is being waited for.",
+        );
+    };
+    // Lowered however this ends, even if the browser gives up waiting.
+    struct Finishing<'a>(&'a AtomicBool);
+    impl Drop for Finishing<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    let _finishing = Finishing(&app.finishing);
+    let _signing = app.signing.lock().await;
+    let outcome = match q.get("code") {
+        // A token was pasted, or another sign-in asked for, since this one set out.
+        _ if app.asked.load(Ordering::Relaxed) != mine => {
+            Err(anyhow!("another sign-in was started in its place"))
+        }
+        _ if started.elapsed() > app.sign_in_time() => {
+            Err(anyhow!("the sign-in was not finished in time"))
+        }
+        Some(code) => match app.workspace(Some(&name)) {
+            Ok((_, ws)) => ws.auth.browser_finish(login, code).await,
+            Err(e) => Err(e),
+        },
+        // Refused on Databricks' page, or not allowed for this app.
+        None => Err(anyhow!("Databricks did not sign you in")),
+    };
+    let ok = outcome.is_ok();
+    signed_in(&app, &name, outcome).await;
+    match ok {
+        true => page(StatusCode::OK, "Signed in. You can close this tab."),
+        false => page(
+            StatusCode::BAD_REQUEST,
+            "Sign-in failed. Return to the notebook.",
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1326,6 +1527,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/status", get(status))
         .route("/api/auth/connect", post(auth_connect))
         .route("/api/auth/browser", post(auth_browser))
+        .route("/api/auth/callback", get(auth_callback))
         .route("/api/py/run", post(py_run))
         .route("/api/py/stop", post(py_stop))
         .route("/py/sql", post(py_sql))

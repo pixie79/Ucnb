@@ -116,6 +116,15 @@ impl Hub {
                 "hub mode needs to know who is asking: [hub.alb] behind an AWS load balancer, or user_header under [hub], the header in which the proxy in front names the signed-in person"
             ),
         };
+        // Read as an address, not as text: "http://localhost.example.com" is not local.
+        if let Some(url) = &cfg.hub.public_url
+            && !reqwest::Url::parse(url).is_ok_and(|u| {
+                let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost"));
+                u.scheme() == "https" || (u.scheme() == "http" && local)
+            })
+        {
+            bail!("hub mode: public_url must be an https address: sign-in codes come back to it");
+        }
         // One shared sign-in would give everyone that person's access to the data.
         if let Some((name, _)) = cfg.workspaces.iter().find(|(_, w)| w.profile.is_some()) {
             bail!(
@@ -469,7 +478,10 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
         let path = req.uri().path();
         // The browser sends the person's sign-in with every request, whichever site
         // asked for it, so a request that another site caused must not act as them.
-        if path.starts_with("/api/") || req.method() != Method::GET {
+        // Coming back from Databricks' sign-in page is the one call another site is
+        // meant to cause; the session checks it is the sign-in it started.
+        let returning = path == "/api/auth/callback" && req.method() == Method::GET;
+        if !returning && (path.starts_with("/api/") || req.method() != Method::GET) {
             let other_site = text("sec-fetch-site")
                 .is_some_and(|s| s != "same-origin" && s != "none")
                 || text("origin")
