@@ -1503,7 +1503,7 @@ async fn dbx_save(State(app): S, Json(b): Json<DbxSave>) -> Api {
 }
 
 /// Large enough for a notebook with long generated SQL.
-const BODY_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Job mode's whole server: the callback a Python cell reaches data by.
 pub fn python_router(app: Arc<App>) -> Router {

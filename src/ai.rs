@@ -146,7 +146,7 @@ pub fn converse_url(ai: &Ai) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-/// Sign a Bedrock request with AWS keys (Signature Version 4).
+/// Sign a request to an AWS service with AWS keys (Signature Version 4).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sign(
     req: reqwest::RequestBuilder,
@@ -160,12 +160,17 @@ pub(crate) fn sign(
 ) -> Result<reqwest::RequestBuilder> {
     use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
     let identity = keys.clone().into();
+    let mut settings = SigningSettings::default();
+    if service == "s3" {
+        // S3 alone wants the body's checksum sent as a header of its own.
+        settings.payload_checksum_kind = aws_sigv4::http_request::PayloadChecksumKind::XAmzSha256;
+    }
     let params = aws_sigv4::sign::v4::SigningParams::builder()
         .identity(&identity)
         .region(region)
         .name(service)
         .time(std::time::SystemTime::now())
-        .settings(SigningSettings::default())
+        .settings(settings)
         .build()?
         .into();
     let host = match url.port() {

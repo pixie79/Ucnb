@@ -522,6 +522,35 @@ oauth_client_id = "your-app-client-id"
 The tokens stay in the person's session, in memory, and go when the
 session stops.
 
+### Notebooks that outlive a session
+
+A stopped session loses its files. Give the hub a bucket and it keeps
+each person's notebooks there, in a folder of their own:
+
+```toml
+[hub.notebooks]
+bucket = "ucnb-notebooks"
+region = "eu-west-1"
+prefix = "notebooks"
+```
+
+- The notebook list, open and save in the page then go to the bucket.
+  Nothing changes for the person, except that their notebooks are there
+  next time.
+- **Only the hub touches the bucket.** Sessions are never given a way in,
+  so one person's Python cannot read another's notebooks. Give the
+  hub's role `s3:ListBucket` on the bucket and `s3:GetObject` and
+  `s3:PutObject` under the prefix, and give the session's role nothing
+  there.
+- A notebook is stored as an ordinary `.ipynb` file at
+  `<prefix>/<person>/<name>`, with characters other than letters,
+  digits, `.` and `-` written as `_` and two hex digits
+  (`alice_40example.com/Sales_20report.ipynb`).
+- Results are not in a saved notebook unless its author ticked "Keep
+  results".
+- `endpoint` points at another store that speaks the S3 API (MinIO, R2).
+  On AWS, use a bucket name without dots.
+
 ### Where sessions run
 
 Without more settings, sessions are processes on the hub's machine,
@@ -576,8 +605,9 @@ What to know, wherever sessions run:
   `profile`, since that would give everyone one person's access. On ECS,
   keep Databricks credentials out of the task definition for the same
   reason.
-- A stopped session loses its tables and its files. Save notebooks to
-  the Databricks workspace from the notebook.
+- A stopped session loses its tables and its files. Notebooks are kept
+  if the hub has a bucket for them (above); otherwise save them to the
+  Databricks workspace from the notebook.
 - `GET /hub/status` returns how many sessions and spares are running.
 
 ## Genie cells

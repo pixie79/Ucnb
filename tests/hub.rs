@@ -827,3 +827,216 @@ fn hex(text: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
         .collect()
 }
+
+/// With a bucket for notebooks, the hub keeps each person's in a folder of their own
+/// and answers the page's notebook calls itself: no session is needed for them, and a
+/// notebook outlives the session it was written in.
+#[tokio::test(flavor = "multi_thread")]
+async fn notebooks_are_kept_in_a_bucket_by_the_hub() {
+    use axum::extract::{Path, Query, State};
+    use axum::http::HeaderMap;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    type Bucket = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+    fn signed(headers: &HeaderMap) -> Result<(), StatusCode> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        // S3 wants the body's checksum as a header, and signed.
+        match auth.contains("/eu-west-1/s3/aws4_request")
+            && auth.contains("x-amz-content-sha256")
+            && headers.contains_key("x-amz-content-sha256")
+        {
+            true => Ok(()),
+            false => Err(StatusCode::FORBIDDEN),
+        }
+    }
+    async fn list(
+        State(bucket): State<Bucket>,
+        headers: HeaderMap,
+        Query(q): Query<BTreeMap<String, String>>,
+    ) -> Result<String, StatusCode> {
+        signed(&headers)?;
+        assert_eq!(q["list-type"], "2");
+        // One to a page, so that the next page is asked for.
+        let keys: Vec<String> = bucket
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(&q["prefix"]))
+            .cloned()
+            .collect();
+        let from: usize = q
+            .get("continuation-token")
+            .map_or(0, |t| t.parse().unwrap());
+        let mut xml = String::from("<ListBucketResult>");
+        if let Some(key) = keys.get(from) {
+            xml += &format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+        }
+        if from + 1 < keys.len() {
+            xml += &format!(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>{}</NextContinuationToken>",
+                from + 1
+            );
+        }
+        Ok(xml + "</ListBucketResult>")
+    }
+    async fn get(
+        State(bucket): State<Bucket>,
+        headers: HeaderMap,
+        Path(key): Path<String>,
+    ) -> Result<Vec<u8>, (StatusCode, &'static str)> {
+        signed(&headers).map_err(|s| (s, ""))?;
+        bucket.lock().unwrap().get(&key).cloned().ok_or((
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchKey</Code></Error>",
+        ))
+    }
+    async fn put(
+        State(bucket): State<Bucket>,
+        headers: HeaderMap,
+        Path(key): Path<String>,
+        body: axum::body::Bytes,
+    ) -> Result<(), StatusCode> {
+        signed(&headers)?;
+        bucket.lock().unwrap().insert(key, body.to_vec());
+        Ok(())
+    }
+    let bucket: Bucket = Default::default();
+    let s3 = axum::Router::new()
+        .route("/team-notebooks", axum::routing::get(list))
+        .route("/team-notebooks/", axum::routing::get(list))
+        .route("/team-notebooks/{*key}", axum::routing::get(get).put(put))
+        .with_state(bucket.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, s3).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[hub]\nlisten = \"127.0.0.1:{port}\"\nuser_header = \"x-user\"\n[hub.notebooks]\nbucket = \"team-notebooks\"\nregion = \"eu-west-1\"\nprefix = \"nb\"\nendpoint = \"http://127.0.0.1:{s3_port}\"\n"),
+    )
+    .unwrap();
+    let hub = Hub {
+        child: std::process::Command::new(env!("CARGO_BIN_EXE_ucnb"))
+            .arg("hub")
+            .arg("--config")
+            .arg(&config)
+            .env("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+            .env(
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            )
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_PROFILE")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .spawn()
+            .unwrap(),
+        base: format!("http://127.0.0.1:{port}"),
+        http: reqwest::Client::new(),
+    };
+    hub.settles(0, 0).await;
+    let call = |method: reqwest::Method,
+                user: &'static str,
+                path: &'static str,
+                body: Option<serde_json::Value>| {
+        let mut req = hub
+            .http
+            .request(method, format!("{}{path}", hub.base))
+            .header("x-user", user);
+        if let Some(body) = body {
+            req = req
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+        async move {
+            let res = req.send().await.unwrap();
+            let status = res.status();
+            (
+                status,
+                res.json::<serde_json::Value>().await.unwrap_or_default(),
+            )
+        }
+    };
+    use reqwest::Method as M;
+    let cells = |sql: &str| serde_json::json!({"cells": [{"kind": "sql", "source": sql}]});
+
+    assert_eq!(
+        call(M::GET, "alice@example.com", "/api/notebooks", None)
+            .await
+            .1,
+        serde_json::json!([])
+    );
+    for (name, sql) in [
+        ("/api/notebooks/Sales%20report.ipynb", "SELECT 1"),
+        ("/api/notebooks/b.ipynb", "SELECT 2"),
+    ] {
+        let (status, said) = call(M::PUT, "alice@example.com", name, Some(cells(sql))).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    // In her folder, as a notebook file, under names every store writes the same way.
+    {
+        let bucket = bucket.lock().unwrap();
+        assert_eq!(
+            bucket.keys().collect::<Vec<_>>(),
+            [
+                "nb/alice_40example.com/Sales_20report.ipynb",
+                "nb/alice_40example.com/b.ipynb"
+            ]
+        );
+        let file: serde_json::Value =
+            serde_json::from_slice(&bucket["nb/alice_40example.com/b.ipynb"]).unwrap();
+        assert_eq!(file["nbformat"], 4);
+    }
+    assert_eq!(
+        call(M::GET, "alice@example.com", "/api/notebooks", None)
+            .await
+            .1,
+        serde_json::json!(["Sales report.ipynb", "b.ipynb"])
+    );
+    let (status, back) = call(
+        M::GET,
+        "alice@example.com",
+        "/api/notebooks/Sales%20report.ipynb",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, back["cells"][0]["source"].as_str()),
+        (StatusCode::OK, Some("SELECT 1"))
+    );
+
+    // Bob has none of them, by any name.
+    assert_eq!(
+        call(M::GET, "bob@example.com", "/api/notebooks", None)
+            .await
+            .1,
+        serde_json::json!([])
+    );
+    for path in [
+        "/api/notebooks/b.ipynb",
+        "/api/notebooks/..%2Falice_40example.com%2Fb.ipynb",
+    ] {
+        let (status, said) = call(M::GET, "bob@example.com", path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    }
+    // And someone whose name looks like a path gets a folder of their own, not hers.
+    assert_eq!(
+        call(M::GET, "alice@example.com/../x", "/api/notebooks", None)
+            .await
+            .1,
+        serde_json::json!([])
+    );
+
+    // None of it started a session.
+    hub.settles(0, 0).await;
+}
