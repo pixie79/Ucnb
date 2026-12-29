@@ -75,8 +75,9 @@ impl Infra {
 }
 
 /// Seconds a Lambda job must end before the function's own limit, so that it is ucnb
-/// that says "timeout" and not Lambda that kills it without a word.
-const LAMBDA_MARGIN: u64 = 5;
+/// that says "timeout" and not Lambda that kills it without a word: time to write the
+/// run's record (`history::WRITE_LIMIT`) and to report, with some to spare.
+pub const LAMBDA_MARGIN: u64 = 10;
 
 /// A schedule's name: the job's, with the one character a name may not hold swapped.
 fn schedule_name(job: &str) -> String {
@@ -220,6 +221,10 @@ pub fn problems(infra: &Infra, jobs: &BTreeMap<String, Job>) -> Vec<String> {
         (Some(Platform::Lambda), None, _) | (Some(Platform::Fargate), _, None) => out.push(
             "infra/platform.yaml: fold_history names a platform that has no section".to_owned(),
         ),
+        (Some(Platform::Lambda), Some(lambda), _) if lambda.timeout < LAMBDA_MARGIN + 30 => out.push(format!(
+            "infra/platform.yaml: fold_history: lambda needs a function with a timeout of at least {} seconds",
+            LAMBDA_MARGIN + 30
+        )),
         _ => {}
     }
     if !group_ok || group == "default" {
@@ -285,7 +290,14 @@ fn fold_schedule(infra: &Infra) -> Result<Option<Value>> {
     let Some(platform) = infra.fold_history else {
         return Ok(None);
     };
-    let args = ["--job", FOLD, "--timeout", "600", "jobs", "fold"];
+    // Ten minutes, or what the function allows: its own limit would end the fold
+    // unheard, where ucnb's ends it with a record of why.
+    let timeout = match (platform, &infra.lambda) {
+        (Platform::Lambda, Some(lambda)) => lambda.timeout.saturating_sub(LAMBDA_MARGIN).min(600),
+        _ => 600,
+    };
+    let timeout = timeout.to_string();
+    let args = ["--job", FOLD, "--timeout", &timeout, "jobs", "fold"];
     schedule(
         infra,
         FOLD,

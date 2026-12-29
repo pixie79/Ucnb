@@ -162,7 +162,11 @@ enum Command {
 }
 
 /// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
-async fn jobs(action: &JobsAction, config: Option<&std::path::Path>) -> Result<()> {
+async fn jobs(
+    action: &JobsAction,
+    config: Option<&std::path::Path>,
+    memory_limit: Option<&str>,
+) -> Result<()> {
     use ucnb::schedule::{Infra, Scheduler};
     let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
         action
@@ -174,7 +178,7 @@ async fn jobs(action: &JobsAction, config: Option<&std::path::Path>) -> Result<(
         // So that this run, too, leaves its record.
         let _ = HISTORY.set(history.clone());
         let place = ucnb::history::Place::open(&history).await?;
-        let (runs, days) = ucnb::history::fold(&place).await?;
+        let (runs, days) = ucnb::history::fold(&place, memory_limit).await?;
         eprintln!("{runs} run(s) folded into {days} day file(s)");
         return Ok(());
     };
@@ -337,7 +341,15 @@ async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     if let Some(Command::Jobs { action }) = &args.command {
-        return jobs(action, args.config.as_deref()).await;
+        // A named run of any of these leaves its record like any other job, if the
+        // config says where. (Checking job files needs no config, so none is no error.)
+        if args.job.is_some()
+            && let Ok(cfg) = Config::load(args.config.as_deref())
+            && let Some(history) = cfg.history
+        {
+            let _ = HISTORY.set(history);
+        }
+        return jobs(action, args.config.as_deref(), args.memory_limit.as_deref()).await;
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

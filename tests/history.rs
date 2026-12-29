@@ -116,21 +116,40 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
         text(&folded.stderr)
     );
     assert!(records(&history).is_empty());
-    let day = std::fs::read_dir(history.join("days"))
+    // The date's folder, and the Parquet files in it.
+    let date = std::fs::read_dir(history.join("days"))
         .unwrap()
         .flatten()
         .next()
         .unwrap()
         .path();
-    assert_eq!(day.extension().unwrap(), "parquet");
+    let files = || -> Vec<std::path::PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(&date)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    };
+    let first = files();
+    assert!(
+        first.len() == 1 && first[0].extension().unwrap() == "parquet",
+        "{first:?}"
+    );
 
-    // More runs, and the stray record again: the day's file takes the new ones and does
-    // not count the stray twice.
+    // More runs; the stray record again; and a second copy of the day's file, as two
+    // folds at once can leave behind. The next fold makes one file of it all, taking
+    // the new runs and counting none twice.
     std::fs::write(&again_path, again_bytes).unwrap();
+    std::fs::copy(&first[0], date.join("00000000000000-twin.parquet")).unwrap();
     let more = ucnb(&config, &["--job", "trading/prices", "sql", "SELECT 3"]);
     assert!(more.status.success());
     assert!(ucnb(&config, &["jobs", "fold"]).status.success());
     assert!(records(&history).is_empty());
+    let now = files();
+    assert!(now.len() == 1 && !first.contains(&now[0]), "{now:?}");
+    let day = &now[0];
     let table = format!(
         "SELECT job, status, count(*) AS runs, count(DISTINCT run) AS distinct_runs, min(ended >= started) AS in_order FROM read_parquet('{}') GROUP BY ALL ORDER BY job, status",
         day.to_string_lossy().replace('\\', "/")
@@ -165,6 +184,46 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
     assert!(
         idle.status.success() && text(&idle.stderr).contains("0 run(s) folded into 0 day file(s)")
     );
+    // A named run of another `jobs` command leaves its record too.
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("jobs")).unwrap();
+    let checked = ucnb(
+        &config,
+        &[
+            "--job",
+            "ci/check",
+            "jobs",
+            "check",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert!(checked.status.success(), "{}", text(&checked.stderr));
+    let found = records(&history);
+    assert_eq!(
+        (found.len(), found[0]["job"].as_str()),
+        (1, Some("ci/check"))
+    );
+
+    // Records that cannot be read are an error, not an empty history.
+    let broken = dir.path().join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("runs"), "not a folder").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[history]\nurl = \"{}\"\n",
+            broken.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let unreadable = ucnb(&config, &["jobs", "fold"]);
+    assert!(
+        !unreadable.status.success() && text(&unreadable.stderr).contains("cannot read"),
+        "{}",
+        text(&unreadable.stderr)
+    );
+
     // Without [history] there is nowhere to fold.
     std::fs::write(&config, "").unwrap();
     let nowhere = ucnb(&config, &["jobs", "fold"]);
@@ -299,7 +358,9 @@ async fn records_and_folds_work_in_a_bucket() {
     let keys: Vec<&String> = bucket.keys().collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!(
-        keys[0].starts_with("prod/history/days/20") && keys[0].ends_with(".parquet"),
+        keys[0].starts_with("prod/history/days/20")
+            && keys[0].ends_with(".parquet")
+            && keys[0].matches('/').count() == 4,
         "{keys:?}"
     );
     assert!(

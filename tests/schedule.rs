@@ -294,7 +294,7 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
             "{err}"
         );
         assert!(
-            err.contains("at least 5 seconds under") && err.contains("one or the other"),
+            err.contains("at least 10 seconds under") && err.contains("one or the other"),
             "{err}"
         );
     }

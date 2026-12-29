@@ -2,7 +2,7 @@
 //!
 //! A run that ends writes one small record (who, when, how it ended and why) under
 //! `runs/<date>/`. `ucnb jobs fold`, run hourly, gathers each date's records into one
-//! Parquet file, `days/<date>.parquet`, and removes them: a table of every run, however
+//! Parquet file under `days/<date>/` and removes them: a table of every run, however
 //! many there have been. A run the platform kills outright writes nothing, and its
 //! missing record is what says so.
 //!
@@ -90,27 +90,30 @@ impl Place {
         }
     }
 
-    /// The run records waiting to be folded, as `runs/<date>/<file>`.
-    async fn records(&self) -> Result<Vec<String>> {
+    /// Everything under `top` ("runs" or "days"), as `<top>/<date>/<file>`.
+    async fn names(&self, top: &str) -> Result<Vec<String>> {
         match self {
             Place::Dir(dir) => {
-                let mut found = Vec::new();
-                let Ok(dates) = std::fs::read_dir(dir.join("runs")) else {
-                    return Ok(found);
+                // Not there yet is empty; anything else that stops the reading is an
+                // error, so that a fold never reports success over records it could not see.
+                let read = |path: PathBuf| match std::fs::read_dir(&path) {
+                    Ok(entries) => entries
+                        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                        .collect::<Result<Vec<String>>>()
+                        .with_context(|| format!("cannot read {}", path.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
                 };
-                for date in dates.flatten() {
-                    for file in std::fs::read_dir(date.path())?.flatten() {
-                        found.push(format!(
-                            "runs/{}/{}",
-                            date.file_name().to_string_lossy(),
-                            file.file_name().to_string_lossy()
-                        ));
+                let mut found = Vec::new();
+                for date in read(dir.join(top))? {
+                    for file in read(dir.join(top).join(&date))? {
+                        found.push(format!("{top}/{date}/{file}"));
                     }
                 }
                 Ok(found)
             }
             Place::Bucket(bucket, prefix) => Ok(bucket
-                .list(&format!("{prefix}runs/"))
+                .list(&format!("{prefix}{top}/"))
                 .await?
                 .iter()
                 .filter_map(|key| key.strip_prefix(prefix.as_str()).map(str::to_owned))
@@ -196,25 +199,30 @@ pub fn record(
     ))
 }
 
+/// How long a run's end may wait for its record to be written.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
 /// Write one run's record, from wherever the run ends: the end of the job, or the
 /// thread that enforces its time limit while the job itself is stuck. So it takes its
-/// own thread and a small runtime of its own, and gives up after a short while: a run's
-/// end is never held up for long by its record.
+/// own thread and a small runtime of its own, and the caller waits no longer than
+/// `WRITE_LIMIT` for it, whatever the disk or the network is doing: a run's end is
+/// never held up for long by its record.
 pub fn write(cfg: &History, name: String, record: &Value) -> Result<()> {
     let (cfg, bytes) = (cfg.clone(), serde_json::to_vec(record)?);
+    let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
+        let written = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?
-            .block_on(async {
-                let put = async { Place::open(&cfg).await?.put(&name, bytes).await };
-                tokio::time::timeout(Duration::from_secs(15), put)
-                    .await
-                    .context("it took too long")?
-            })
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("the writer failed"))?
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|runtime| {
+                runtime.block_on(async { Place::open(&cfg).await?.put(&name, bytes).await })
+            });
+        // Nobody may be waiting any more.
+        let _ = done.send(written);
+    });
+    wait.recv_timeout(WRITE_LIMIT)
+        .map_err(|_| anyhow::anyhow!("it took longer than {} seconds", WRITE_LIMIT.as_secs()))?
 }
 
 /// The columns of the history, in order. Text unless said otherwise.
@@ -231,91 +239,152 @@ const COLUMNS: [(&str, &str); 10] = [
     ("version", "VARCHAR"),
 ];
 
-/// Gather the waiting records into each date's Parquet file. Returns how many records
-/// and how many dates. Safe to run again after a failure: a record already in the file
-/// is not added twice, and one written while this runs is taken next time.
-pub async fn fold(place: &Place) -> Result<(usize, usize)> {
+/// A date's folder name, and nothing else.
+fn is_date(text: &str) -> bool {
+    text.len() == 10 && text.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// What there is for each date: its files under `top`, by `<date>` then `<file>`.
+async fn by_date(place: &Place, top: &str, ending: &str) -> Result<BTreeMap<String, Vec<String>>> {
     let mut dates: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for name in place.records().await? {
-        let mut parts = name.split('/');
-        if let (Some("runs"), Some(date), Some(file)) = (parts.next(), parts.next(), parts.next())
-            && file.ends_with(".json")
-            && date.len() == 10
-            && date.chars().all(|c| c.is_ascii_digit() || c == '-')
+    for name in place.names(top).await? {
+        let mut parts = name.split('/').skip(1);
+        if let (Some(date), Some(file), None) = (parts.next(), parts.next(), parts.next())
+            && is_date(date)
+            && file.ends_with(ending)
         {
             dates.entry(date.to_owned()).or_default().push(name);
         }
     }
-    let scratch = std::env::temp_dir().join(format!("ucnb-fold-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch)?;
-    let folded = fold_dates(place, &dates, &scratch).await;
-    let _ = std::fs::remove_dir_all(&scratch);
-    Ok((folded?, dates.len()))
+    Ok(dates)
 }
 
-async fn fold_dates(
-    place: &Place,
-    dates: &BTreeMap<String, Vec<String>>,
-    scratch: &std::path::Path,
-) -> Result<usize> {
-    let mut count = 0;
-    for (date, names) in dates {
-        let day = format!("days/{date}.parquet");
-        let (old, new) = (scratch.join("old.parquet"), scratch.join("new.parquet"));
-        let mut rows = Vec::new();
-        for name in names {
-            // Gone since it was listed (another fold took it), or not a record: skipped.
-            if let Some(bytes) = place.get(name).await?
-                && let Ok(row) = serde_json::from_slice::<Value>(&bytes)
-                && row["run"].is_string()
-            {
-                rows.push(row);
-            }
-        }
-        let had = match place.get(&day).await? {
-            Some(bytes) => {
-                std::fs::write(&old, bytes)?;
-                true
-            }
-            None => false,
-        };
-        // A database of its own, in memory, that sees nothing but these two files.
-        let db = duckdb::Connection::open_in_memory()?;
-        let columns: Vec<String> = COLUMNS.iter().map(|(n, t)| format!("{n} {t}")).collect();
-        db.execute_batch(&format!("CREATE TABLE runs ({})", columns.join(", ")))?;
-        if had {
-            // By name: a file written before a column was added still folds.
-            db.execute_batch(&format!(
-                "INSERT INTO runs BY NAME SELECT * FROM read_parquet({})",
-                crate::sql::quote_lit(&old.to_string_lossy())
-            ))?;
-        }
-        let marks = vec!["?"; COLUMNS.len()].join(", ");
-        let mut insert = db.prepare(&format!("INSERT INTO runs VALUES ({marks})"))?;
-        for row in &rows {
-            let cells: Vec<Option<String>> = COLUMNS
-                .iter()
-                .map(|(name, _)| match &row[*name] {
-                    Value::Null => None,
-                    Value::String(text) => Some(text.clone()),
-                    other => Some(other.to_string()),
-                })
-                .collect();
-            insert.execute(duckdb::params_from_iter(cells))?;
-        }
-        db.execute_batch(&format!(
-            "COPY (SELECT DISTINCT ON (run) * FROM runs ORDER BY run, ended) TO {} (FORMAT PARQUET)",
-            crate::sql::quote_lit(&new.to_string_lossy())
-        ))?;
-        // The day's file first, the records after: a failure between leaves them to be
-        // folded again, never lost.
-        place.put(&day, std::fs::read(&new)?).await?;
-        for name in names {
-            place.delete(name).await?;
-        }
-        count += rows.len();
+/// Gather the waiting records into each date's Parquet file. Returns how many records
+/// and how many dates.
+///
+/// Nothing is ever written over. A date's new file is made from its waiting records
+/// and whatever files it already has, under a name of its own, and only then are those
+/// records and files removed. So two folds at once, or one that fails half way, can
+/// leave a run in two files for a while (the next fold makes them one again, and a
+/// reader takes one row per `run`) but can never lose one.
+pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<(usize, usize)> {
+    let waiting = by_date(place, "runs", ".json").await?;
+    if waiting.is_empty() {
+        return Ok((0, 0));
     }
-    Ok(count)
+    let mut days = by_date(place, "days", ".parquet").await?;
+    // A folder of this fold's own, that nobody else could have made or can look into.
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let scratch = std::env::temp_dir().join(format!("ucnb-fold-{random}"));
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&scratch)
+        .with_context(|| format!("cannot make {}", scratch.display()))?;
+    let mut count = 0;
+    let mut outcome = Ok(());
+    for (date, records) in &waiting {
+        let files = days.remove(date).unwrap_or_default();
+        match fold_date(
+            place,
+            date,
+            records,
+            &files,
+            &scratch,
+            &random,
+            memory_limit,
+        )
+        .await
+        {
+            Ok(rows) => count += rows,
+            Err(e) => {
+                outcome = Err(e.context(format!("folding {date}")));
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    outcome.map(|()| (count, waiting.len()))
+}
+
+async fn fold_date(
+    place: &Place,
+    date: &str,
+    records: &[String],
+    files: &[String],
+    scratch: &std::path::Path,
+    random: &str,
+    memory_limit: Option<&str>,
+) -> Result<usize> {
+    let mut rows = Vec::new();
+    for name in records {
+        // Gone since it was listed (another fold took it), or not a record: skipped.
+        if let Some(bytes) = place.get(name).await?
+            && let Ok(row) = serde_json::from_slice::<Value>(&bytes)
+            && row["run"].is_string()
+        {
+            rows.push(row);
+        }
+    }
+    // A database of its own, in memory, that sees nothing but this fold's folder.
+    let db = duckdb::Connection::open_in_memory()?;
+    if let Some(limit) = memory_limit {
+        db.execute_batch(&format!(
+            "SET memory_limit = {}",
+            crate::sql::quote_lit(limit)
+        ))?;
+    }
+    let columns: Vec<String> = COLUMNS.iter().map(|(n, t)| format!("{n} {t}")).collect();
+    db.execute_batch(&format!("CREATE TABLE runs ({})", columns.join(", ")))?;
+    for (n, name) in files.iter().enumerate() {
+        // Gone since it was listed: another fold has it in a file of its own.
+        let Some(bytes) = place.get(name).await? else {
+            continue;
+        };
+        let old = scratch.join(format!("old-{n}.parquet"));
+        std::fs::write(&old, bytes)?;
+        // By name: a file written before a column was added still folds.
+        db.execute_batch(&format!(
+            "INSERT INTO runs BY NAME SELECT * FROM read_parquet({})",
+            crate::sql::quote_lit(&old.to_string_lossy())
+        ))?;
+    }
+    let marks = vec!["?"; COLUMNS.len()].join(", ");
+    let mut insert = db.prepare(&format!("INSERT INTO runs VALUES ({marks})"))?;
+    for row in &rows {
+        let cells: Vec<Option<String>> = COLUMNS
+            .iter()
+            .map(|(name, _)| match &row[*name] {
+                Value::Null => None,
+                Value::String(text) => Some(text.clone()),
+                other => Some(other.to_string()),
+            })
+            .collect();
+        insert.execute(duckdb::params_from_iter(cells))?;
+    }
+    let new = scratch.join("new.parquet");
+    db.execute_batch(&format!(
+        "COPY (SELECT DISTINCT ON (run) * FROM runs ORDER BY run, ended) TO {} (FORMAT PARQUET)",
+        crate::sql::quote_lit(&new.to_string_lossy())
+    ))?;
+    // The new file first, under a name no other fold will use; what it was made from
+    // after. A failure between leaves a run in two places, never in none.
+    let stamp: String = utc(SystemTime::now())
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    place
+        .put(
+            &format!("days/{date}/{stamp}-{random}.parquet"),
+            std::fs::read(&new)?,
+        )
+        .await?;
+    for name in files.iter().chain(records) {
+        place.delete(name).await?;
+    }
+    Ok(rows.len())
 }
 
 #[cfg(test)]
