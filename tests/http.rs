@@ -965,9 +965,19 @@ fn a_cancel_is_never_lost() {
                 .map_err(|e| e.to_string())
         });
         std::thread::sleep(std::time::Duration::from_micros(i * 7 % 900));
+        let started = std::time::Instant::now();
         while !engine.cancel("q") {
+            // A query that ended by itself, or never came to be listed, fails the test
+            // here and does not hang it.
+            assert!(
+                !query.is_finished(),
+                "run {i} ended before it could be cancelled"
+            );
+            assert!(started.elapsed().as_secs() < 10, "run {i} never started");
             std::thread::yield_now();
         }
+        // Asked twice, as an impatient person does: still one thread seeing it through.
+        engine.cancel("q");
         let asked = std::time::Instant::now();
         while !query.is_finished() {
             assert!(
@@ -977,5 +987,17 @@ fn a_cancel_is_never_lost() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(query.join().unwrap().unwrap_err(), "Query cancelled.");
+    }
+    // Each cancel's thread ended with its query: none of the 200 is left.
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let threads: usize = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap();
+        assert!(threads < 100, "{threads} threads are still running");
     }
 }

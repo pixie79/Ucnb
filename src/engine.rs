@@ -40,7 +40,9 @@ impl QueryResult {
 }
 
 /// Per running query: DuckDB's interrupt, and a flag for work done before DuckDB starts.
-type Running = Mutex<HashMap<String, (Arc<InterruptHandle>, Arc<std::sync::atomic::AtomicBool>)>>;
+/// Shared with the thread that sees a cancel through (see `cancel`).
+type Running =
+    Arc<Mutex<HashMap<String, (Arc<InterruptHandle>, Arc<std::sync::atomic::AtomicBool>)>>>;
 
 pub struct Engine {
     root: Mutex<Connection>,
@@ -138,7 +140,7 @@ impl Engine {
             archives,
             fetchers: Mutex::default(),
             max_rows,
-            running: Mutex::default(),
+            running: Default::default(),
             vars: Mutex::default(),
         })
     }
@@ -314,17 +316,26 @@ impl Engine {
         let Some((handle, stop)) = entry else {
             return false;
         };
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let first = !stop.swap(true, std::sync::atomic::Ordering::Relaxed);
         handle.interrupt();
         // DuckDB only stops a statement that is running: an interrupt that lands in the
         // instant before it starts is lost, and the query would then run to its end.
-        // So keep asking until this run is over (it holds the other copies of `stop`).
-        std::thread::spawn(move || {
-            while Arc::strong_count(&stop) > 1 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                handle.interrupt();
-            }
-        });
+        // So the first cancel of a run keeps asking until that run is no longer listed
+        // (the same id may by then belong to a later run, which is left alone).
+        if first {
+            let (running, id) = (Arc::clone(&self.running), id.to_owned());
+            std::thread::spawn(move || {
+                let listed = || {
+                    running
+                        .lock()
+                        .is_ok_and(|map| map.get(&id).is_some_and(|(_, s)| Arc::ptr_eq(s, &stop)))
+                };
+                while listed() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    handle.interrupt();
+                }
+            });
+        }
         true
     }
 
