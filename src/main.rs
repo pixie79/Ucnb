@@ -763,6 +763,8 @@ async fn ask_genie(
         return Ok(());
     };
     eprintln!("\nGenie ran this on Databricks:\n{sql}\n");
+    // For the run's record: the tables are Genie's, not the local copy of its answer.
+    ucnb::lineage::note_elsewhere(sql);
     let result = dbx::genie_result(&api, &reqwest::Client::new(), &space.space_id, &answer).await?;
     if result.truncated {
         tracing::warn!("the result was cut short at {} rows", result.rows.len());

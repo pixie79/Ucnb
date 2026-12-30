@@ -48,6 +48,27 @@ pub fn note(conn: &Connection, statement: &str) {
     }
 }
 
+/// Note what SQL that ran somewhere else read: Genie's, on Databricks. Read with a
+/// DuckDB of its own, and never run.
+pub fn note_elsewhere(sql: &str) {
+    if ON.load(Ordering::Relaxed) {
+        let reads = elsewhere(sql);
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .extend(reads);
+    }
+}
+
+/// shortcut: Databricks SQL is read by DuckDB's parser with backticks turned into
+/// double quotes; a query in syntax DuckDB does not share adds nothing. Use a
+/// Databricks-dialect parser if Genie jobs need their lineage to be complete.
+fn elsewhere(sql: &str) -> Vec<String> {
+    Connection::open_in_memory()
+        .map(|conn| tables(&conn, &sql.replace('`', "\"")).0)
+        .unwrap_or_default()
+}
+
 /// A table's name in its parts, so that a dot inside quotes stays in its part.
 type Name = Vec<String>;
 
@@ -78,7 +99,10 @@ impl Found {
             let lower: Vec<String> = name.iter().map(|part| part.to_lowercase()).collect();
             let (bare, before) = lower.split_last().expect("a name has a part");
             let unqualified = matches!(before.join(".").as_str(), "" | "temp" | "temp.main");
-            !(unqualified && temporary.contains(bare))
+            // Nor is a Genie answer kept in local memory: its tables are noted from
+            // Genie's own SQL (`note_elsewhere`).
+            let genie = before.is_empty() && crate::sql::is_genie_table(bare);
+            !(unqualified && temporary.contains(bare)) && !genie
         };
         let text = |names: &mut Vec<Name>| {
             names.retain(real);
@@ -452,6 +476,21 @@ mod tests {
         assert_eq!(
             of("SELECT * FROM read_parquet('s3://b/x.parquet')").0,
             names(&[])
+        );
+    }
+
+    #[test]
+    fn genie_reads_what_its_own_sql_names_not_the_local_copy() {
+        assert_eq!(
+            elsewhere(
+                "SELECT `s`.sport, sum(b.stake) FROM `prod`.`bets`.`placed` b JOIN prod.ref.sports AS `s` USING (sport) GROUP BY ALL"
+            ),
+            names(&["prod.bets.placed", "prod.ref.sports"])
+        );
+        assert_eq!(elsewhere("SHOW TBLPROPERTIES x"), names(&[]));
+        assert_eq!(
+            of("SELECT * FROM genie_answer JOIN t USING (i)").0,
+            names(&["t"])
         );
     }
 
