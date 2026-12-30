@@ -395,6 +395,10 @@ impl Engine {
                 self.check_select(conn, s)?;
             }
         }
+        // For the run's record: what this job's SQL reads and writes.
+        for s in &statements {
+            crate::lineage::note(conn, s);
+        }
         let last = statements.pop().context("nothing to run")?;
         for s in &statements {
             halted()?;

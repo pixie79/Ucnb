@@ -187,6 +187,7 @@ pub fn record(
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
     let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let at = utc(started);
+    let (reads, writes) = crate::lineage::seen();
     // Only what a key may hold: see `Bucket`. A job's name is `domain/job`.
     let file: String = format!(
         "{}__{}-{random}",
@@ -213,6 +214,8 @@ pub fn record(
             "ended": utc(ended),
             "seconds": ended.duration_since(started).map_or(0.0, |d| (d.as_secs_f64() * 10.0).round() / 10.0),
             "peak_memory_mb": peak_memory_mb,
+            "reads": reads,
+            "writes": writes,
             "platform": platform(),
             "version": env!("CARGO_PKG_VERSION"),
         }),
@@ -246,7 +249,7 @@ pub fn write(cfg: &History, name: String, record: &Value) -> Result<()> {
 }
 
 /// The columns of the history, in order. Text unless said otherwise.
-const COLUMNS: [(&str, &str); 10] = [
+const COLUMNS: [(&str, &str); 12] = [
     ("job", "VARCHAR"),
     ("run", "VARCHAR"),
     ("status", "VARCHAR"),
@@ -257,6 +260,9 @@ const COLUMNS: [(&str, &str); 10] = [
     ("peak_memory_mb", "BIGINT"),
     ("platform", "VARCHAR"),
     ("version", "VARCHAR"),
+    // Added in 0.15: NULL for a run recorded before.
+    ("reads", "VARCHAR[]"),
+    ("writes", "VARCHAR[]"),
 ];
 
 /// A date's folder name, and nothing else.
@@ -423,8 +429,15 @@ async fn fold_date(
             crate::sql::quote_lit(&old.to_string_lossy())
         ))?;
     }
-    let marks = vec!["?"; COLUMNS.len()].join(", ");
-    let mut insert = db.prepare(&format!("INSERT INTO runs VALUES ({marks})"))?;
+    // Every value arrives as text; a list arrives as JSON text.
+    let marks: Vec<&str> = COLUMNS
+        .iter()
+        .map(|(_, kind)| match kind.ends_with("[]") {
+            true => "from_json(?::JSON, '[\"VARCHAR\"]')",
+            false => "?",
+        })
+        .collect();
+    let mut insert = db.prepare(&format!("INSERT INTO runs VALUES ({})", marks.join(", ")))?;
     for row in &rows {
         let cells: Vec<Option<String>> = COLUMNS
             .iter()
