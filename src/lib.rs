@@ -9,6 +9,7 @@ pub mod dbx;
 pub mod ecs;
 pub mod engine;
 pub mod extensions;
+pub mod history;
 pub mod hub;
 pub mod ipynb;
 pub mod job;

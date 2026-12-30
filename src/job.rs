@@ -153,6 +153,7 @@ pub fn run_notebook(
     for (i, cell) in nb.cells.iter().enumerate() {
         let n = i + 1;
         let mut step = || -> Result<bool> {
+            crate::engine::halted()?;
             if let (Kind::Python, Some(py)) = (&cell.kind, python.as_mut()) {
                 if cell.source.trim().is_empty() {
                     return Ok(false);

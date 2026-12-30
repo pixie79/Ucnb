@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 
 use crate::{Args, Command, EXIT_OUT_OF_MEMORY, EXIT_TIMEOUT};
 
-/// Kept back from Lambda's own deadline, so ucnb stops the job and says why first.
-const MARGIN: Duration = Duration::from_secs(5);
+/// Kept back from Lambda's own deadline, so ucnb stops the job, records how it ended
+/// (`history::WRITE_LIMIT`) and says why, all before Lambda would end it unheard.
+const MARGIN: Duration = Duration::from_secs(ucnb::schedule::LAMBDA_MARGIN);
 /// DuckDB's share of the function's memory; the rest is for ucnb and the system.
 const MEMORY_SHARE: u64 = 70;
 
@@ -142,7 +143,12 @@ async fn invoke(
     let job = matches!(
         parsed.command,
         Some(
-            Command::Sql { .. } | Command::Run { .. } | Command::Ask { .. } | Command::Genie { .. }
+            Command::Sql { .. }
+                | Command::Run { .. }
+                | Command::Ask { .. }
+                | Command::Genie { .. }
+                // Housekeeping the platform schedules like any job.
+                | Command::Jobs { action: crate::JobsAction::Fold }
         )
     );
     if !job || parsed.example_config {

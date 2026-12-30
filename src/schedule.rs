@@ -33,7 +33,15 @@ pub struct Infra {
     pub lambda: Option<LambdaTarget>,
     #[serde(default)]
     pub fargate: Option<FargateTarget>,
+    /// Run `ucnb jobs fold` every hour on this platform, to gather the run history
+    /// into its daily files.
+    #[serde(default)]
+    pub fold_history: Option<Platform>,
 }
+
+/// The schedule that folds the run history. No job's schedule has this name: theirs
+/// all hold a `.` between domain and job.
+const FOLD: &str = "fold-history";
 
 /// The one function that runs every Lambda job; its size is the ceiling for them all.
 #[derive(Debug, Deserialize)]
@@ -67,8 +75,9 @@ impl Infra {
 }
 
 /// Seconds a Lambda job must end before the function's own limit, so that it is ucnb
-/// that says "timeout" and not Lambda that kills it without a word.
-const LAMBDA_MARGIN: u64 = 5;
+/// that says "timeout" and not Lambda that kills it without a word: time to write the
+/// run's record (`history::WRITE_LIMIT`) and to report, with some to spare.
+pub const LAMBDA_MARGIN: u64 = 10;
 
 /// A schedule's name: the job's, with the one character a name may not hold swapped.
 fn schedule_name(job: &str) -> String {
@@ -208,6 +217,16 @@ pub fn problems(infra: &Infra, jobs: &BTreeMap<String, Job>) -> Vec<String> {
         && group
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    match (infra.fold_history, &infra.lambda, &infra.fargate) {
+        (Some(Platform::Lambda), None, _) | (Some(Platform::Fargate), _, None) => out.push(
+            "infra/platform.yaml: fold_history names a platform that has no section".to_owned(),
+        ),
+        (Some(Platform::Lambda), Some(lambda), _) if lambda.timeout < LAMBDA_MARGIN + 30 => out.push(format!(
+            "infra/platform.yaml: fold_history: lambda needs a function with a timeout of at least {} seconds",
+            LAMBDA_MARGIN + 30
+        )),
+        _ => {}
+    }
     if !group_ok || group == "default" {
         // "default" is where everyone else's schedules are: ucnb would remove them.
         out.push(format!(
@@ -254,8 +273,65 @@ pub fn problems(infra: &Infra, jobs: &BTreeMap<String, Job>) -> Vec<String> {
 
 /// The schedule a job should have, as the Scheduler API takes it.
 fn wanted(name: &str, job: &Job, infra: &Infra) -> Result<Value> {
-    let args = job_args(name, job, &infra.job_root);
-    let mut target = match job.platform {
+    schedule(
+        infra,
+        name,
+        job_args(name, job, &infra.job_root),
+        job.platform,
+        job.memory_mb,
+        &aws_cron(&job.schedule).map_err(|e| anyhow!(e))?,
+        &job.timezone,
+        job.description.as_deref().unwrap_or_default(),
+    )
+}
+
+/// The hourly schedule that folds the run history, if the platform asks for one.
+fn fold_schedule(infra: &Infra) -> Result<Option<Value>> {
+    let Some(platform) = infra.fold_history else {
+        return Ok(None);
+    };
+    // Ten minutes, or what the function allows: its own limit would end the fold
+    // unheard, where ucnb's ends it with a record of why.
+    let timeout = match (platform, &infra.lambda) {
+        (Platform::Lambda, Some(lambda)) => lambda.timeout.saturating_sub(LAMBDA_MARGIN).min(600),
+        _ => 600,
+    };
+    let timeout = timeout.to_string();
+    const MEMORY_MB: u32 = 1024;
+    let mut args = vec!["--job", FOLD, "--timeout", &timeout];
+    // As for any job: 70% for DuckDB. In Lambda, ucnb takes it from the function's size.
+    let limit = format!("{}MB", MEMORY_MB * 7 / 10);
+    if platform == Platform::Fargate {
+        args.extend(["--memory-limit", &limit]);
+    }
+    args.extend(["jobs", "fold"]);
+    schedule(
+        infra,
+        FOLD,
+        args.into_iter().map(str::to_owned).collect(),
+        platform,
+        MEMORY_MB,
+        // Past the hour, when the runs that start on it have had time to end.
+        "cron(7 * * * ? *)",
+        "UTC",
+        "Gathers the run history into its daily files",
+    )
+    .map(Some)
+}
+
+/// One schedule: `ucnb` with these arguments, on this platform, at these times.
+#[allow(clippy::too_many_arguments)]
+fn schedule(
+    infra: &Infra,
+    name: &str,
+    args: Vec<String>,
+    platform: Platform,
+    memory_mb: u32,
+    expression: &str,
+    timezone: &str,
+    description: &str,
+) -> Result<Value> {
+    let mut target = match platform {
         Platform::Lambda => {
             let lambda = infra.lambda.as_ref().context("no lambda section")?;
             json!({
@@ -265,7 +341,7 @@ fn wanted(name: &str, job: &Job, infra: &Infra) -> Result<Value> {
         }
         Platform::Fargate => {
             let fargate = infra.fargate.as_ref().context("no fargate section")?;
-            let cpu = fargate_cpu(job.memory_mb).context("memory above 120 GB")?;
+            let cpu = fargate_cpu(memory_mb).context("memory above 120 GB")?;
             json!({
                 "Arn": fargate.cluster,
                 "EcsParameters": {
@@ -282,7 +358,7 @@ fn wanted(name: &str, job: &Job, infra: &Infra) -> Result<Value> {
                 "Input": json!({
                     "containerOverrides": [{"name": fargate.container, "command": args}],
                     "cpu": cpu.to_string(),
-                    "memory": job.memory_mb.to_string(),
+                    "memory": memory_mb.to_string(),
                 }).to_string(),
             })
         }
@@ -294,10 +370,10 @@ fn wanted(name: &str, job: &Job, infra: &Infra) -> Result<Value> {
     target["RetryPolicy"] = json!({"MaximumEventAgeInSeconds": 3600, "MaximumRetryAttempts": 3});
     Ok(json!({
         "GroupName": infra.schedule_group,
-        "ScheduleExpression": aws_cron(&job.schedule).map_err(|e| anyhow!(e))?,
-        "ScheduleExpressionTimezone": job.timezone,
+        "ScheduleExpression": expression,
+        "ScheduleExpressionTimezone": timezone,
         "State": "ENABLED",
-        "Description": job.description.as_deref().unwrap_or_default().chars().take(512).collect::<String>(),
+        "Description": description.chars().take(512).collect::<String>(),
         "FlexibleTimeWindow": {"Mode": "OFF"},
         "Target": target,
     }))
@@ -480,9 +556,12 @@ impl Scheduler {
         let mut there = self.names().await?;
         let mut steps = Vec::new();
         let mut same = 0;
+        let mut wanted_all = Vec::new();
         for (name, job) in jobs {
-            let schedule = schedule_name(name);
-            let want = wanted(name, job, infra)?;
+            wanted_all.push((schedule_name(name), wanted(name, job, infra)?));
+        }
+        wanted_all.extend(fold_schedule(infra)?.map(|want| (FOLD.to_owned(), want)));
+        for (schedule, want) in wanted_all {
             if !there.remove(&schedule) {
                 steps.push(Step::Create(schedule, want));
                 continue;

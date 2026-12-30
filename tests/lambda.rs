@@ -73,7 +73,7 @@ async fn each_event_runs_one_job_and_lambda_is_told_how_it_ended() {
                         return std::future::pending().await;
                     };
                     let deadline = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
-                        + Duration::from_secs(7);
+                        + Duration::from_secs(12);
                     let mut headers = HeaderMap::new();
                     headers.insert(
                         "lambda-runtime-aws-request-id",

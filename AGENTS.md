@@ -25,7 +25,8 @@ this way.
 | `src/job.rs`, `src/main.rs` | Job mode and the command line; the job status line and exit codes |
 | `src/jobs.rs` | Job files (`jobs/<domain>/<job>.yaml`): reading and checking them |
 | `src/hub.rs` | `ucnb hub`: one ucnb per signed-in person, started on demand, stopped when idle |
-| `src/store.rs` | The hub's notebook bucket: one folder per person, over the S3 API |
+| `src/store.rs` | A bucket over the S3 API, and the hub's notebooks in one: a folder per person |
+| `src/history.rs` | Run history: a record per named run, and `ucnb jobs fold` into daily Parquet |
 | `src/ecs.rs`, `src/alb.rs` | The hub's AWS edges: sessions as ECS tasks; checking a load balancer's signed sign-in token |
 | `src/schedule.rs` | `ucnb jobs plan` / `apply`: EventBridge Scheduler made to match the job files; `infra/platform.yaml` |
 | `src/timezones.txt` | Time zone names, written by `scripts/timezones.py` |

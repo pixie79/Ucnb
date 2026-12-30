@@ -90,6 +90,9 @@ enum JobsAction {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Gather the run records into one Parquet file per day (run this hourly). Needs
+    /// [history] in the config
+    Fold,
 }
 
 /// Exit codes a scheduler can tell apart; any other failure is 1.
@@ -159,10 +162,35 @@ enum Command {
 }
 
 /// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
-async fn jobs(action: &JobsAction) -> Result<()> {
+async fn jobs(
+    action: &JobsAction,
+    config: Option<&std::path::Path>,
+    memory_limit: Option<&str>,
+) -> Result<()> {
     use ucnb::schedule::{Infra, Scheduler};
     let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
-        action;
+        action
+    else {
+        let cfg = Config::load(config)?;
+        let history = cfg
+            .history
+            .context("ucnb jobs fold needs [history] in the config: where the run records are")?;
+        // So that this run, too, leaves its record.
+        let _ = HISTORY.set(history.clone());
+        let place = ucnb::history::Place::open(&history).await?;
+        let folded = ucnb::history::fold(&place, memory_limit).await?;
+        eprintln!(
+            "{} run(s) folded into {} day file(s)",
+            folded.runs, folded.days
+        );
+        if folded.left > 0 {
+            eprintln!(
+                "Warning: {} file(s) under runs/ are not run records and were left in place",
+                folded.left
+            );
+        }
+        return Ok(());
+    };
     let (jobs, mut problems) = ucnb::jobs::load(root)?;
     // The platform's settings are checked with the jobs whenever they are there, so a
     // job that does not fit is caught in review and not on deployment.
@@ -211,6 +239,7 @@ async fn main() -> std::process::ExitCode {
     let report = Arc::new(Report {
         job: args.job.clone().filter(|_| job),
         started: std::time::Instant::now(),
+        began: std::time::SystemTime::now(),
         said: std::sync::atomic::AtomicBool::new(false),
     });
     if let Some(seconds) = args.timeout.filter(|_| job) {
@@ -224,7 +253,12 @@ async fn main() -> std::process::ExitCode {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             let message = format!("stopped: the job ran past its {seconds} second limit");
-            if report.say("timeout", Some(&message)) {
+            // Claimed first, so the error the stopped job returns cannot be reported in
+            // place of the timeout. Then stopped before the record is written, which can
+            // take seconds: a job reported as stopped must not carry on meanwhile.
+            if report.claim() {
+                ucnb::engine::halt();
+                report.tell("timeout", Some(&message));
                 std::process::exit(EXIT_TIMEOUT.into());
             }
         });
@@ -250,20 +284,35 @@ async fn main() -> std::process::ExitCode {
     code.into()
 }
 
+/// Where run records go, once the config has been read. Set apart from `Report`, which
+/// exists before there is a config: the time limit must hold while the config loads.
+static HISTORY: std::sync::OnceLock<config::History> = std::sync::OnceLock::new();
+
 /// How a job ended, said once: by the job itself or by its time limit, whichever is first.
 struct Report {
-    /// The name given with --job; without one there is no status line.
+    /// The name given with --job; without one there is no status line and no record.
     job: Option<String>,
     started: std::time::Instant,
+    /// The same moment by the calendar, for the record.
+    began: std::time::SystemTime,
     said: std::sync::atomic::AtomicBool,
 }
 
 impl Report {
     /// Print the error and the status line. False if the other side already has.
     fn say(&self, status: &str, message: Option<&str>) -> bool {
-        if self.said.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return false;
+        self.claim() && {
+            self.tell(status, message);
+            true
         }
+    }
+
+    /// Take the right to report how the run ended. False if the other side has it.
+    fn claim(&self) -> bool {
+        !self.said.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn tell(&self, status: &str, message: Option<&str>) {
         if let Some(message) = message {
             eprintln!("Error: {message}");
         }
@@ -279,8 +328,16 @@ impl Report {
                 line["peak_memory_mb"] = mb.into();
             }
             eprintln!("{line}");
+            // Last, and never in the way: the run has ended as it has, recorded or not.
+            if let Some(history) = HISTORY.get() {
+                let written =
+                    ucnb::history::record(name, status, message, self.began, peak_memory_mb())
+                        .and_then(|(file, record)| ucnb::history::write(history, file, &record));
+                if let Err(e) = written {
+                    eprintln!("Warning: this run's record was not written: {e:#}");
+                }
+            }
         }
-        true
     }
 }
 
@@ -306,13 +363,24 @@ async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     if let Some(Command::Jobs { action }) = &args.command {
-        return jobs(action).await;
+        // A named run of any of these leaves its record like any other job, if the
+        // config says where. (Checking job files needs no config, so none is no error.)
+        if args.job.is_some()
+            && let Ok(cfg) = Config::load(args.config.as_deref())
+            && let Some(history) = cfg.history
+        {
+            let _ = HISTORY.set(history);
+        }
+        return jobs(action, args.config.as_deref(), args.memory_limit.as_deref()).await;
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
 
     let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(history) = &cfg.history {
+        let _ = HISTORY.set(history.clone());
+    }
     if let Some(Command::Hub) = args.command {
         let path = args
             .config

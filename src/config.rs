@@ -146,6 +146,13 @@ prefix = "prod_"
 # as SQL through ucnb. There is no Spark: it is translated by SQLFrame.
 # spark = true
 
+# Run history: every job run given a name (--job) leaves a record here of how
+# it ended, and `ucnb jobs fold`, run hourly, gathers them into one Parquet
+# file per day. A folder, or s3://bucket/folder with its region.
+# [history]
+# url = "s3://ucnb-history/prod"
+# region = "eu-west-1"
+
 # `ucnb hub`: one address for a team. Each person gets a ucnb of their own,
 # started on their first visit and stopped when idle. It must sit behind a
 # proxy that signs people in and names them in a header, and be reachable
@@ -214,6 +221,22 @@ pub struct Config {
     /// `ucnb hub`: one address for many people.
     #[serde(default)]
     pub hub: Hub,
+    /// Where every job run leaves its record.
+    #[serde(default)]
+    pub history: Option<History>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    /// A folder, or `s3://bucket/folder`.
+    pub url: String,
+    /// The bucket's region.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Another store that speaks the S3 API, or a stand-in for tests.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
