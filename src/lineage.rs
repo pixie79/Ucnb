@@ -13,78 +13,94 @@
 //! a full SQL parser if the dependency check ever needs those.
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use duckdb::Connection;
 use serde_json::Value;
 
-/// What has been noted so far.
-#[derive(Default)]
-struct Lineage {
-    reads: BTreeSet<String>,
-    writes: BTreeSet<String>,
-    /// Temporary tables made so far, by bare name in lower case: never lineage.
-    temporary: BTreeSet<String>,
-}
+/// Off until a run that will leave a record asks for it: nothing else reads this.
+static ON: AtomicBool = AtomicBool::new(false);
+static SEEN: Mutex<(BTreeSet<String>, BTreeSet<String>)> =
+    Mutex::new((BTreeSet::new(), BTreeSet::new()));
 
-impl Lineage {
-    fn add(&mut self, found: Found) {
-        self.temporary.extend(found.temporary);
-        // A temporary table hides any other of its name, so a bare name is it.
-        let temporary = |name: &String| {
-            let name = name.to_lowercase();
-            let bare = name
-                .strip_prefix("temp.main.")
-                .or(name.strip_prefix("temp."))
-                .unwrap_or(&name);
-            self.temporary.contains(bare)
-        };
-        let reads: Vec<String> = found.reads.into_iter().filter(|n| !temporary(n)).collect();
-        let writes: Vec<String> = found.writes.into_iter().filter(|n| !temporary(n)).collect();
-        self.reads.extend(reads);
-        self.writes.extend(writes);
-    }
+/// From here on, note what this process's SQL reads and writes.
+pub fn record() {
+    ON.store(true, Ordering::Relaxed);
 }
-
-static SEEN: Mutex<Lineage> = Mutex::new(Lineage {
-    reads: BTreeSet::new(),
-    writes: BTreeSet::new(),
-    temporary: BTreeSet::new(),
-});
 
 /// Everything noted so far: what was read, what was written.
 pub fn seen() -> (Vec<String>, Vec<String>) {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     (
-        seen.reads.iter().cloned().collect(),
-        seen.writes.iter().cloned().collect(),
+        seen.0.iter().cloned().collect(),
+        seen.1.iter().cloned().collect(),
     )
 }
 
-/// Note what `statement` reads and writes. Never an error: a statement this cannot
-/// make sense of simply adds nothing.
+/// Note what `statement`, about to run on `conn`, reads and writes. Never an error: a
+/// statement this cannot make sense of simply adds nothing.
 pub fn note(conn: &Connection, statement: &str) {
-    let found = tables(conn, statement);
-    SEEN.lock().unwrap_or_else(|e| e.into_inner()).add(found);
+    if ON.load(Ordering::Relaxed) {
+        let (reads, writes) = tables(conn, statement);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.0.extend(reads);
+        seen.1.extend(writes);
+    }
 }
+
+/// A table's name in its parts, so that a dot inside quotes stays in its part.
+type Name = Vec<String>;
 
 /// What one statement names.
 #[derive(Default)]
 struct Found {
-    reads: Vec<String>,
-    writes: Vec<String>,
-    /// Temporary tables it makes, by bare name in lower case.
-    temporary: Vec<String>,
+    reads: Vec<Name>,
+    writes: Vec<Name>,
+}
+
+impl Found {
+    /// As text, without the temporary tables on `conn`: those are the connection's
+    /// own and never lineage. Asked of DuckDB before the statement runs, so a
+    /// statement that makes a temporary table still reads a real one of that name.
+    fn named(mut self, conn: &Connection) -> (Vec<String>, Vec<String>) {
+        if self.reads.is_empty() && self.writes.is_empty() {
+            return Default::default();
+        }
+        let temporary: BTreeSet<String> = conn
+            .prepare(
+                "SELECT lower(table_name) FROM duckdb_tables() WHERE temporary \
+                 UNION ALL SELECT lower(view_name) FROM duckdb_views() WHERE temporary",
+            )
+            .and_then(|mut names| names.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        // A temporary table hides any other of its name, so a bare name is it.
+        let real = |name: &Name| {
+            let lower: Vec<String> = name.iter().map(|part| part.to_lowercase()).collect();
+            let (bare, before) = lower.split_last().expect("a name has a part");
+            let unqualified = matches!(before.join(".").as_str(), "" | "temp" | "temp.main");
+            !(unqualified && temporary.contains(bare))
+        };
+        let text = |names: &mut Vec<Name>| {
+            names.retain(real);
+            let mut text: Vec<String> = names.iter().map(|name| name.join(".")).collect();
+            text.sort();
+            text.dedup();
+            text
+        };
+        (text(&mut self.reads), text(&mut self.writes))
+    }
 }
 
 const VERBS: [&str; 9] = [
     "INSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "UPDATE", "DELETE", "MERGE", "COPY",
 ];
 
-fn tables(conn: &Connection, statement: &str) -> Found {
+/// What one statement, about to run on `conn`, reads and writes.
+fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
     let mut found = Found::default();
     if let Some(reads) = query_tables(conn, statement) {
         found.reads = reads;
-        return found;
+        return found.named(conn);
     }
     let tokens = tokens(statement);
     // Only a bare word can be a keyword: "into" in quotes is a name.
@@ -103,7 +119,7 @@ fn tables(conn: &Connection, statement: &str) -> Found {
         let dml = ["INSERT", "UPDATE", "DELETE", "MERGE"];
         let Some(at) = (1..tokens.len()).find(|&i| top(i) && dml.contains(&word(i).as_str()))
         else {
-            return found;
+            return Default::default();
         };
         for i in 1..at {
             let first = i == 1 || (i == 2 && word(1) == "RECURSIVE");
@@ -119,7 +135,7 @@ fn tables(conn: &Connection, statement: &str) -> Found {
         verb = at;
     }
     if !VERBS.contains(&word(verb).as_str()) {
-        return found;
+        return Default::default();
     }
 
     // Past the leading words to where the written table's name stands.
@@ -170,9 +186,8 @@ fn tables(conn: &Connection, statement: &str) -> Found {
                 .find(|&i| top(i) && ["TO", "FROM"].contains(&word(i).as_str()))
                 .is_some_and(|i| word(i) == "TO");
         match (temporary, copied_out) {
-            (true, _) => found
-                .temporary
-                .push(target.rsplit('.').next().unwrap_or(&target).to_lowercase()),
+            // It does not exist yet, so nothing else would leave it out.
+            (true, _) => {}
             (_, true) => found.reads.push(target),
             _ => found.writes.push(target),
         }
@@ -234,14 +249,12 @@ fn tables(conn: &Connection, statement: &str) -> Found {
     }
     found
         .reads
-        .retain(|name| !local.contains(&name.to_lowercase()));
-    found.reads.sort();
-    found.reads.dedup();
-    found
+        .retain(|name| !(name.len() == 1 && local.contains(&name[0].to_lowercase())));
+    found.named(conn)
 }
 
 /// The tables a query names, by DuckDB's own parse. `None` if it is not one query.
-fn query_tables(conn: &Connection, text: &str) -> Option<Vec<String>> {
+fn query_tables(conn: &Connection, text: &str) -> Option<Vec<Name>> {
     let parsed: String = conn
         .query_row("SELECT json_serialize_sql(?::VARCHAR)", [text], |r| {
             r.get(0)
@@ -253,7 +266,7 @@ fn query_tables(conn: &Connection, text: &str) -> Option<Vec<String>> {
     }
     // `local`: the WITH names in force here, innermost last. A name belongs to the
     // query that declares it and to nothing outside.
-    fn walk(v: &Value, tables: &mut BTreeSet<String>, local: &mut Vec<String>) {
+    fn walk(v: &Value, tables: &mut BTreeSet<Name>, local: &mut Vec<String>) {
         match v {
             Value::Object(map) => {
                 let before = local.len();
@@ -265,14 +278,15 @@ fn query_tables(conn: &Connection, text: &str) -> Option<Vec<String>> {
                     );
                 }
                 if map.get("type").and_then(Value::as_str) == Some("BASE_TABLE") {
-                    let parts: Vec<&str> = ["catalog_name", "schema_name", "table_name"]
+                    let parts: Name = ["catalog_name", "schema_name", "table_name"]
                         .iter()
                         .filter_map(|k| map.get(*k).and_then(Value::as_str))
                         .filter(|part| !part.is_empty())
+                        .map(str::to_owned)
                         .collect();
                     let own = parts.len() == 1 && local.contains(&parts[0].to_lowercase());
                     if !parts.is_empty() && !own {
-                        tables.insert(parts.join("."));
+                        tables.insert(parts);
                     }
                 }
                 map.values().for_each(|v| walk(v, tables, local));
@@ -389,12 +403,12 @@ fn tokens(sql: &str) -> Vec<Token<'_>> {
 }
 
 /// The dotted name that starts at token `at`, and the token after it.
-fn name(tokens: &[Token], mut at: usize) -> (Option<String>, usize) {
-    let mut parts: Vec<&str> = Vec::new();
+fn name(tokens: &[Token], mut at: usize) -> (Option<Name>, usize) {
+    let mut parts = Name::new();
     loop {
         match tokens.get(at).map(|t| &t.kind) {
-            Some(Kind::Word(part)) => parts.push(part),
-            Some(Kind::Quoted(part)) => parts.push(part),
+            Some(Kind::Word(part)) => parts.push(part.to_string()),
+            Some(Kind::Quoted(part)) => parts.push(part.clone()),
             _ => break,
         }
         at += 1;
@@ -403,7 +417,7 @@ fn name(tokens: &[Token], mut at: usize) -> (Option<String>, usize) {
             _ => break,
         }
     }
-    (Some(parts.join(".")).filter(|n| !n.is_empty()), at)
+    (Some(parts).filter(|n| !n.is_empty()), at)
 }
 
 #[cfg(test)]
@@ -411,8 +425,7 @@ mod tests {
     use super::*;
 
     fn of(sql: &str) -> (Vec<String>, Vec<String>) {
-        let found = tables(&Connection::open_in_memory().unwrap(), sql);
-        (found.reads, found.writes)
+        tables(&Connection::open_in_memory().unwrap(), sql)
     }
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -553,24 +566,37 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_table_is_never_lineage() {
+    fn a_temporary_table_is_never_lineage_on_its_own_connection() {
         let conn = Connection::open_in_memory().unwrap();
-        let mut seen = Lineage::default();
-        for sql in [
-            "CREATE TEMP TABLE Scratch AS SELECT * FROM prod.source",
-            "INSERT INTO scratch SELECT * FROM prod.more",
-            "CREATE TABLE prod.out AS SELECT * FROM temp.scratch JOIN other USING (id)",
-            "DROP TABLE scratch",
-        ] {
-            seen.add(tables(&conn, sql));
-        }
+        // The statement that makes one still reads a real table of its name.
+        let make = "CREATE TEMP TABLE \"Scratch.v1\" AS SELECT * FROM \"scratch.v1\" JOIN prod.source USING (i)";
         assert_eq!(
-            seen.reads.into_iter().collect::<Vec<_>>(),
-            names(&["other", "prod.more", "prod.source"])
+            tables(&conn, make),
+            (names(&["prod.source", "scratch.v1"]), names(&[]))
         );
+        conn.execute_batch("CREATE TEMP TABLE \"Scratch.v1\" AS SELECT 1 AS i; CREATE TEMP VIEW peek AS SELECT 2 AS i")
+            .unwrap();
+        for (sql, reads, writes) in [
+            // The name is one part with a dot in it: not `scratch`.`v1`, and not `v1`.
+            (
+                "INSERT INTO \"scratch.v1\" SELECT * FROM prod.more JOIN v1 USING (i) JOIN scratch.v1 USING (i)",
+                vec!["prod.more", "scratch.v1", "v1"],
+                vec![],
+            ),
+            (
+                "CREATE TABLE prod.out AS SELECT * FROM temp.\"scratch.v1\" JOIN peek USING (i) JOIN other USING (i)",
+                vec!["other"],
+                vec!["prod.out"],
+            ),
+            ("DROP TABLE temp.main.\"scratch.v1\"", vec![], vec![]),
+        ] {
+            assert_eq!(tables(&conn, sql), (names(&reads), names(&writes)), "{sql}");
+        }
+        // Another connection has no such table: there the name is a real one.
+        let other = Connection::open_in_memory().unwrap();
         assert_eq!(
-            seen.writes.into_iter().collect::<Vec<_>>(),
-            names(&["prod.out"])
+            tables(&other, "SELECT * FROM \"scratch.v1\"").0,
+            names(&["scratch.v1"])
         );
     }
 }
