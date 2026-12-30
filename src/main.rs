@@ -259,6 +259,18 @@ async fn main() -> std::process::ExitCode {
             if report.claim() {
                 ucnb::engine::halt();
                 report.tell("timeout", Some(&message));
+                // Without the usual end-of-process tidying where there is another way:
+                // that would take DuckDB apart under the threads still stopping their
+                // queries, and the process dies of that ("pure virtual method called")
+                // in place of its exit code. Windows ends the other threads first.
+                // Nothing is flushed first: the job's own thread may hold standard
+                // output for good, and the status line went to standard error, unbuffered.
+                // SAFETY: `_exit` only ends the process.
+                #[cfg(unix)]
+                unsafe {
+                    libc::_exit(EXIT_TIMEOUT.into())
+                }
+                #[cfg(not(unix))]
                 std::process::exit(EXIT_TIMEOUT.into());
             }
         });
