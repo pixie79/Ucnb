@@ -1,6 +1,6 @@
 import {
   AGGS, MARKS, autoChart, buildRequest, chartSpec, cleanChart, columnStats, completionAt,
-  fqName, fromArrow, isNumericType, keptOutput, markdownBlocks, quoteIdent, rankCompletions,
+  fqName, fromArrow, isNumericType, jobRows, keptOutput, markdownBlocks, quoteIdent, rankCompletions,
   sameTable, tablesIn,
 } from '/assets/lib.mjs';
 
@@ -903,6 +903,7 @@ function showStatus(s) {
   for (const b of document.querySelectorAll('.needs-ws')) b.disabled = !all.length;
   for (const b of document.querySelectorAll('.needs-genie')) b.hidden = !s.genie.length;
   for (const b of document.querySelectorAll('.needs-python')) b.hidden = !s.python;
+  for (const b of document.querySelectorAll('.needs-jobs')) b.hidden = !s.jobs;
   // Ask cells show whether a model is available, so redraw if that changed.
   if (before && (!!before.ai !== !!s.ai || before.genie.join() !== s.genie.join())) renderAll();
 }
@@ -1020,6 +1021,48 @@ $('btn-export').onclick = async () => {
     h('a', { href: url, download: notebookName() }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (e) { fail(e); }
+};
+
+// The day's job runs, from the run history: read again every few seconds while open.
+$('btn-jobs').onclick = () => {
+  const date = h('input', { type: 'date', 'aria-label': 'Day (UTC)', value: new Date().toISOString().slice(0, 10) });
+  const failed = h('input', { type: 'checkbox' });
+  const text = h('input', { type: 'text', placeholder: 'Filter by job, status or reason', 'aria-label': 'Filter' });
+  const note = h('p', { class: 'hint', role: 'status' }, 'Reading…');
+  const out = h('div', { class: 'jobs' });
+  let day = null;
+  const draw = () => {
+    if (!day) return;
+    const rows = jobRows(day, { failed: failed.checked, text: text.value });
+    out.replaceChildren(
+      ...day.problems.map((p) => h('p', { class: 'hint warn' }, p)),
+      rows.length
+        ? h('table', {},
+            h('thead', {}, h('tr', {}, ['Job', 'Status', 'Started (UTC)', 'Seconds', 'Peak MB', 'Reason'].map((c) => h('th', { scope: 'col' }, c)))),
+            h('tbody', {}, rows.map((r) => h('tr', { class: r.bad ? 'bad' : '' },
+              h('td', {}, r.job), h('td', {}, r.status), h('td', {}, r.started),
+              h('td', { class: 'num' }, String(r.seconds)), h('td', { class: 'num' }, String(r.peak)),
+              h('td', { title: r.message }, r.message)))))
+        : h('p', { class: 'hint' }, day.runs.length + day.expected.length ? 'Nothing matches the filter.' : 'No runs on this day.'));
+  };
+  const load = async () => {
+    try {
+      day = await api('GET', `/api/jobs/status?date=${encodeURIComponent(date.value)}`);
+      note.textContent = `Read at ${new Date().toLocaleTimeString()}${every ? `; read again every ${every} seconds` : ''}`;
+      draw();
+    } catch (e) { note.textContent = e.message || String(e); }
+  };
+  const every = state.status.jobs.refresh && Math.max(5, state.status.jobs.refresh);
+  date.onchange = load;
+  failed.onchange = draw;
+  text.oninput = draw;
+  dialog('Jobs', (body) => put(body,
+    h('div', { class: 'row' }, date, h('label', {}, failed, ' Failures only'), text,
+      h('button', { type: 'button', onclick: load }, 'Read again')),
+    note, out));
+  load();
+  const timer = every ? setInterval(load, every * 1000) : null;
+  $('dlg').addEventListener('close', () => clearInterval(timer), { once: true });
 };
 
 $('btn-dbx-open').onclick = () => {

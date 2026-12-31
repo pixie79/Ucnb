@@ -243,6 +243,27 @@ export function markdownBlocks(text) {
  * Order two numbers exactly. A value JS cannot hold (a 64-bit integer, a decimal)
  * arrives as text and is compared digit by digit, never through Number.
  */
+/**
+ * The Jobs page's rows: the day's runs, then what the schedules add. `failed`
+ * keeps what `ucnb jobs status --failed` keeps; `text` is looked for in the
+ * job, status and reason.
+ */
+export function jobRows(day, { failed = false, text = '' } = {}) {
+  const row = (r, ran) => ({
+    job: r.job ?? '',
+    status: r.status ?? '',
+    started: String(r.started ?? '').slice(11, 19),
+    seconds: r.seconds ?? '',
+    peak: r.peak_memory_mb ?? '',
+    message: String(r.message ?? '').replace(/\s+/g, ' ').trim(),
+    bad: ran ? r.status !== 'ok' : r.status === 'missed',
+  });
+  const want = text.trim().toLowerCase();
+  return [...day.runs.map((r) => row(r, true)), ...day.expected.map((r) => row(r, false))]
+    .filter((r) => (!failed || r.bad)
+      && (!want || `${r.job} ${r.status} ${r.message}`.toLowerCase().includes(want)));
+}
+
 export function compareNumbers(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return a - b;
   const parts = (v) => {

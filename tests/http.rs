@@ -121,6 +121,65 @@ async fn api_needs_the_session_token_and_a_loopback_host() {
 }
 
 #[tokio::test]
+async fn the_jobs_page_reads_a_day_from_the_run_history() {
+    // Without a run history there is no page.
+    let none = app("");
+    assert_eq!(
+        Call::new("GET", "/api/status").send(&none).await.1["jobs"],
+        Value::Null
+    );
+    let (status, _) = Call::new("GET", "/api/jobs/status").send(&none).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("runs").join("2020-01-01");
+    std::fs::create_dir_all(&day).unwrap();
+    let run = json!({"job": "trading/positions", "run": "trading/positions@1", "status": "ok",
+        "started": "2020-01-01T06:15:02Z", "seconds": 41.3});
+    std::fs::write(
+        day.join("trading.positions__061502-aaaaaaaa.json"),
+        run.to_string(),
+    )
+    .unwrap();
+    let app = app(&format!(
+        "[history]\nurl = {:?}\n[jobs]\nroot = {:?}\nrefresh = 7\n",
+        dir.path().to_str().unwrap(),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/examples/jobs-repo")
+    ));
+    assert_eq!(
+        Call::new("GET", "/api/status").send(&app).await.1["jobs"]["refresh"],
+        7
+    );
+    let (status, day) = Call::new("GET", "/api/jobs/status?date=2020-01-01")
+        .send(&app)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{day}");
+    assert_eq!(day["runs"].as_array().unwrap().len(), 1, "{day}");
+    assert_eq!(day["runs"][0]["status"], "ok");
+    // The example jobs run on weekdays at 06:15, 06:20 and 06:25: one ran.
+    let missed: Vec<&str> = day["expected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["status"] == "missed")
+        .map(|row| row["job"].as_str().unwrap())
+        .collect();
+    assert_eq!(missed, ["risk/exposure", "risk/report"], "{day}");
+    let (status, bad) = Call::new("GET", "/api/jobs/status?date=yesterday")
+        .send(&app)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad["error"].as_str().unwrap().contains("is not a date"),
+        "{bad}"
+    );
+    // It needs the session like everything else.
+    let mut c = Call::new("GET", "/api/jobs/status");
+    c.token = None;
+    assert_eq!(c.send(&app).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn ui_is_served_without_a_token_but_with_a_csp() {
     let app = app("");
     let req = Request::builder()

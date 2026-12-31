@@ -573,6 +573,26 @@ fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
     Ok(out)
 }
 
+/// A UTC date's runs; and, when `root` holds job files, what their schedules add (see
+/// `expected`) and what is wrong with the files.
+pub async fn day(
+    place: &crate::history::Place,
+    root: Option<&Path>,
+    date: &str,
+    memory_limit: Option<&str>,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>, Vec<String>)> {
+    let runs = crate::history::on(place, date, memory_limit).await?;
+    // The job files are optional: without them, only what ran is known.
+    let Some(root) = root.filter(|root| root.join("jobs").is_dir()) else {
+        return Ok((runs, Vec::new(), Vec::new()));
+    };
+    let (jobs, problems) = load(root)?;
+    // A run due just before midnight starts on the next date.
+    let after = crate::history::on(place, &day_after(date)?, memory_limit).await?;
+    let extra = expected(&runs, &after, &jobs, date, std::time::SystemTime::now())?;
+    Ok((runs, extra, problems))
+}
+
 /// The date after a date.
 pub fn day_after(date: &str) -> Result<String> {
     let db = duckdb::Connection::open_in_memory()?;

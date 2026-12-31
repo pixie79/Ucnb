@@ -100,6 +100,27 @@ clocks go back, a time that comes twice is due once.
 Times are UTC. ucnb reads the schedule from the job files, not from
 EventBridge, so a job that was never applied shows as `missed`.
 
+## The Jobs page
+
+With `[history]` in its config, the notebook has a **Jobs** button. It
+shows the same table for a day you pick, with a filter box and a
+*Failures only* switch, and reads the history again every 30 seconds
+while it is open.
+
+```toml
+[jobs]
+root = "/srv/jobs-repo"
+refresh = 30
+```
+
+| Setting | Meaning |
+|---|---|
+| `root` | The jobs repository's top folder. With it the page also shows `missed`, `awaited`, `scheduled` and `not due`. Without it, only the runs. |
+| `refresh` | Seconds between reads, 5 at the least. `0`: only when you press *Read again*. |
+
+The page only reads. Anyone who can open the notebook can see every
+job's name, status and failure reason for the days in the history.
+
 ## Reading the history
 
 ```sql

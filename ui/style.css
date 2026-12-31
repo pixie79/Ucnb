@@ -81,6 +81,8 @@ th, td { padding: 3px 8px; border-bottom: 1px solid var(--line); text-align: lef
 th { position: sticky; top: 0; background: var(--panel); }
 th small { color: var(--muted); font-weight: normal; margin-left: 6px; }
 td.num { text-align: right; }
+.jobs { max-height: 60vh; overflow: auto; }
+.jobs tr.bad td:nth-child(2) { color: var(--bad); font-weight: 600; }
 td.null { color: var(--muted); font-style: italic; }
 .chartbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
 .chart { width: 100%; }
