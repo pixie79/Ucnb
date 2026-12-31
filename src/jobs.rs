@@ -511,9 +511,146 @@ fn circle_from<'a>(
     visit(start, start, needs, &mut BTreeSet::new(), &mut path).then_some(path)
 }
 
-/// A day's runs as a table for a person to read, earliest first; then, from the job
-/// files if there are any, the jobs with no run that day.
-pub fn status(runs: &[serde_json::Value], jobs: &BTreeMap<String, Job>) -> String {
+/// Whether one cron field takes a value. `low` is the field's first value and `high`
+/// the last one an open range (`*`, `3/2`) reaches. The schedule has passed
+/// `cron_problem`.
+fn takes(field: &str, value: u32, low: u32, high: u32) -> bool {
+    field.split(',').any(|item| {
+        let (range, step) = item.split_once('/').unwrap_or((item, "1"));
+        let step = step.parse::<u32>().unwrap_or(1).max(1);
+        let number = |n: &str| n.parse::<u32>().unwrap_or(low);
+        let (from, to) = match range.split_once('-') {
+            Some((from, to)) => (number(from), number(to)),
+            None if range == "*" => (low, high),
+            None if item.contains('/') => (number(range), high),
+            None => (number(range), number(range)),
+        };
+        (from..=to).contains(&value) && (value - from).is_multiple_of(step)
+    })
+}
+
+/// The minutes into a UTC date at which a schedule fires, read in its time zone.
+fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
+    let field: Vec<&str> = job.schedule.split_whitespace().collect();
+    if cron_problem(&job.schedule).is_some() {
+        return Ok(Vec::new());
+    }
+    // DuckDB knows the time zones: each minute of the day, as that zone's clock reads.
+    let mut minutes = db.prepare(&format!(
+        "SELECT i, minute(l), hour(l), day(l), month(l), isodow(l) FROM (
+           SELECT i, ((TIMESTAMP {} + to_minutes(i)) AT TIME ZONE 'UTC') AT TIME ZONE {} AS l
+           FROM range(1440) AS minutes(i)) ORDER BY i",
+        crate::sql::quote_lit(&format!("{date} 00:00:00")),
+        crate::sql::quote_lit(&job.timezone)
+    ))?;
+    let mut out = Vec::new();
+    let rows = minutes.query_map([], |r| {
+        let part = |n| r.get::<_, i64>(n).map(|v| v as u32);
+        Ok((
+            r.get::<_, i64>(0)?,
+            [part(1)?, part(2)?, part(3)?, part(4)?, part(5)?],
+        ))
+    })?;
+    for row in rows {
+        let (at, [minute, hour, day, month, weekday]) = row?;
+        // Sunday is 0, and 7 where the schedule writes it so.
+        let weekday_fits =
+            takes(field[4], weekday % 7, 0, 6) || (weekday == 7 && takes(field[4], 7, 0, 6));
+        if takes(field[0], minute, 0, 59)
+            && takes(field[1], hour, 0, 23)
+            && takes(field[2], day, 1, 31)
+            && takes(field[3], month, 1, 12)
+            && weekday_fits
+        {
+            out.push(at);
+        }
+    }
+    Ok(out)
+}
+
+/// What the schedules say about a UTC date beyond the runs there are records of: a
+/// row for each job with runs that left no record (`missed`), runs whose record may
+/// yet come (`awaited`), runs still to start (`scheduled`), or nothing due (`not due`).
+pub fn expected(
+    runs: &[serde_json::Value],
+    jobs: &BTreeMap<String, Job>,
+    date: &str,
+    now: std::time::SystemTime,
+) -> Result<Vec<serde_json::Value>> {
+    let db = duckdb::Connection::open_in_memory()?;
+    let clock = |at: i64| format!("{:02}:{:02}", at / 60, at % 60);
+    // Minutes of that date already gone: all of a past day, none of a coming one.
+    let passed = match date.cmp(crate::history::date_of(now).as_str()) {
+        std::cmp::Ordering::Less => i64::MAX / 2,
+        std::cmp::Ordering::Greater => -1,
+        std::cmp::Ordering::Equal => {
+            let seconds = now
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            (seconds % 86_400 / 60) as i64
+        }
+    };
+    let mut out = Vec::new();
+    for (name, job) in jobs {
+        let fires = fires(&db, job, date).with_context(|| format!("{name}: its schedule"))?;
+        let started: Vec<i64> = runs
+            .iter()
+            .filter(|run| run["job"] == name.as_str())
+            .filter_map(|run| {
+                let at = run["started"].as_str()?;
+                Some(
+                    at.get(11..13)?.parse::<i64>().ok()? * 60
+                        + at.get(14..16)?.parse::<i64>().ok()?,
+                )
+            })
+            .collect();
+        let (mut missed, mut awaited, mut coming) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, &at) in fires.iter().enumerate() {
+            // A run belongs to the latest time the schedule fired before it started.
+            let next = fires.get(n + 1).copied().unwrap_or(1440);
+            if started.iter().any(|&s| at <= s && s < next) {
+                continue;
+            }
+            // A record is written when a run ends: until the time limit has passed
+            // (and five minutes for it to start), one may still come.
+            match at {
+                at if at > passed => coming.push(at),
+                at if at + (job.timeout / 60) as i64 + 5 > passed => awaited.push(at),
+                at => missed.push(at),
+            }
+        }
+        let mut row = |status: &str, at: &[i64], message: String| {
+            let started = at.first().map(|&at| format!("{date} {}:00", clock(at)));
+            out.push(serde_json::json!({"job": name, "status": status, "started": started, "message": message}));
+        };
+        let times = |at: &[i64]| at.iter().map(|&at| clock(at)).collect::<Vec<_>>().join(" ");
+        if !missed.is_empty() {
+            row(
+                "missed",
+                &missed,
+                format!("no record of the run due at {}", times(&missed)),
+            );
+        }
+        if !awaited.is_empty() {
+            row(
+                "awaited",
+                &awaited,
+                "no record yet: its time limit has not passed".into(),
+            );
+        }
+        if !coming.is_empty() {
+            row("scheduled", &coming, times(&coming[1..]));
+        }
+        if fires.is_empty() && started.is_empty() {
+            row("not due", &[], String::new());
+        }
+    }
+    Ok(out)
+}
+
+/// A day's runs as a table for a person to read, earliest first; then what the
+/// schedules add (see `expected`).
+pub fn status(runs: &[serde_json::Value], extra: &[serde_json::Value]) -> String {
     let mut rows =
         vec![["job", "status", "started", "seconds", "peak MB", "message"].map(String::from)];
     let text = |run: &serde_json::Value, field: &str| match &run[field] {
@@ -540,17 +677,16 @@ pub fn status(runs: &[serde_json::Value], jobs: &BTreeMap<String, Job>) -> Strin
                 .collect(),
         ]);
     }
-    for name in jobs.keys() {
-        if !runs.iter().any(|run| run["job"] == name.as_str()) {
-            rows.push([
-                name.clone(),
-                "no run".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ]);
-        }
+    for row in extra {
+        let started = text(row, "started");
+        rows.push([
+            text(row, "job"),
+            text(row, "status"),
+            started.get(11..19).unwrap_or(&started).to_owned(),
+            String::new(),
+            String::new(),
+            text(row, "message").chars().take(80).collect(),
+        ]);
     }
     lay_out(&rows)
 }
@@ -620,6 +756,82 @@ mod tests {
 
     const DAILY: &str = "run: notebooks/daily.ipynb\nschedule: \"15 6 * * *\"\ntimezone: Europe/London\nplatform: fargate\ntimeout: 3600\nmemory_mb: 8192\nimportance: high\n";
     const CHECK: &str = "sql: sql/check.sql\nschedule: \"*/15 * * * 1-5\"\nplatform: lambda\ntimeout: 300\nmemory_mb: 2048\nneeds: [trading/daily]\nparams: {day: today}\n";
+
+    #[test]
+    fn a_schedule_says_what_was_missed_and_what_is_to_come() {
+        let job = |text: &str| serde_norway::from_str::<Job>(text).unwrap();
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        // 06:15 in London is 05:15 UTC in summer and 06:15 in winter.
+        assert_eq!(fires(&db, &job(DAILY), "2026-07-01").unwrap(), [315]);
+        assert_eq!(fires(&db, &job(DAILY), "2026-12-01").unwrap(), [375]);
+        // Weekdays only: 96 times on a Wednesday, none on a Sunday.
+        assert_eq!(fires(&db, &job(CHECK), "2026-07-01").unwrap().len(), 96);
+        assert!(fires(&db, &job(CHECK), "2026-07-05").unwrap().is_empty());
+        for (schedule, date, times) in [
+            ("0 9 * * 0", "2026-07-05", 1),
+            ("0 9 * * 7", "2026-07-05", 1),
+            ("0 9 * * 5-7", "2026-07-05", 1),
+            ("0 9 * * 1/2", "2026-07-05", 0),
+            ("0 9 * * 1/2", "2026-07-03", 1),
+            ("10-50/20 12 1 */2 *", "2026-07-01", 3),
+            ("0 8 1 * *", "2026-07-02", 0),
+        ] {
+            let job = job(&DAILY.replace("15 6 * * *", schedule));
+            assert_eq!(
+                fires(&db, &job, date).unwrap().len(),
+                times,
+                "{schedule} on {date}"
+            );
+        }
+
+        // At 05:30 UTC on 1 July: the daily job (an hour's limit) is awaited; the
+        // quarter-hourly one (five minutes) ran at 00:00 only.
+        let jobs = BTreeMap::from([
+            ("a/daily".to_owned(), job(DAILY)),
+            ("b/check".to_owned(), job(CHECK)),
+        ]);
+        let runs = [serde_json::json!({"job": "b/check", "started": "2026-07-01T00:00:04Z"})];
+        let at = |day: u64, minutes: u64| {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(day * 86_400 + minutes * 60)
+        };
+        let day = 20_635; // 2026-07-01
+        assert_eq!(crate::history::date_of(at(day, 0)), "2026-07-01");
+        let rows = expected(&runs, &jobs, "2026-07-01", at(day, 330)).unwrap();
+        let said: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {} {}",
+                    r["job"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                    r["started"].as_str().unwrap_or("-")
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "a/daily awaited 2026-07-01 05:15:00",
+                "b/check missed 2026-07-01 00:15:00",
+                "b/check awaited 2026-07-01 05:30:00",
+                "b/check scheduled 2026-07-01 05:45:00",
+            ]
+        );
+        // The day after, everything without a record was missed; the day before the
+        // date, all of it is to come; on a Sunday the weekday job is not due.
+        let later = expected(&runs, &jobs, "2026-07-01", at(day + 1, 0)).unwrap();
+        assert!(
+            later.iter().all(|r| r["status"] == "missed") && later.len() == 2,
+            "{later:?}"
+        );
+        let before = expected(&[], &jobs, "2026-07-01", at(day - 1, 0)).unwrap();
+        assert!(
+            before.iter().all(|r| r["status"] == "scheduled") && before.len() == 2,
+            "{before:?}"
+        );
+        let sunday = expected(&[], &jobs, "2026-07-05", at(day, 0)).unwrap();
+        assert_eq!(sunday[1]["status"], "not due", "{sunday:?}");
+    }
 
     #[test]
     fn a_job_must_need_the_job_whose_table_it_reads() {

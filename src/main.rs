@@ -107,7 +107,7 @@ enum JobsAction {
     /// Show a day's runs and how each ended, from the run history. Needs [history]
     /// in the config
     Status {
-        /// The repository's top folder: if it holds jobs/, jobs with no run are listed too
+        /// The repository's top folder: if it holds jobs/, what the schedules say is added (missed, awaited, scheduled, not due)
         #[arg(long, default_value = ".")]
         root: PathBuf,
         /// The day to show, as YYYY-MM-DD in UTC. Default: today
@@ -218,20 +218,21 @@ async fn jobs(
             .unwrap_or_else(|| ucnb::history::date_of(std::time::SystemTime::now()));
         let mut runs = ucnb::history::on(&place, &date, memory_limit).await?;
         // The job files are optional here: without them, only what ran is shown.
-        let mut jobs = Default::default();
+        let mut extra = Vec::new();
         if root.join("jobs").is_dir() {
-            let (found, problems) = ucnb::jobs::load(root)?;
+            let (jobs, problems) = ucnb::jobs::load(root)?;
             for problem in &problems {
                 eprintln!("{problem}");
             }
-            jobs = found;
+            let now = std::time::SystemTime::now();
+            extra = ucnb::jobs::expected(&runs, &jobs, &date, now)?;
         }
         if *failed {
             runs.retain(|run| run["status"] != "ok");
-            jobs.clear();
+            extra.retain(|row| row["status"] == "missed");
         }
         eprintln!("runs on {date} (UTC)");
-        println!("{}", ucnb::jobs::status(&runs, &jobs));
+        println!("{}", ucnb::jobs::status(&runs, &extra));
         return Ok(());
     }
     if let JobsAction::Graph { root } = action {
