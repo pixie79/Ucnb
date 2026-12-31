@@ -572,3 +572,93 @@ async fn a_job_past_its_limit_stops_before_its_record_is_written() {
         count()
     );
 }
+
+/// A job that needs another waits for that job's record of the day, wherever it is:
+/// still a record, or already folded into the day's file.
+#[test]
+fn a_job_waits_for_the_jobs_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let history = dir.path().join("history");
+    std::fs::write(
+        &config,
+        format!(
+            "[history]\nurl = {:?}\n",
+            history.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let report = |needs: &'static str, timeout: &'static str| {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let args = [
+                "--job",
+                "risk/report",
+                "--needs",
+                needs,
+                "--timeout",
+                timeout,
+            ];
+            let run = ucnb(
+                &config,
+                &[&args[..], &["sql", "SELECT 42 AS answer"]].concat(),
+            );
+            (run, started.elapsed())
+        })
+    };
+    let run = |job: &str, sql: &str| ucnb(&config, &["--job", job, "sql", sql]);
+
+    // Nothing has run: the wait lasts until the limit, and says what was missing.
+    let (alone, _) = report("trading/positions,risk/exposure", "3")
+        .join()
+        .unwrap();
+    assert_eq!(alone.status.code(), Some(124), "{}", text(&alone.stderr));
+    assert!(
+        text(&alone.stderr).contains("still waiting for risk/exposure, trading/positions"),
+        "{}",
+        text(&alone.stderr)
+    );
+    assert!(!text(&alone.stdout).contains("42"));
+
+    // One needed job is done and folded away; the other fails, then succeeds while
+    // the report waits. A job with a name that only starts the same does not count.
+    assert!(run("trading/positions", "SELECT 1").status.success());
+    let folded = ucnb(&config, &["jobs", "fold"]);
+    assert!(folded.status.success(), "{}", text(&folded.stderr));
+    assert!(run("risk/exposure-old", "SELECT 1").status.success());
+    assert!(
+        !run("risk/exposure", "SELECT * FROM nowhere")
+            .status
+            .success()
+    );
+    let waiting = report("trading/positions,risk/exposure", "120");
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(!waiting.is_finished(), "it did not wait for risk/exposure");
+    assert!(run("risk/exposure", "SELECT 1").status.success());
+    let (done, took) = waiting.join().unwrap();
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert!(text(&done.stdout).contains("42"));
+    assert!(took.as_secs() >= 8, "{took:?}");
+
+    // A named `jobs` command waits too, and says so when it cannot.
+    let fold = ucnb(
+        &config,
+        &[
+            "--job",
+            "admin/fold",
+            "--needs",
+            "nobody/ran",
+            "--timeout",
+            "3",
+            "jobs",
+            "fold",
+        ],
+    );
+    assert_eq!(fold.status.code(), Some(124), "{}", text(&fold.stderr));
+    assert!(text(&fold.stderr).contains("still waiting for nobody/ran"));
+
+    // Without a name or a place for records there is nothing to wait on.
+    let nameless = ucnb(&config, &["--needs", "risk/exposure", "sql", "SELECT 1"]);
+    assert!(text(&nameless.stderr).contains("--needs waits on run records"));
+}

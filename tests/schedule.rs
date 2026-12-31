@@ -173,7 +173,7 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
     };
     write("infra/platform.yaml", &platform("ucnb-jobs"));
     write("sql/prices.sql", "SELECT 1");
-    write("nb/big.ipynb", "{}");
+    write("nb/big.ipynb", r#"{"nbformat": 4, "cells": []}"#);
     write(
         "jobs/trading/prices.yaml",
         "sql: sql/prices.sql\nout: s3://b/prices.parquet\nschedule: \"15 6 * * 1-5\"\ntimezone: Europe/London\nplatform: lambda\ntimeout: 600\nmemory_mb: 1024\nparams: {day: today}\n",

@@ -58,6 +58,11 @@ struct Args {
     /// (status, seconds, peak memory), for log-based monitoring
     #[arg(long, env = "UCNB_JOB", global = true)]
     job: Option<String>,
+    /// Job mode: first wait for these jobs (domain/job, comma-separated) to have
+    /// succeeded today (UTC), by their run records. Needs --job and [history]; the
+    /// wait counts toward --timeout
+    #[arg(long, global = true, value_name = "JOBS", value_delimiter = ',')]
+    needs: Vec<String>,
     /// Job mode: stop after this many seconds, with exit code 124
     #[arg(long, env = "UCNB_TIMEOUT", global = true, value_name = "SECONDS")]
     timeout: Option<u64>,
@@ -87,6 +92,12 @@ enum JobsAction {
     /// Make the scheduler match the job files: add, change and remove schedules
     Apply {
         /// The repository's top folder, which holds jobs/ and infra/platform.yaml
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Print the jobs and what each waits for, as a Mermaid flowchart
+    Graph {
+        /// The repository's top folder, which holds jobs/
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
@@ -161,6 +172,22 @@ enum Command {
     },
 }
 
+/// With `--needs`, wait until each of those jobs has succeeded today.
+async fn wait_for_needs(
+    args: &Args,
+    history: Option<&config::History>,
+    began: std::time::SystemTime,
+) -> Result<()> {
+    if args.needs.is_empty() {
+        return Ok(());
+    }
+    let history = history
+        .filter(|_| args.job.is_some())
+        .context("--needs waits on run records: it needs --job and [history] in the config")?;
+    let place = ucnb::history::Place::open(history).await?;
+    ucnb::history::wait(&place, &args.needs, began, args.memory_limit.as_deref()).await
+}
+
 /// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
 async fn jobs(
     action: &JobsAction,
@@ -168,6 +195,10 @@ async fn jobs(
     memory_limit: Option<&str>,
 ) -> Result<()> {
     use ucnb::schedule::{Infra, Scheduler};
+    if let JobsAction::Graph { root } = action {
+        print!("{}", ucnb::jobs::graph(&ucnb::jobs::load(root)?.0));
+        return Ok(());
+    }
     let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
         action
     else {
@@ -252,7 +283,11 @@ async fn main() -> std::process::ExitCode {
         let report = Arc::clone(&report);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
-            let message = format!("stopped: the job ran past its {seconds} second limit");
+            let mut message = format!("stopped: the job ran past its {seconds} second limit");
+            let waiting = ucnb::history::waiting();
+            if !waiting.is_empty() {
+                message += &format!(", still waiting for {}", waiting.join(", "));
+            }
             // Claimed first, so the error the stopped job returns cannot be reported in
             // place of the timeout. Then stopped before the record is written, which can
             // take seconds: a job reported as stopped must not carry on meanwhile.
@@ -275,7 +310,7 @@ async fn main() -> std::process::ExitCode {
             }
         });
     }
-    let outcome = run(args).await;
+    let outcome = run(args, report.began).await;
     let (status, code) = match &outcome {
         Ok(()) => ("ok", 0),
         // DuckDB's own category for a query that did not fit under --memory-limit: the
@@ -366,7 +401,7 @@ fn peak_memory_mb() -> Option<u64> {
     Some(kb / 1024)
 }
 
-async fn run(args: Args) -> Result<()> {
+async fn run(args: Args, began: std::time::SystemTime) -> Result<()> {
     if let Some(Command::Lambda) = args.command {
         return lambda::serve().await;
     }
@@ -383,6 +418,8 @@ async fn run(args: Args) -> Result<()> {
         {
             let _ = HISTORY.set(history);
         }
+        // A named `jobs` command (the hourly fold, say) waits like any other job.
+        wait_for_needs(&args, HISTORY.get(), began).await?;
         return jobs(action, args.config.as_deref(), args.memory_limit.as_deref()).await;
     }
     tracing_subscriber::fmt()
@@ -398,6 +435,7 @@ async fn run(args: Args) -> Result<()> {
             ucnb::lineage::record();
         }
     }
+    wait_for_needs(&args, cfg.history.as_ref(), began).await?;
     if let Some(Command::Hub) = args.command {
         let path = args
             .config

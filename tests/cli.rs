@@ -427,7 +427,7 @@ fn job_files_are_checked_before_anything_is_deployed() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
-    put("notebooks/daily.ipynb", "{}");
+    put("notebooks/daily.ipynb", r#"{"nbformat": 4, "cells": []}"#);
     put(
         "jobs/trading/daily-stakes.yaml",
         "description: Stakes by sport for yesterday\nrun: notebooks/daily.ipynb\nout: /tmp/out\nschedule: \"15 6 * * *\"\ntimezone: Europe/London\nplatform: fargate\ntimeout: 3600\nmemory_mb: 8192\nimportance: critical\n",

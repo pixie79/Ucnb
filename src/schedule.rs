@@ -191,6 +191,9 @@ pub fn job_args(name: &str, job: &Job, job_root: &str) -> Vec<String> {
     for (param, value) in &job.params {
         args.extend(["--param".into(), format!("{param}={value}")]);
     }
+    if !job.needs.is_empty() {
+        args.extend(["--needs".into(), job.needs.join(",")]);
+    }
     if let Some(notebook) = &job.run {
         args.extend(["run".into(), inside(notebook)]);
         if let Some(out) = &job.out {
@@ -614,6 +617,21 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scheduled_job_is_told_what_to_wait_for() {
+        let job: Job = serde_norway::from_str(
+            "sql: sql/report.sql\nschedule: \"15 6 * * *\"\nplatform: lambda\ntimeout: 300\nmemory_mb: 2048\nneeds: [trading/positions, risk/exposure]\n",
+        )
+        .unwrap();
+        let args = job_args("risk/report", &job, "/var/task").join(" ");
+        assert!(
+            args.contains(
+                "--needs trading/positions,risk/exposure sql --file /var/task/sql/report.sql"
+            ),
+            "{args}"
+        );
+    }
 
     #[test]
     fn cron_is_rewritten_for_eventbridge() {

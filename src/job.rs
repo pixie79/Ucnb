@@ -116,7 +116,7 @@ fn finish_python(reply: Reply, n: usize, out_dir: Option<&Path>, w: &mut impl Wr
 }
 
 /// The SQL a cell would run, and whether it must be read-only regardless.
-fn cell_sql(cell: &Cell) -> Result<Option<(String, bool)>> {
+pub(crate) fn cell_sql(cell: &Cell) -> Result<Option<(String, bool)>> {
     let mode = cell.ucnb["mode"].as_str().unwrap_or("sql");
     // A Genie cell's SQL is Databricks dialect and its cache dies with the UI.
     if cell.kind != Kind::Sql || mode == "genie" {

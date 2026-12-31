@@ -119,8 +119,91 @@ const VERBS: [&str; 9] = [
     "INSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "UPDATE", "DELETE", "MERGE", "COPY",
 ];
 
+/// What a whole script would read and write, without running any of it: for checking
+/// a job's file before the job is ever run. A table the script has already written by
+/// the time it reads it is its own work and not among the reads; one it reads first,
+/// or in the statement that writes it, is.
+pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
+    let Ok(conn) = Connection::open_in_memory() else {
+        return (reads, writes);
+    };
+    // Tables the script has made outright so far, in lower case.
+    let mut own = BTreeSet::new();
+    for statement in crate::sql::split_statements(sql) {
+        let mut made = Made::default();
+        let (read, written) = read(&conn, &statement, &mut made);
+        let read: Vec<String> = read
+            .into_iter()
+            .filter(|table| !own.contains(&table.to_lowercase()))
+            .collect();
+        reads.extend(read);
+        writes.extend(written);
+        // Nothing runs, so stand an empty one in its place: the statements after
+        // this one then see the name as the temporary table it will be.
+        own.extend(made.created.map(|name| name.to_lowercase()));
+        if let Some(name) = made.temporary {
+            let _ = conn.execute_batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE {} (i INT)",
+                crate::sql::quote_ident(&name)
+            ));
+        }
+        // A stand-in that the script drops or renames goes the same way, so a real
+        // table of its name is seen again. Never by running the script's own
+        // statement (a DROP can reach outside this database: a stored secret, say):
+        // the name is read from it, and a statement of ours is run on the stand-in,
+        // which is always a table whatever the script made.
+        let tokens = tokens(&statement);
+        let word = |i: usize| match tokens.get(i).map(|t| &t.kind) {
+            Some(Kind::Word(w)) => w.to_uppercase(),
+            _ => String::new(),
+        };
+        let mut at = 2;
+        while ["IF", "EXISTS"].contains(&word(at).as_str()) {
+            at += 1;
+        }
+        let (target, after) = name(&tokens, at);
+        let stand_in = target
+            .filter(|_| ["TABLE", "VIEW"].contains(&word(1).as_str()))
+            .and_then(|n| {
+                let before = n[..n.len() - 1].join(".").to_lowercase();
+                matches!(before.as_str(), "" | "temp" | "temp.main")
+                    .then(|| format!("temp.main.{}", crate::sql::quote_ident(&n[n.len() - 1])))
+            });
+        let ours = match (word(0).as_str(), stand_in, name(&tokens, after + 2).0) {
+            ("DROP", Some(table), _) => format!("DROP TABLE IF EXISTS {table}"),
+            ("ALTER", Some(table), Some(new))
+                if word(after) == "RENAME" && word(after + 1) == "TO" && new.len() == 1 =>
+            {
+                format!(
+                    "ALTER TABLE {table} RENAME TO {}",
+                    crate::sql::quote_ident(&new[0])
+                )
+            }
+            _ => continue,
+        };
+        let _ = conn.execute_batch(&ours);
+    }
+    (reads, writes)
+}
+
 /// What one statement, about to run on `conn`, reads and writes.
 fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
+    read(conn, statement, &mut Made::default())
+}
+
+/// What a statement brings into being, for `of_script`.
+#[derive(Default)]
+struct Made {
+    /// A temporary table or view, by its bare name.
+    temporary: Option<String>,
+    /// A table or view it creates or replaces outright: its contents are then
+    /// this script's, whatever was there before.
+    created: Option<String>,
+}
+
+/// As `tables`; `made` is set to the temporary table the statement makes, if it does.
+fn read(conn: &Connection, statement: &str, made: &mut Made) -> (Vec<String>, Vec<String>) {
     let mut found = Found::default();
     if let Some(reads) = query_tables(conn, statement) {
         found.reads = reads;
@@ -170,6 +253,7 @@ fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
         }
     };
     let mut temporary = false;
+    let mut definite = false;
     let is_table = match word(verb).as_str() {
         "INSERT" => {
             skip(&mut at, &["OR", "REPLACE", "IGNORE", "INTO"]);
@@ -180,7 +264,10 @@ fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
             temporary = ["TEMP", "TEMPORARY"].contains(&word(at).as_str());
             skip(&mut at, &["TEMP", "TEMPORARY"]);
             let table = ["TABLE", "VIEW"].contains(&word(at).as_str());
-            skip(&mut at, &["TABLE", "VIEW", "IF", "NOT", "EXISTS"]);
+            skip(&mut at, &["TABLE", "VIEW"]);
+            // IF NOT EXISTS may make nothing: the table is then whatever it was.
+            definite = table && word(at) != "IF";
+            skip(&mut at, &["IF", "NOT", "EXISTS"]);
             table
         }
         "DROP" | "ALTER" => {
@@ -211,7 +298,11 @@ fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
                 .is_some_and(|i| word(i) == "TO");
         match (temporary, copied_out) {
             // It does not exist yet, so nothing else would leave it out.
-            (true, _) => {}
+            (true, _) => made.temporary = target.last().cloned(),
+            (false, false) if definite => {
+                made.created = Some(target.join("."));
+                found.writes.push(target)
+            }
             (_, true) => found.reads.push(target),
             _ => found.writes.push(target),
         }
@@ -491,6 +582,73 @@ mod tests {
         assert_eq!(
             of("SELECT * FROM genie_answer JOIN t USING (i)").0,
             names(&["t"])
+        );
+    }
+
+    #[test]
+    fn a_script_is_read_without_being_run() {
+        let (reads, writes) = of_script(
+            "CREATE TEMP TABLE scratch AS SELECT * FROM prod.bets.placed; \
+             INSERT INTO scratch SELECT * FROM prod.bets.late; \
+             CREATE OR REPLACE TABLE prod.agg.daily AS SELECT * FROM scratch JOIN prod.ref.sports USING (sport);",
+        );
+        assert_eq!(
+            reads.into_iter().collect::<Vec<_>>(),
+            names(&["prod.bets.late", "prod.bets.placed", "prod.ref.sports"])
+        );
+        assert_eq!(
+            writes.into_iter().collect::<Vec<_>>(),
+            names(&["prod.agg.daily"])
+        );
+
+        // Read before it is written, and in the statement that writes it: someone
+        // else's table. Read after: the script's own.
+        let reads = |sql| of_script(sql).0.into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            reads("SELECT * FROM prod.t; INSERT INTO prod.t VALUES (1)"),
+            names(&["prod.t"])
+        );
+        assert_eq!(
+            reads("INSERT INTO prod.t SELECT * FROM PROD.T"),
+            names(&["PROD.T"])
+        );
+        assert_eq!(
+            reads("CREATE TABLE prod.t AS SELECT 1; SELECT * FROM Prod.T"),
+            names(&[])
+        );
+        // Only a table the script makes outright is its own: one it may merely add
+        // to, or may find already there, still holds someone else's rows.
+        assert_eq!(
+            reads("CREATE TABLE IF NOT EXISTS prod.t AS SELECT 1; SELECT * FROM prod.t"),
+            names(&["prod.t"])
+        );
+        assert_eq!(
+            reads("INSERT INTO prod.t VALUES (1); SELECT * FROM prod.t"),
+            names(&["prod.t"])
+        );
+        // A temporary table that is dropped or renamed no longer hides a real one.
+        assert_eq!(
+            reads("CREATE TEMP TABLE t (i INT); SELECT * FROM t; DROP TABLE t; SELECT * FROM t"),
+            names(&["t"])
+        );
+        assert_eq!(
+            reads(
+                "CREATE TEMP TABLE t (i INT); ALTER TABLE t RENAME TO u; SELECT * FROM t JOIN u USING (i)"
+            ),
+            names(&["t"])
+        );
+        assert_eq!(
+            reads(
+                "CREATE TEMP VIEW \"T x\" AS SELECT 1; DROP VIEW IF EXISTS temp.\"t X\"; SELECT * FROM \"t x\""
+            ),
+            names(&["t x"])
+        );
+        // Still hidden after a drop of something else, which is never run.
+        assert_eq!(
+            reads(
+                "CREATE TEMP TABLE t (i INT); DROP TABLE prod.t; DROP PERSISTENT SECRET t; SELECT * FROM t"
+            ),
+            names(&[])
         );
     }
 
