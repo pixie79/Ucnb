@@ -658,6 +658,8 @@ fn a_job_waits_for_the_jobs_it_needs() {
     )
     .unwrap();
     std::fs::write(today.join("notes#.json"), "{}").unwrap();
+    std::fs::create_dir(today.join("notes#")).unwrap();
+    std::fs::write(today.join("notes#").join("deep.json"), "{}").unwrap();
 
     // The day's runs, wherever they are kept, each once and in order; then the rest.
     let status = ucnb(
@@ -722,6 +724,27 @@ fn a_job_waits_for_the_jobs_it_needs() {
     }
     let leap = ucnb(&config, &["jobs", "status", "--date", "2028-02-29"]);
     assert!(leap.status.success(), "{}", text(&leap.stderr));
+    // A job file that cannot be read is said, not passed over; the limit is taken.
+    let broken = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(broken.path().join("jobs/risk")).unwrap();
+    std::fs::write(broken.path().join("jobs/risk/bad.yaml"), "schedule: [").unwrap();
+    let said = ucnb(
+        &config,
+        &[
+            "--memory-limit",
+            "1GB",
+            "jobs",
+            "status",
+            "--root",
+            broken.path().to_str().unwrap(),
+        ],
+    );
+    assert!(said.status.success(), "{}", text(&said.stderr));
+    assert!(
+        text(&said.stderr).contains("bad.yaml"),
+        "{}",
+        text(&said.stderr)
+    );
 
     // A named `jobs` command waits too, and says so when it cannot.
     let fold = ucnb(

@@ -306,7 +306,7 @@ pub async fn wait(
 
 /// Every run recorded for one UTC date, each once and earliest first: from the
 /// records still waiting and from the day's folded files.
-pub async fn on(place: &Place, date: &str) -> Result<Vec<Value>> {
+pub async fn on(place: &Place, date: &str, memory_limit: Option<&str>) -> Result<Vec<Value>> {
     if !real_date(date) {
         bail!("{date:?} is not a date: use YYYY-MM-DD");
     }
@@ -326,6 +326,12 @@ pub async fn on(place: &Place, date: &str) -> Result<Vec<Value>> {
         }
     }
     let db = duckdb::Connection::open_in_memory()?;
+    if let Some(limit) = memory_limit {
+        db.execute_batch(&format!(
+            "SET memory_limit = {}",
+            crate::sql::quote_lit(limit)
+        ))?;
+    }
     let scratch = private_folder()?;
     let mut read = async || -> Result<()> {
         let mut done = BTreeSet::new();
@@ -373,7 +379,11 @@ pub async fn on(place: &Place, date: &str) -> Result<Vec<Value>> {
 /// Whether a listed name is a file ucnb itself would have written: of that ending,
 /// and of characters that reach the same object when asked for (see `by_date`).
 fn ours(name: &str, ending: &str) -> bool {
-    let file = name.rsplit('/').next().unwrap_or_default();
+    // Exactly top/date/file: a folder further down is nobody's record either.
+    let mut parts = name.split('/').skip(2);
+    let (Some(file), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
     file.ends_with(ending)
         && file
             .chars()

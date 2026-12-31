@@ -216,11 +216,16 @@ async fn jobs(
         let date = date
             .clone()
             .unwrap_or_else(|| ucnb::history::date_of(std::time::SystemTime::now()));
-        let mut runs = ucnb::history::on(&place, &date).await?;
+        let mut runs = ucnb::history::on(&place, &date, memory_limit).await?;
         // The job files are optional here: without them, only what ran is shown.
-        let mut jobs = ucnb::jobs::load(root)
-            .map(|(jobs, _)| jobs)
-            .unwrap_or_default();
+        let mut jobs = Default::default();
+        if root.join("jobs").is_dir() {
+            let (found, problems) = ucnb::jobs::load(root)?;
+            for problem in &problems {
+                eprintln!("{problem}");
+            }
+            jobs = found;
+        }
         if *failed {
             runs.retain(|run| run["status"] != "ok");
             jobs.clear();
