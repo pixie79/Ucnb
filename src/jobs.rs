@@ -368,27 +368,35 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
     }
     // What a job reads that another writes, it must wait for: the order then holds
     // whenever each is scheduled. Read from the SQL itself, so nobody has to remember.
-    let lineage: BTreeMap<&str, _> = jobs
-        .iter()
-        .map(|(name, (_, job))| (name.as_str(), tables(root, job)))
-        .collect();
+    let mut lineage: BTreeMap<&str, _> = BTreeMap::new();
+    for (name, (shown, job)) in &jobs {
+        match tables(root, job) {
+            Ok(tables) => lineage.insert(name.as_str(), tables),
+            Err(e) => {
+                problems.push(format!("{shown}: {e:#}"));
+                lineage.insert(name.as_str(), Default::default())
+            }
+        };
+    }
     let lower = |table: &String| table.to_lowercase();
     for (name, (shown, _)) in &jobs {
-        let (reads, writes) = &lineage[name.as_str()];
-        let own: BTreeSet<String> = writes.iter().map(lower).collect();
+        let (reads, _) = &lineage[name.as_str()];
         for (other, (_, written)) in &lineage {
-            // Not one it waits for already, and not one that waits for it: that one
-            // reads what this job leaves, and cannot also come first.
-            if *other == name || reaches(name, other, &needs) || reaches(other, name, &needs) {
+            // Not itself, and not one it waits for already.
+            if *other == name || reaches(name, other, &needs) {
                 continue;
             }
             let written: BTreeSet<String> = written.iter().map(lower).collect();
-            for table in reads.iter().filter(|t| !own.contains(&lower(t))) {
-                if written.contains(&lower(table)) {
-                    problems.push(format!(
+            for table in reads.iter().filter(|t| written.contains(&lower(t))) {
+                problems.push(match reaches(other, name, &needs) {
+                    // Adding it would make a circle: the order itself is wrong.
+                    true => format!(
+                        "{shown}: reads {table}, which {other} writes, but {other} waits for this job: one of the two must change"
+                    ),
+                    false => format!(
                         "{shown}: reads {table}, which {other} writes: add {other} to needs"
-                    ));
-                }
+                    ),
+                });
             }
         }
     }
@@ -401,25 +409,32 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
 }
 
 /// The tables a job's SQL reads and writes, from its file and without running it. A
-/// notebook's Python cells are not read; a file that cannot be read is reported elsewhere.
-fn tables(root: &Path, job: &Job) -> (BTreeSet<String>, BTreeSet<String>) {
+/// notebook's Python cells are not read. A file that is not there is reported
+/// elsewhere; one that is there and cannot be read as what it should be is an error.
+fn tables(root: &Path, job: &Job) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
     let text = |file: &PathBuf| std::fs::read(root.join(file)).ok();
     let sql = match (&job.sql, &job.run) {
         (Some(file), _) => text(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-        (_, Some(file)) => text(file)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .and_then(|doc| crate::ipynb::from_ipynb(doc).ok())
-            .map(|notebook| {
-                let cells = notebook.cells.iter();
-                let sql: Vec<String> = cells
-                    .filter_map(|cell| crate::job::cell_sql(cell).ok().flatten())
-                    .map(|(sql, _)| sql)
-                    .collect();
-                sql.join(";\n")
-            }),
+        (_, Some(file)) => match text(file) {
+            Some(bytes) => {
+                let notebook = serde_json::from_slice(&bytes)
+                    .context("not a notebook file")
+                    .and_then(crate::ipynb::from_ipynb)
+                    .with_context(|| format!("{} cannot be read", file.display()))?;
+                let mut sql = Vec::new();
+                for (n, cell) in notebook.cells.iter().enumerate() {
+                    let cell = crate::job::cell_sql(cell)
+                        .with_context(|| format!("{}, cell {}", file.display(), n + 1))?;
+                    sql.extend(cell.map(|(sql, _)| sql));
+                }
+                // On a line of its own: a cell may end in a `--` comment.
+                Some(sql.join("\n;\n"))
+            }
+            None => None,
+        },
         _ => None,
     };
-    crate::lineage::of_script(&sql.unwrap_or_default())
+    Ok(crate::lineage::of_script(&sql.unwrap_or_default()))
 }
 
 /// Whether `from` needs `to`, directly or through other jobs.
@@ -556,7 +571,7 @@ mod tests {
         let cell = |source: &str| serde_json::json!({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null, "source": source});
         let notebook =
             serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
-                cell("%sql\nCREATE TEMP TABLE positions AS SELECT * FROM PROD.trading.Positions"),
+                cell("%sql\nCREATE TEMP TABLE positions AS SELECT * FROM PROD.trading.Positions -- today's"),
                 cell("print('prod.raw.trades is not SQL here')"),
                 cell("%sql\nCREATE OR REPLACE TABLE prod.risk.exposure AS SELECT * FROM positions"),
             ]})
@@ -597,6 +612,31 @@ mod tests {
         let dir = files("needs: [trading/positions]\n", "needs: [risk/exposure]\n");
         let (jobs, problems) = load(dir.path()).unwrap();
         assert_eq!(problems, Vec::<String>::new());
+        // The wrong way round: the job that writes the table waits for the one that
+        // reads it. A notebook that is not one is said so, not read as empty.
+        let dir = files("", "needs: [risk/exposure]\n");
+        let positions = dir.path().join("jobs/trading/positions.yaml");
+        let text = std::fs::read_to_string(&positions).unwrap();
+        std::fs::write(&positions, format!("{text}needs: [risk/report]\n")).unwrap();
+        let (_, problems) = load(dir.path()).unwrap();
+        assert_eq!(
+            problems,
+            [
+                "jobs/risk/exposure.yaml: reads PROD.trading.Positions, which trading/positions writes, but trading/positions waits for this job: one of the two must change",
+                "jobs/risk/report.yaml: reads prod.trading.positions, which trading/positions writes, but trading/positions waits for this job: one of the two must change",
+            ]
+        );
+        std::fs::write(
+            dir.path().join("notebooks/exposure.ipynb"),
+            "{\"cells\": 3}",
+        )
+        .unwrap();
+        let (_, problems) = load(dir.path()).unwrap();
+        assert!(
+            problems[0]
+                .starts_with("jobs/risk/exposure.yaml: notebooks/exposure.ipynb cannot be read"),
+            "{problems:?}"
+        );
         assert_eq!(
             graph(&jobs),
             "graph LR\n  j0[\"risk/exposure\"]\n  j2 --> j0\n  j1[\"risk/report\"]\n  j0 --> j1\n  j2[\"trading/positions\"]\n"
@@ -609,7 +649,7 @@ mod tests {
             ("jobs/README.md", "what these are"),
             ("jobs/trading/daily.yaml", DAILY),
             ("jobs/risk/check.yaml", CHECK),
-            ("notebooks/daily.ipynb", "{}"),
+            ("notebooks/daily.ipynb", r#"{"nbformat": 4, "cells": []}"#),
             ("sql/check.sql", "SELECT 1"),
         ]);
         let (jobs, problems) = load(dir.path()).unwrap();
@@ -689,7 +729,7 @@ mod tests {
                 "jobs/trading/size.yaml",
                 &DAILY.replace("memory_mb: 8192", "memory_mb: 513"),
             ),
-            ("notebooks/daily.ipynb", "{}"),
+            ("notebooks/daily.ipynb", r#"{"nbformat": 4, "cells": []}"#),
             ("sql/check.sql", "SELECT 1"),
         ]);
         let (_, problems) = load(dir.path()).unwrap();
@@ -839,7 +879,7 @@ mod tests {
         let dir = repo(&[
             ("jobs/locked/x.yaml", DAILY),
             ("jobs/trading/typo.yaml", &format!("{DAILY}timeot: 5\n")),
-            ("notebooks/daily.ipynb", "{}"),
+            ("notebooks/daily.ipynb", r#"{"nbformat": 4, "cells": []}"#),
         ]);
         let locked = dir.path().join("jobs/locked");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
