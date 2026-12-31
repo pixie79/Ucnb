@@ -482,7 +482,8 @@ pub fn template(infra: &Infra) -> Result<Value> {
                         "Principal": {"Service": "events.amazonaws.com"},
                         "Action": "sns:Publish",
                         "Resource": {"Ref": topic},
-                        "Condition": {"ArnEquals": {"aws:SourceArn": get("KilledTask", "Arn")}},
+                        // No Condition here: EventBridge cannot publish to a topic whose
+                        // policy has one for it (AWS's own note).
                     }, {
                         "Effect": "Allow",
                         "Principal": {"Service": "cloudwatch.amazonaws.com"},
@@ -919,6 +920,9 @@ mod tests {
                 && may_tell.contains("cloudwatch.amazonaws.com"),
             "{may_tell}"
         );
+        // EventBridge is refused by a topic whose grant to it carries a condition.
+        let grants = &made["KilledTaskMayTell"]["Properties"]["PolicyDocument"]["Statement"];
+        assert!(grants[0].get("Condition").is_none() && grants[1].get("Condition").is_some());
 
         // An ARN that says more than a name would make one thing and schedule another.
         let aliased: Infra =
