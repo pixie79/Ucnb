@@ -1,0 +1,19 @@
+# For a container that runs scheduled jobs (see examples/jobs-repo).
+
+[workspaces.prod]
+host = "https://<workspace>.cloud.databricks.com"
+catalogs = ["main"]
+aws_region = "eu-west-1"
+prefix = "prod_"
+
+# Every named run leaves a record here; `ucnb jobs fold`, hourly, gathers them
+# into one Parquet file per day. Jobs that need other jobs read it to know
+# when to start.
+[history]
+url = "s3://ucnb-history/prod"
+region = "eu-west-1"
+
+# The model behind `ucnb ask`. It is sent the question and column names, never rows.
+[ai]
+endpoint = "my-serving-endpoint"
+workspace = "prod"

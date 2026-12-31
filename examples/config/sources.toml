@@ -1,0 +1,28 @@
+# Data outside Unity Catalog. Only where each credential is kept goes here;
+# the credential itself is fetched when ucnb starts.
+
+[workspaces.prod]
+host = "https://<workspace>.cloud.databricks.com"
+catalogs = ["main"]
+aws_region = "eu-west-2"
+prefix = "prod_"
+
+# FROM 's3://ref-bucket/prices/latest.parquet'
+[sources.ref_prices]
+kind = "s3"
+scope = "s3://ref-bucket/prices/"
+region = "eu-west-2"
+secret = "aws-sm:ref/prices-reader"
+
+# FROM read_json('https://api.partner.example/v1/odds')
+[sources.partner_api]
+kind = "http"
+scope = "https://api.partner.example/"
+secret = "databricks:prod/etl/partner-token"
+
+# FROM orders_db.public.orders
+[sources.orders_db]
+kind = "postgres"
+scope = "postgres://db.example.com:5432/orders"
+username = "reader"
+secret = "env:ORDERS_DB_PASSWORD"
