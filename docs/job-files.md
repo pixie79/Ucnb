@@ -110,9 +110,10 @@ jobs/risk/exposure.yaml: reads prod_main.trading.positions, which trading/positi
 
 - Table names are compared as written, so use the same full name in both
   jobs.
-- A table the job has already written earlier in its own script is its
-  own work. One it reads first, or in the statement that writes it, is
-  not.
+- A table the job has created or replaced outright earlier in its own
+  script (`CREATE TABLE`, `CREATE OR REPLACE TABLE`) is its own work. One
+  it reads first, reads in the statement that writes it, or only adds to
+  (`INSERT`, `CREATE TABLE IF NOT EXISTS`) is not.
 - Temporary tables are never counted.
 - If the job that writes the table already waits for the job that reads
   it, the check says the order itself must change.
