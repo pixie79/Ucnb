@@ -73,7 +73,7 @@ job                status   started   seconds  peak MB  message
 trading/positions  ok       06:15:02  41.3     812
 risk/exposure      error    06:20:01  3.9      214      Catalog Error: Table with name positions does not exist!
 risk/exposure      ok       06:31:07  58.0     905
-risk/report        missed   06:25:00                    no record of the run due at 06:25
+risk/report        missed   06:25:00                    no record of the run due: 06:25
 ```
 
 | Option | Meaning |

@@ -654,12 +654,18 @@ pub fn expected(
                 at => missed.push(at),
             }
         }
-        let times = |at: &[i64]| at.iter().map(|&at| clock(at)).collect::<Vec<_>>().join(" ");
+        // Each time, or how many and between when: the table cuts a long message.
+        let times = |at: &[i64]| match at {
+            [first, .., last] if at.len() > 6 => {
+                format!("{} times, {} to {}", at.len(), clock(*first), clock(*last))
+            }
+            _ => at.iter().map(|&at| clock(at)).collect::<Vec<_>>().join(" "),
+        };
         if !missed.is_empty() {
             row(
                 "missed",
                 &missed,
-                format!("no record of the run due at {}", times(&missed)),
+                format!("no record of the run due: {}", times(&missed)),
             );
         }
         if !awaited.is_empty() {
@@ -848,6 +854,11 @@ mod tests {
                 "b/check scheduled 2026-07-01 05:45:00",
             ]
         );
+        assert_eq!(
+            rows[1]["message"],
+            "no record of the run due: 21 times, 00:15 to 05:15"
+        );
+        assert_eq!(rows[3]["message"], "72 times, 06:00 to 23:45");
         // The day after, everything without a record was missed; the day before the
         // date, all of it is to come; on a Sunday the weekday job is not due.
         let later = expected(&runs, &[], &jobs, "2026-07-01", at(day + 1, 60)).unwrap();
