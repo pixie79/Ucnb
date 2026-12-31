@@ -641,6 +641,139 @@ fn a_job_waits_for_the_jobs_it_needs() {
     assert!(text(&done.stdout).contains("42"));
     assert!(took.as_secs() >= 8, "{took:?}");
 
+    // A record still waiting whose run began before the folded one, with a reason
+    // over several lines; and a file that is nobody's record, beside them.
+    let today = std::fs::read_dir(history.join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let date = today.file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::write(
+        today.join("early.job__000001-aaaaaaaa.json"),
+        serde_json::json!({"job": "early/job", "run": "early/job@1", "status": "error",
+            "message": "first line\n\tsecond line", "started": format!("{date}T00:00:01Z")})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(today.join("notes#.json"), "{}").unwrap();
+    std::fs::create_dir(today.join("notes#")).unwrap();
+    std::fs::write(today.join("notes#").join("deep.json"), "{}").unwrap();
+
+    // The day's runs, wherever they are kept, each once and in order; then the rest.
+    let status = ucnb(
+        &config,
+        &["jobs", "status", "--root", dir.path().to_str().unwrap()],
+    );
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    let shown = text(&status.stdout);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert!(
+        lines[0].starts_with("job") && lines[0].contains("peak MB"),
+        "{shown}"
+    );
+    let of = |job: &str, status: &str| {
+        let found = lines
+            .iter()
+            .filter(|l| l.starts_with(&format!("{job} ")) && l.contains(status));
+        found.count()
+    };
+    assert!(
+        lines[1].starts_with("early/job") && lines[1].ends_with("first line second line"),
+        "{shown}"
+    );
+    assert_eq!(of("trading/positions", " ok "), 1, "{shown}");
+    assert_eq!(
+        (of("risk/exposure", " error "), of("risk/exposure", " ok ")),
+        (1, 1),
+        "{shown}"
+    );
+    assert_eq!(
+        (of("risk/report", " timeout "), of("risk/report", " ok ")),
+        (1, 1),
+        "{shown}"
+    );
+    assert!(shown.contains("nowhere"), "{shown}");
+    let failed = ucnb(&config, &["jobs", "status", "--failed"]);
+    let failed = text(&failed.stdout);
+    assert!(
+        failed.contains("timeout") && failed.contains("error") && !failed.contains(" ok "),
+        "{failed}"
+    );
+    // A day nothing ran: every job in the files is listed as not run, unless only
+    // failures were asked for.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/jobs-repo");
+    let idle = ucnb(
+        &config,
+        &["jobs", "status", "--root", root, "--date", "2020-01-01"],
+    );
+    let idle = text(&idle.stdout);
+    for job in ["trading/positions", "risk/exposure", "risk/report"] {
+        assert!(
+            idle.lines()
+                .any(|l| l.starts_with(job) && l.contains("no run")),
+            "{idle}"
+        );
+    }
+    let quiet = ucnb(
+        &config,
+        &[
+            "jobs",
+            "status",
+            "--root",
+            root,
+            "--date",
+            "2020-01-01",
+            "--failed",
+        ],
+    );
+    assert!(!text(&quiet.stdout).contains("no run"));
+    let other = ucnb(&config, &["jobs", "status", "--date", "2020-01-01"]);
+    assert_eq!(
+        text(&other.stdout).lines().count(),
+        1,
+        "{}",
+        text(&other.stdout)
+    );
+    for bad in [
+        "yesterday",
+        "2026-02-30",
+        "2026-13-01",
+        "----------",
+        "2026-1-01",
+    ] {
+        let bad = ucnb(&config, &["jobs", "status", &format!("--date={bad}")]);
+        assert!(
+            text(&bad.stderr).contains("is not a date"),
+            "{}",
+            text(&bad.stderr)
+        );
+    }
+    let leap = ucnb(&config, &["jobs", "status", "--date", "2028-02-29"]);
+    assert!(leap.status.success(), "{}", text(&leap.stderr));
+    // A job file that cannot be read is said, not passed over; the limit is taken.
+    let broken = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(broken.path().join("jobs/risk")).unwrap();
+    std::fs::write(broken.path().join("jobs/risk/bad.yaml"), "schedule: [").unwrap();
+    let said = ucnb(
+        &config,
+        &[
+            "--memory-limit",
+            "1GB",
+            "jobs",
+            "status",
+            "--root",
+            broken.path().to_str().unwrap(),
+        ],
+    );
+    assert!(said.status.success(), "{}", text(&said.stderr));
+    assert!(
+        text(&said.stderr).contains("bad.yaml"),
+        "{}",
+        text(&said.stderr)
+    );
+
     // A named `jobs` command waits too, and says so when it cannot.
     let fold = ucnb(
         &config,

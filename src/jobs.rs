@@ -511,6 +511,50 @@ fn circle_from<'a>(
     visit(start, start, needs, &mut BTreeSet::new(), &mut path).then_some(path)
 }
 
+/// A day's runs as a table for a person to read, earliest first; then, from the job
+/// files if there are any, the jobs with no run that day.
+pub fn status(runs: &[serde_json::Value], jobs: &BTreeMap<String, Job>) -> String {
+    let mut rows =
+        vec![["job", "status", "started", "seconds", "peak MB", "message"].map(String::from)];
+    let text = |run: &serde_json::Value, field: &str| match &run[field] {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    for run in runs {
+        let started = text(run, "started");
+        rows.push([
+            text(run, "job"),
+            text(run, "status"),
+            // The time of day: the date is the one asked for.
+            started.get(11..19).unwrap_or(&started).to_owned(),
+            text(run, "seconds"),
+            text(run, "peak_memory_mb"),
+            // On one line: an error from DuckDB can be several.
+            text(run, "message")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect(),
+        ]);
+    }
+    for name in jobs.keys() {
+        if !runs.iter().any(|run| run["job"] == name.as_str()) {
+            rows.push([
+                name.clone(),
+                "no run".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]);
+        }
+    }
+    lay_out(&rows)
+}
+
 /// The jobs as a table for a person to read.
 pub fn table(jobs: &BTreeMap<String, Job>) -> String {
     let mut rows = vec![
@@ -538,6 +582,11 @@ pub fn table(jobs: &BTreeMap<String, Job>) -> String {
             job.needs.join(", "),
         ]);
     }
+    lay_out(&rows)
+}
+
+/// Rows as text, each column as wide as its widest cell.
+fn lay_out<const N: usize>(rows: &[[String; N]]) -> String {
     let widths: Vec<usize> = (0..rows[0].len())
         .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
         .collect();

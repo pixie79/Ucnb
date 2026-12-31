@@ -258,7 +258,7 @@ pub async fn wait(
         for name in place.names("runs", Some(date)).await? {
             let file = name.rsplit('/').next().unwrap_or_default();
             let wanted = left.iter().any(|job| file.starts_with(&file_stem(job)));
-            if !wanted || read.contains(&name) {
+            if !wanted || !ours(&name, ".json") || read.contains(&name) {
                 continue;
             }
             // Gone since it was listed: folded, and in a day file by now.
@@ -277,7 +277,7 @@ pub async fn wait(
             if left.is_empty() {
                 break;
             }
-            if !name.ends_with(".parquet") || read.contains(&name) {
+            if !ours(&name, ".parquet") || read.contains(&name) {
                 continue;
             }
             let Some(bytes) = place.get(&name).await? else {
@@ -302,6 +302,123 @@ pub async fn wait(
         }
         tokio::time::sleep(LOOK).await;
     }
+}
+
+/// Every run recorded for one UTC date, each once and earliest first: from the
+/// records still waiting and from the day's folded files.
+pub async fn on(place: &Place, date: &str, memory_limit: Option<&str>) -> Result<Vec<Value>> {
+    if !real_date(date) {
+        bail!("{date:?} is not a date: use YYYY-MM-DD");
+    }
+    let mut runs: BTreeMap<String, Value> = BTreeMap::new();
+    let mut keep = |run: Value| {
+        if let Some(id) = run["run"].as_str().map(str::to_owned) {
+            runs.entry(id).or_insert(run);
+        }
+    };
+    for name in place.names("runs", Some(date)).await? {
+        // Gone since it was listed: folded, and read from the day's file below.
+        if ours(&name, ".json")
+            && let Some(bytes) = place.get(&name).await?
+            && let Ok(run) = serde_json::from_slice::<Value>(&bytes)
+        {
+            keep(run);
+        }
+    }
+    let db = duckdb::Connection::open_in_memory()?;
+    if let Some(limit) = memory_limit {
+        db.execute_batch(&format!(
+            "SET memory_limit = {}",
+            crate::sql::quote_lit(limit)
+        ))?;
+    }
+    let scratch = private_folder()?;
+    let mut read = async || -> Result<()> {
+        let mut done = BTreeSet::new();
+        // A fold that runs meanwhile swaps the day's files for a new one. A listed
+        // file that has gone means the list is stale: take the list again.
+        for _ in 0..3 {
+            let mut all = true;
+            for name in place.names("days", Some(date)).await? {
+                if !ours(&name, ".parquet") || done.contains(&name) {
+                    continue;
+                }
+                let Some(bytes) = place.get(&name).await? else {
+                    all = false;
+                    continue;
+                };
+                let file = scratch.join("day.parquet");
+                std::fs::write(&file, bytes)?;
+                let mut rows = db.prepare(&format!(
+                    "SELECT to_json(day)::VARCHAR FROM read_parquet({}) AS day",
+                    crate::sql::quote_lit(&file.to_string_lossy())
+                ))?;
+                for row in rows.query_map([], |r| r.get::<_, String>(0))? {
+                    keep(serde_json::from_str(&row?)?);
+                }
+                done.insert(name);
+            }
+            if all {
+                return Ok(());
+            }
+        }
+        bail!("the history for {date} kept changing while it was read: try again")
+    };
+    let outcome = read().await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    outcome?;
+    let mut runs: Vec<Value> = runs.into_values().collect();
+    // A record says 2026-12-31T06:15:02Z and a folded file 2026-12-31 06:15:02.
+    runs.sort_by_key(|run| {
+        let started = run["started"].as_str().unwrap_or_default();
+        started.replace('T', " ").trim_end_matches('Z').to_owned()
+    });
+    Ok(runs)
+}
+
+/// Whether a listed name is a file ucnb itself would have written: of that ending,
+/// and of characters that reach the same object when asked for (see `by_date`).
+fn ours(name: &str, ending: &str) -> bool {
+    // Exactly top/date/file: a folder further down is nobody's record either.
+    let mut parts = name.split('/').skip(2);
+    let (Some(file), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    file.ends_with(ending)
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// A day that exists, written YYYY-MM-DD.
+fn real_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let digits = |part: &str, n: usize| part.len() == n && part.chars().all(|c| c.is_ascii_digit());
+    let [year, month, day] = parts[..] else {
+        return false;
+    };
+    if !(digits(year, 4) && digits(month, 2) && digits(day, 2)) {
+        return false;
+    }
+    let (year, month, day): (u32, u32, u32) = (
+        year.parse().unwrap_or(0),
+        month.parse().unwrap_or(0),
+        day.parse().unwrap_or(0),
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+}
+
+/// The UTC date of a moment, as YYYY-MM-DD.
+pub fn date_of(moment: SystemTime) -> String {
+    utc(moment)[..10].to_owned()
 }
 
 /// One run, as it is recorded.

@@ -5,7 +5,8 @@ record of how it ended. An hourly fold gathers the records into one
 Parquet file per day, which makes the history a table any engine can
 read.
 
-Not built yet: the status page and alerts (phases 21 and 23 of the
+Not built yet: a Jobs page in the notebook, missed runs worked out from
+the schedules, and alerts (phases 21 and 23 of the
 [build plan](../PLAN.md)).
 
 ## Switching it on
@@ -56,6 +57,33 @@ gathers each day's records into one Parquet file under `days/<date>/` and
 removes them. To have it scheduled with the jobs, add
 `fold_history: lambda` (or `fargate`) to `infra/platform.yaml`:
 `ucnb jobs apply` then keeps an hourly schedule called `fold-history`.
+
+## Seeing a day's runs
+
+```zsh
+ucnb jobs status
+```
+
+prints every run of the day (UTC), earliest first, with how it ended, how
+long it took, its peak memory and the reason if it failed. It reads both
+the records still waiting and the day's folded files.
+
+```
+job                status   started   seconds  peak MB  message
+trading/positions  ok       06:15:02  41.3     812
+risk/exposure      error    06:20:01  3.9      214      Catalog Error: Table with name positions does not exist!
+risk/exposure      ok       06:31:07  58.0     905
+risk/report        no run
+```
+
+| Option | Meaning |
+|---|---|
+| `--date 2026-12-30` | Another day. |
+| `--failed` | Only runs that did not end `ok`. |
+| `--root <folder>` | The repository's top folder. If it holds `jobs/`, jobs with no run that day are listed as `no run`. |
+
+`no run` only means there is no record for that job on that date. ucnb
+does not yet work out from the schedule whether one was due.
 
 ## Reading the history
 
