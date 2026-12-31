@@ -46,4 +46,4 @@ tower = { version = "0.5.3", features = ["util"] }
 
 [features]
 # Static DuckDB for a true single-file release binary (slow first build).
-bundled = ["duckdb/bundled", "duckdb/json", "duckdb/parquet"]
+bundled = ["duckdb/bundled", "duckdb/bundled-icu", "duckdb/json", "duckdb/parquet"]
