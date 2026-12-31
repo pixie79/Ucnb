@@ -22,8 +22,13 @@ stack:
   image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.20.0
   # Made for the run history: [history] url = "s3://ucnb-history/prod"
   history_bucket: ucnb-history
-  # What lets a job reach its secrets and data.
-  job_policies: ["arn:aws:iam::123456789012:policy/ucnb-jobs-data"]
+  # The ECR repository, made by a template of its own: ucnb jobs infra --repository
+  repository: ucnb
+  # What a job may reach, each thing named. Nothing else is given.
+  access:
+    secrets: ["arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/databricks-??????"]
+    read: [trading-landing/prices]
+    write: [risk-results]
   log_retention_days: 30
   # By the importance in each job file. A level left out tells nobody.
   alerts:

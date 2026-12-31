@@ -177,7 +177,14 @@ template: deploying it is your own pipeline's work.
 stack:
   image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.20.0
   history_bucket: ucnb-history
-  job_policies: ["arn:aws:iam::123456789012:policy/ucnb-jobs-data"]
+  repository: ucnb
+  access:
+    secrets: ["arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/databricks-??????"]
+    read: [trading-landing/prices]
+    write: [risk-results]
+  network:
+    cidr: 10.40.0.0/16
+    zones: 2
   log_retention_days: 30
   alerts:
     critical:
@@ -188,9 +195,12 @@ stack:
 
 | Field | Meaning |
 |---|---|
-| `image` | The job image in ECR. The template does not make the repository or push the image. |
+| `image` | The job image in ECR, with its tag. |
+| `repository` | Optional. An ECR repository to make, in a template of its own (below). |
+| `access` | Optional. What jobs may reach, each thing named: `secrets` (Secrets Manager ARNs), `read` and `write` (a bucket, or `bucket/prefix`). |
+| `network` | Optional. A network to make for Fargate jobs: `cidr` (a /16 to /22) and `zones` (1 to 3, 2 if left out). |
 | `history_bucket` | A bucket to make for the [run history](run-history.md). Private, encrypted, and kept if the stack is deleted. Leave out to use one of your own. |
-| `job_policies` | Managed policies given to the roles jobs run as: what lets a job read its secrets and data. The template gives those roles the history bucket and their logs, nothing else. |
+| `job_policies` | Optional. Managed policies of your own, added to the roles jobs run as, for anything `access` cannot say. |
 | `log_retention_days` | How long job logs are kept. 30 if left out. |
 | `alerts` | Who is told when a job fails, by the job's `importance`. A level left out tells nobody. |
 
@@ -207,11 +217,38 @@ schedules `ucnb jobs apply` sets point at them:
 - for each importance under `alerts`: an SNS topic with the
   subscriptions listed, and an alarm that tells it
 
-It does not make the network (subnets, security groups), the image
-repository, or the policies in `job_policies`.
+### What is locked down
 
-Apply the template before the first `ucnb jobs apply`: the schedule
-group must exist.
+- **Jobs' roles** get their logs, the history bucket and what `access`
+  names. `ucnb jobs check` refuses a bare wildcard: a secret is one ARN
+  (its end may be `-??????`, the six characters AWS adds), a bucket is
+  a name with an optional prefix.
+- **The history bucket** is private, encrypted, refuses anything but
+  TLS, and is kept if the stack is deleted.
+- **The network**, if made: jobs run in private subnets with no public
+  address. The security group lets nothing in and only HTTPS out. They
+  reach out through one NAT gateway; S3 goes through a gateway endpoint
+  and not through the NAT.
+- **The repository**, if made: tags cannot be overwritten, images are
+  scanned when pushed, the last 30 are kept, and only this Lambda
+  function may pull as Lambda.
+
+Not made: VPC flow logs, a second NAT gateway (one zone's failure stops
+Fargate jobs reaching out), customer-managed keys.
+
+### The order to deploy in
+
+1. `ucnb jobs infra --repository` prints the repository's template.
+   Deploy it and push the image: the function and task definition
+   cannot be made without one.
+2. `ucnb jobs infra` prints the rest. Deploy it.
+3. If it made the network, copy its two outputs into the platform file:
+   `Subnets` to `fargate.subnets` and `SecurityGroup` to
+   `fargate.security_groups`. Until then `ucnb jobs plan` stops and
+   says so.
+4. `ucnb jobs apply`.
+
+Without `repository` or `network`, steps 1 and 3 are yours.
 
 ### Alerts
 

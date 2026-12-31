@@ -60,6 +60,42 @@ pub struct Stack {
     /// Who is told when a job fails, by the job's importance.
     #[serde(default)]
     pub alerts: BTreeMap<String, Vec<Subscriber>>,
+    /// An ECR repository to make for the job image, in a template of its own
+    /// (`ucnb jobs infra --repository`): it must hold the image before the rest is made.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// A network to make for Fargate jobs: private subnets that reach out through one
+    /// NAT gateway, and a security group that lets nothing in.
+    #[serde(default)]
+    pub network: Option<Network>,
+    /// What the jobs' own roles may read and write, each thing named.
+    #[serde(default)]
+    pub access: Access,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// The network's addresses, such as 10.40.0.0/16.
+    pub cidr: String,
+    /// How many availability zones the private subnets are spread over.
+    #[serde(default = "two")]
+    pub zones: u8,
+}
+
+fn two() -> u8 {
+    2
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Access {
+    /// Secrets Manager secrets, by ARN.
+    pub secrets: Vec<String>,
+    /// Buckets, or `bucket/prefix`, the jobs may read.
+    pub read: Vec<String>,
+    /// Buckets, or `bucket/prefix`, the jobs may read, write and delete in.
+    pub write: Vec<String>,
 }
 
 fn a_month() -> u32 {
@@ -94,6 +130,8 @@ pub struct FargateTarget {
     pub task_definition: String,
     /// The container's name in the task definition.
     pub container: String,
+    /// Empty only until a network the stack makes exists: then its Subnets output.
+    #[serde(default)]
     pub subnets: Vec<String>,
     #[serde(default)]
     pub security_groups: Vec<String>,
@@ -382,6 +420,11 @@ fn schedule(
         }
         Platform::Fargate => {
             let fargate = infra.fargate.as_ref().context("no fargate section")?;
+            if fargate.subnets.is_empty() {
+                bail!(
+                    "infra/platform.yaml: fargate.subnets is empty: put in the subnets jobs run in (the Subnets output of the stack, if it makes the network)"
+                );
+            }
             let cpu = fargate_cpu(memory_mb).context("memory above 120 GB")?;
             json!({
                 "Arn": fargate.cluster,

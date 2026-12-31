@@ -27,6 +27,39 @@ pub fn problems(infra: &Infra) -> Vec<String> {
     if stack.image.trim().is_empty() {
         say("image must be the job image's address in ECR".into());
     }
+    if let Some(network) = &stack.network {
+        let prefix = network
+            .cidr
+            .split_once('/')
+            .and_then(|(_, bits)| bits.parse::<u8>().ok());
+        if !prefix.is_some_and(|bits| (16..=22).contains(&bits)) {
+            say(format!(
+                "network: cidr {:?} must be a block from /16 to /22, such as 10.40.0.0/16",
+                network.cidr
+            ));
+        }
+        if !(1..=3).contains(&network.zones) {
+            say("network: zones must be 1, 2 or 3".into());
+        }
+    }
+    // Each thing a job may reach is named: nothing is given by a bare wildcard.
+    for secret in &stack.access.secrets {
+        if !(secret.starts_with("arn:") && secret.contains(":secret:"))
+            || secret.ends_with(":secret:*")
+        {
+            say(format!(
+                "access: secrets: {secret:?} must be one secret's ARN (its end may be -??????)"
+            ));
+        }
+    }
+    for place in stack.access.read.iter().chain(&stack.access.write) {
+        let bucket = place.split('/').next().unwrap_or_default();
+        if bucket.is_empty() || place.contains(['*', '?', ':']) {
+            say(format!(
+                "access: {place:?} must be a bucket's name, or bucket/prefix, with no wildcards"
+            ));
+        }
+    }
     for (level, subscribers) in &stack.alerts {
         if !LEVELS.contains(&level.as_str()) {
             say(format!(
@@ -100,9 +133,36 @@ pub fn template(infra: &Infra) -> Result<Value> {
         }})
     };
 
-    // What a job itself may do: the policies named, and the run history if it is here.
+    // What a job itself may do: the policies named, what `access` names, and the run
+    // history if it is here.
     let job_policies: Vec<Value> = stack.job_policies.iter().map(|arn| json!(arn)).collect();
     let mut job_may = Vec::new();
+    if !stack.access.secrets.is_empty() {
+        job_may.push(json!({
+            "Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": stack.access.secrets,
+        }));
+    }
+    let s3 = |rest: &str| json!({"Fn::Sub": format!("arn:${{AWS::Partition}}:s3:::{rest}")});
+    for (places, actions) in [
+        (&stack.access.read, vec!["s3:GetObject"]),
+        (
+            &stack.access.write,
+            vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+        ),
+    ] {
+        for place in places {
+            let (bucket, prefix) = place.split_once('/').unwrap_or((place, ""));
+            let mut list =
+                json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": s3(bucket)});
+            if !prefix.is_empty() {
+                list["Condition"] = json!({"StringLike": {"s3:prefix": [format!("{prefix}*")]}});
+            }
+            job_may.push(list);
+            job_may.push(json!({
+                "Effect": "Allow", "Action": actions, "Resource": s3(&format!("{bucket}/{prefix}*")),
+            }));
+        }
+    }
     if let Some(bucket) = &stack.history_bucket {
         add(
             "HistoryBucket",
@@ -122,6 +182,20 @@ pub fn template(infra: &Infra) -> Result<Value> {
                     ]},
                 },
             }),
+        );
+        // Only over TLS.
+        add(
+            "HistoryBucketPolicy",
+            json!({"Type": "AWS::S3::BucketPolicy", "Properties": {
+                "Bucket": {"Ref": "HistoryBucket"},
+                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "s3:*",
+                    "Resource": [get("HistoryBucket", "Arn"), {"Fn::Sub": "${HistoryBucket.Arn}/*"}],
+                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                }]},
+            }}),
         );
         job_may.push(json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": get("HistoryBucket", "Arn")}));
         job_may.push(json!({
@@ -362,10 +436,193 @@ pub fn template(infra: &Infra) -> Result<Value> {
         }
     }
 
-    Ok(json!({
+    // A network for Fargate jobs: nothing can reach in, and they reach out through one
+    // NAT gateway, to HTTPS only.
+    let mut outputs = Map::new();
+    if let Some(network) = &stack.network {
+        let tag = |name: &str| json!([{"Key": "Name", "Value": format!("{group}-{name}")}]);
+        let zones = usize::from(network.zones);
+        // One /24 for the NAT gateway's public subnet, then one per zone.
+        let block =
+            |n: usize| json!({"Fn::Select": [n, {"Fn::Cidr": [network.cidr, zones + 1, 8]}]});
+        let zone = |n: usize| json!({"Fn::Select": [n, {"Fn::GetAZs": ""}]});
+        add(
+            "Network",
+            json!({"Type": "AWS::EC2::VPC", "Properties": {
+                "CidrBlock": network.cidr, "EnableDnsSupport": true, "EnableDnsHostnames": true,
+                "Tags": tag("network"),
+            }}),
+        );
+        add(
+            "Gateway",
+            json!({"Type": "AWS::EC2::InternetGateway", "Properties": {"Tags": tag("gateway")}}),
+        );
+        add(
+            "GatewayAttached",
+            json!({"Type": "AWS::EC2::VPCGatewayAttachment", "Properties": {
+                "VpcId": {"Ref": "Network"}, "InternetGatewayId": {"Ref": "Gateway"},
+            }}),
+        );
+        add(
+            "PublicSubnet",
+            json!({"Type": "AWS::EC2::Subnet", "Properties": {
+                "VpcId": {"Ref": "Network"}, "CidrBlock": block(0), "AvailabilityZone": zone(0),
+                "MapPublicIpOnLaunch": false, "Tags": tag("public"),
+            }}),
+        );
+        add(
+            "PublicRoutes",
+            json!({"Type": "AWS::EC2::RouteTable", "Properties": {
+                "VpcId": {"Ref": "Network"}, "Tags": tag("public"),
+            }}),
+        );
+        add(
+            "PublicWayOut",
+            json!({"Type": "AWS::EC2::Route", "DependsOn": "GatewayAttached", "Properties": {
+                "RouteTableId": {"Ref": "PublicRoutes"}, "DestinationCidrBlock": "0.0.0.0/0",
+                "GatewayId": {"Ref": "Gateway"},
+            }}),
+        );
+        add(
+            "PublicSubnetRoutes",
+            json!({"Type": "AWS::EC2::SubnetRouteTableAssociation", "Properties": {
+                "SubnetId": {"Ref": "PublicSubnet"}, "RouteTableId": {"Ref": "PublicRoutes"},
+            }}),
+        );
+        add(
+            "NatAddress",
+            json!({"Type": "AWS::EC2::EIP", "DependsOn": "GatewayAttached", "Properties": {"Domain": "vpc"}}),
+        );
+        add(
+            "Nat",
+            json!({"Type": "AWS::EC2::NatGateway", "Properties": {
+                "SubnetId": {"Ref": "PublicSubnet"}, "AllocationId": get("NatAddress", "AllocationId"),
+                "Tags": tag("nat"),
+            }}),
+        );
+        add(
+            "PrivateRoutes",
+            json!({"Type": "AWS::EC2::RouteTable", "Properties": {
+                "VpcId": {"Ref": "Network"}, "Tags": tag("private"),
+            }}),
+        );
+        add(
+            "PrivateWayOut",
+            json!({"Type": "AWS::EC2::Route", "Properties": {
+                "RouteTableId": {"Ref": "PrivateRoutes"}, "DestinationCidrBlock": "0.0.0.0/0",
+                "NatGatewayId": {"Ref": "Nat"},
+            }}),
+        );
+        let mut subnets = Vec::new();
+        for n in 1..=zones {
+            let name = format!("PrivateSubnet{n}");
+            add(
+                &name,
+                json!({"Type": "AWS::EC2::Subnet", "Properties": {
+                    "VpcId": {"Ref": "Network"}, "CidrBlock": block(n), "AvailabilityZone": zone(n - 1),
+                    "MapPublicIpOnLaunch": false, "Tags": tag(&format!("private-{n}")),
+                }}),
+            );
+            add(
+                &format!("{name}Routes"),
+                json!({"Type": "AWS::EC2::SubnetRouteTableAssociation", "Properties": {
+                    "SubnetId": {"Ref": name}, "RouteTableId": {"Ref": "PrivateRoutes"},
+                }}),
+            );
+            subnets.push(json!({"Ref": name}));
+        }
+        // S3 stays on AWS's own network, and is not paid for through the NAT gateway.
+        add(
+            "S3Endpoint",
+            json!({"Type": "AWS::EC2::VPCEndpoint", "Properties": {
+                "VpcId": {"Ref": "Network"}, "VpcEndpointType": "Gateway",
+                "ServiceName": {"Fn::Sub": "com.amazonaws.${AWS::Region}.s3"},
+                "RouteTableIds": [{"Ref": "PrivateRoutes"}],
+            }}),
+        );
+        add(
+            "JobsSecurityGroup",
+            json!({"Type": "AWS::EC2::SecurityGroup", "Properties": {
+                "GroupDescription": "ucnb jobs: nothing in, HTTPS out",
+                "VpcId": {"Ref": "Network"},
+                "SecurityGroupEgress": [{
+                    "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0",
+                    "Description": "HTTPS out",
+                }],
+                "Tags": tag("jobs"),
+            }}),
+        );
+        outputs.insert(
+            "Subnets".into(),
+            json!({
+                "Description": "For fargate.subnets in infra/platform.yaml",
+                "Value": {"Fn::Join": [",", subnets]},
+            }),
+        );
+        outputs.insert(
+            "SecurityGroup".into(),
+            json!({
+                "Description": "For fargate.security_groups in infra/platform.yaml",
+                "Value": {"Ref": "JobsSecurityGroup"},
+            }),
+        );
+    }
+
+    let mut template = json!({
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": format!("ucnb jobs: where they run and who is told when one fails ({group}). Written by ucnb jobs infra: change infra/platform.yaml, not this."),
         "Resources": made,
+    });
+    if !outputs.is_empty() {
+        template["Outputs"] = outputs.into();
+    }
+    Ok(template)
+}
+
+/// A template of its own for the image repository, which must hold the image before
+/// the function and task definition in the main template can be made.
+pub fn repository(infra: &Infra) -> Result<Value> {
+    let name = infra
+        .stack
+        .as_ref()
+        .and_then(|stack| stack.repository.as_ref())
+        .context("infra/platform.yaml has no repository under stack: the ECR repository to make")?;
+    let mut properties = json!({
+        "RepositoryName": name,
+        // A tag, once pushed, is that image for good.
+        "ImageTagMutability": "IMMUTABLE",
+        "ImageScanningConfiguration": {"ScanOnPush": true},
+        "EncryptionConfiguration": {"EncryptionType": "AES256"},
+        "LifecyclePolicy": {"LifecyclePolicyText": json!({"rules": [{
+            "rulePriority": 1,
+            "description": "Keep the last 30 images",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 30},
+            "action": {"type": "expire"},
+        }]}).to_string()},
+    });
+    if let Some(lambda) = &infra.lambda {
+        // Lambda pulls the image itself, as this one function and no other.
+        properties["RepositoryPolicyText"] = json!({"Version": "2012-10-17", "Statement": [{
+            "Sid": "LambdaPulls",
+            "Effect": "Allow",
+            "Principal": {"Service": "lambda.amazonaws.com"},
+            "Action": ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+            "Condition": {"StringLike": {"aws:sourceArn": lambda.function}},
+        }]});
+    }
+    Ok(json!({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": "ucnb jobs: the image repository. Written by ucnb jobs infra --repository: change infra/platform.yaml, not this.",
+        "Resources": {"Repository": {
+            "Type": "AWS::ECR::Repository",
+            "DeletionPolicy": "Retain",
+            "UpdateReplacePolicy": "Retain",
+            "Properties": properties,
+        }},
+        "Outputs": {"Uri": {
+            "Description": "Push the image here; stack.image is this with a tag",
+            "Value": {"Fn::GetAtt": ["Repository", "RepositoryUri"]},
+        }},
     }))
 }
 
@@ -432,6 +689,35 @@ mod tests {
         );
         assert_eq!(made["ScheduleGroup"]["Properties"]["Name"], "ucnb-jobs");
         assert_eq!(made["HistoryBucket"]["DeletionPolicy"], "Retain");
+        assert!(made.contains_key("HistoryBucketPolicy"));
+        // What a job may reach is what the file names, for both platforms alike.
+        let may = &made["TaskRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"];
+        assert_eq!(
+            may,
+            &made["FunctionRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        );
+        let may = may.to_string();
+        assert!(may.contains("secret:ucnb/databricks-??????"), "{may}");
+        assert!(
+            may.contains(":s3:::trading-landing/prices*")
+                && may.contains(r#"{"s3:prefix":["prices*"]}"#),
+            "{may}"
+        );
+        assert!(
+            may.contains(":s3:::risk-results/*") && may.contains("s3:PutObject"),
+            "{may}"
+        );
+        assert!(!may.contains(r#""Resource":"*""#), "{may}");
+        // The example's network is its own: none is made.
+        assert!(!made.contains_key("Network") && template.get("Outputs").is_none());
+        let repository = repository(&infra).unwrap();
+        let made_there = &repository["Resources"]["Repository"]["Properties"];
+        assert_eq!(made_there["RepositoryName"], "ucnb");
+        assert_eq!(made_there["ImageTagMutability"], "IMMUTABLE");
+        assert_eq!(
+            made_there["RepositoryPolicyText"]["Statement"][0]["Condition"]["StringLike"]["aws:sourceArn"],
+            "arn:aws:lambda:eu-west-1:123456789012:function:ucnb-jobs"
+        );
         // A topic, a filter on each platform's log and an alarm for each level named;
         // nothing for a level nobody is told about.
         for level in ["Critical", "High"] {
@@ -504,6 +790,51 @@ mod tests {
             ]
         );
 
+        assert!(
+            repository(&infra)
+                .unwrap_err()
+                .to_string()
+                .contains("no repository")
+        );
+
+        // A network of its own: private subnets behind one NAT gateway, nothing in.
+        let with = text.replace(
+            "{image: i}",
+            "{image: i, network: {cidr: 10.40.0.0/16, zones: 3}}",
+        );
+        let with: Infra = serde_norway::from_str(&with).unwrap();
+        let networked = template(&with).unwrap();
+        let made = networked["Resources"].as_object().unwrap();
+        for name in [
+            "Network",
+            "Nat",
+            "PrivateSubnet1",
+            "PrivateSubnet3",
+            "S3Endpoint",
+            "JobsSecurityGroup",
+        ] {
+            assert!(made.contains_key(name), "{name}");
+        }
+        assert!(!made.contains_key("PrivateSubnet4"));
+        let group = &made["JobsSecurityGroup"]["Properties"];
+        assert!(group.get("SecurityGroupIngress").is_none());
+        assert_eq!(group["SecurityGroupEgress"][0]["ToPort"], 443);
+        assert_eq!(
+            networked["Outputs"]["Subnets"]["Value"]["Fn::Join"][1]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let mut names = Vec::new();
+        pointed_at(&networked, &mut names);
+        for name in names {
+            assert!(
+                made.contains_key(&name) || name.starts_with("AWS::"),
+                "{name} is not made"
+            );
+        }
+
         let none: Infra = serde_norway::from_str(&text.replace("stack: {image: i}\n", "")).unwrap();
         assert!(
             template(&none)
@@ -511,10 +842,7 @@ mod tests {
                 .to_string()
                 .contains("no stack section")
         );
-        let wrong = text.replace(
-            "{image: i}",
-            "{image: i, alerts: {urgent: [], high: [{protocol: slack, endpoint: x}]}}",
-        );
+        let wrong = text.replace("{image: i}", "{image: i, alerts: {urgent: [], high: [{protocol: slack, endpoint: x}]}, network: {cidr: 10.0.0.0/8, zones: 4}, access: {secrets: ['*', 'arn:aws:secretsmanager:eu-west-1:1:secret:*'], read: ['*'], write: ['b/*']}}");
         let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
         let said = problems(&wrong).join("\n");
         assert!(
@@ -522,5 +850,15 @@ mod tests {
             "{said}"
         );
         assert!(template(&wrong).is_err());
+        assert!(
+            said.contains("from /16 to /22") && said.contains("zones must be"),
+            "{said}"
+        );
+        assert_eq!(
+            said.matches("must be one secret's ARN").count(),
+            2,
+            "{said}"
+        );
+        assert_eq!(said.matches("with no wildcards").count(), 2, "{said}");
     }
 }

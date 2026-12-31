@@ -105,6 +105,10 @@ enum JobsAction {
         /// The repository's top folder, which holds jobs/ and infra/
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Print the template for the image repository alone: make it and push the
+        /// image before the rest
+        #[arg(long)]
+        repository: bool,
     },
     /// Print the jobs and what each waits for, as a Mermaid flowchart
     Graph {
@@ -247,7 +251,7 @@ async fn jobs(
     let (JobsAction::Check { root }
     | JobsAction::Plan { root }
     | JobsAction::Apply { root }
-    | JobsAction::Infra { root }) = action
+    | JobsAction::Infra { root, .. }) = action
     else {
         let cfg = Config::load(config)?;
         let history = cfg
@@ -286,8 +290,11 @@ async fn jobs(
     if !problems.is_empty() {
         bail!("{} problem(s) in the job files", problems.len());
     }
-    if let (JobsAction::Infra { .. }, Some(infra)) = (action, &infra) {
-        let template = ucnb::infra::template(infra)?;
+    if let (JobsAction::Infra { repository, .. }, Some(infra)) = (action, &infra) {
+        let template = match repository {
+            true => ucnb::infra::repository(infra)?,
+            false => ucnb::infra::template(infra)?,
+        };
         println!("{}", serde_json::to_string_pretty(&template)?);
         return Ok(());
     }
