@@ -530,7 +530,14 @@ pub fn status(runs: &[serde_json::Value], jobs: &BTreeMap<String, Job>) -> Strin
             started.get(11..19).unwrap_or(&started).to_owned(),
             text(run, "seconds"),
             text(run, "peak_memory_mb"),
-            text(run, "message").chars().take(80).collect(),
+            // On one line: an error from DuckDB can be several.
+            text(run, "message")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect(),
         ]);
     }
     for name in jobs.keys() {
