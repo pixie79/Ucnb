@@ -128,6 +128,7 @@ Planned with phases 13 and 14, because they open new ways for data to leave:
 | 27 | **Notebooks in a bucket**: with `[hub.notebooks]` the hub keeps each person's notebooks in a folder of their own in an S3 bucket (or any store that speaks its API) and answers the page's notebook calls itself, so sessions need no way into the bucket | Built (v0.13), against a stand-in bucket |
 | 28 | **Hub infrastructure**: load balancer, hub service and session task definition in the generated CloudFormation (with phase 23) | Planned |
 | 15 | DataFusion spike | Later |
+| 29 | **dbt import** (an option, not decided): `ucnb dbt import` turns a compiled dbt project into job files, one per model, with `needs` taken from dbt's manifest, regenerated in CI and never edited by hand. Views and full-refresh tables first; incremental models and snapshots stay on Databricks until writing `MERGE` to Unity Catalog tables from DuckDB has been tried. Embedding dbt's own engine was considered and left: it would run incremental models, snapshots, tests and macros as dbt wrote them, at the cost of a very large dependency and a second thing deciding run order | Option |
 
 Decided against (23 December 2026): an operating-system sandbox for Python cells. Python stays opt-in, consent-gated and never combined with the network allowlist.
 | 16 | SQL autocomplete (catalog, schema, table, column, alias), Markdown shown in text cells, results kept in the notebook file when asked | Built (v0.6); tested in a browser against local DuckDB, **autocomplete not tried against a real Unity Catalog** |
