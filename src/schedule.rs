@@ -426,6 +426,17 @@ fn schedule(
                     "infra/platform.yaml: fargate.subnets is empty: put in the subnets jobs run in (the Subnets output of the stack, if it makes the network)"
                 );
             }
+            // With none named, a task gets the network's default group, which lets
+            // everything out: not the HTTPS-only one the stack made.
+            let made = infra
+                .stack
+                .as_ref()
+                .is_some_and(|stack| stack.network.is_some());
+            if made && fargate.security_groups.is_empty() {
+                bail!(
+                    "infra/platform.yaml: fargate.security_groups is empty: put in the SecurityGroup output of the stack, or jobs run in the network's default group"
+                );
+            }
             let cpu = fargate_cpu(memory_mb).context("memory above 120 GB")?;
             json!({
                 "Arn": fargate.cluster,
@@ -699,6 +710,29 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_the_stack_makes_must_be_copied_in_whole() {
+        let job: Job = serde_norway::from_str(
+            "sql: sql/report.sql\nschedule: \"15 6 * * *\"\nplatform: fargate\ntimeout: 300\nmemory_mb: 2048\n",
+        )
+        .unwrap();
+        let platform = |fargate: &str| {
+            let text = format!(
+                "region: eu-west-1\nschedule_group: g\nscheduler_role: arn:aws:iam::1:role/s\njob_root: /work\nfargate: {{cluster: 'arn:aws:ecs:eu-west-1:1:cluster/c', task_definition: 'arn:aws:ecs:eu-west-1:1:task-definition/t', container: ucnb{fargate}}}\nstack: {{image: i, network: {{cidr: 10.40.0.0/16}}}}\n"
+            );
+            serde_norway::from_str::<Infra>(&text).unwrap()
+        };
+        let said =
+            |fargate: &str| wanted("a/b", &job, &platform(fargate)).map_err(|e| e.to_string());
+        assert!(said("").unwrap_err().contains("fargate.subnets is empty"));
+        assert!(
+            said(", subnets: [subnet-1]")
+                .unwrap_err()
+                .contains("fargate.security_groups is empty")
+        );
+        assert!(said(", subnets: [subnet-1], security_groups: [sg-1]").is_ok());
+    }
 
     #[test]
     fn a_scheduled_job_is_told_what_to_wait_for() {

@@ -79,9 +79,10 @@ pub fn problems(infra: &Infra) -> Vec<String> {
     }
     // Each thing a job may reach is named: nothing is given by a bare wildcard.
     for secret in &stack.access.secrets {
-        if !(secret.starts_with("arn:") && secret.contains(":secret:"))
-            || secret.ends_with(":secret:*")
-        {
+        // The six characters AWS adds may be wildcards; nothing else may.
+        let named = secret.strip_suffix("-??????").unwrap_or(secret);
+        let name = named.split_once(":secret:").map_or("", |(_, name)| name);
+        if !secret.starts_with("arn:") || name.is_empty() || named.contains(['*', '?']) {
             say(format!(
                 "access: secrets: {secret:?} must be one secret's ARN (its end may be -??????)"
             ));
@@ -939,7 +940,7 @@ mod tests {
                 .to_string()
                 .contains("no stack section")
         );
-        let wrong = text.replace("{image: i}", "{image: i, alerts: {urgent: [], high: [{protocol: slack, endpoint: x}]}, network: {cidr: 10.0.0.0/8, zones: 4}, access: {secrets: ['*', 'arn:aws:secretsmanager:eu-west-1:1:secret:*'], read: ['*'], write: ['b/*']}}");
+        let wrong = text.replace("{image: i}", "{image: i, alerts: {urgent: [], high: [{protocol: slack, endpoint: x}]}, network: {cidr: 10.0.0.0/8, zones: 4}, access: {secrets: ['*', 'arn:aws:secretsmanager:eu-west-1:1:secret:*', 'arn:aws:secretsmanager:eu-west-1:1:secret:ucnb/*', 'arn:aws:secretsmanager:*:1:secret:a-??????', 'arn:aws:secretsmanager:eu-west-1:1:secret:-??????'], read: ['*'], write: ['b/*']}}");
         let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
         let said = problems(&wrong).join("\n");
         assert!(
@@ -957,7 +958,7 @@ mod tests {
         );
         assert_eq!(
             said.matches("must be one secret's ARN").count(),
-            2,
+            5,
             "{said}"
         );
         assert_eq!(said.matches("with no wildcards").count(), 2, "{said}");
