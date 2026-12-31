@@ -74,11 +74,10 @@ has the detail.
 
 ## Status
 
-v0.18. Everything is covered by automated tests, run against stand-ins
+v0.19. Everything is covered by automated tests, run against stand-ins
 for Databricks and AWS. **It has not yet been run against a real Unity
 Catalog, real cloud storage or real AWS services**: start with the live
-checklist in [PLAN.md](PLAN.md) section 5.2. Not built yet: the job status
-page (there is a `ucnb jobs status` command), the generated
+checklist in [PLAN.md](PLAN.md) section 5.2. Not built yet: the generated
 infrastructure template and alerts.
 
 ## Licence

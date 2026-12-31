@@ -4,8 +4,29 @@ import { createRequire } from 'node:module';
 import {
   autoChart, buildRequest, chartSpec, cleanChart, formatTime, fqName, fromArrow, isNumericType,
   scaleDecimal, columnStats, compareNumbers, completionAt, keptOutput, markdownBlocks, markdownSpans,
-  rankCompletions, tablesIn,
+  jobRows, rankCompletions, tablesIn,
 } from './lib.mjs';
+
+test('the Jobs page lists runs then what the schedules add, and filters them', () => {
+  const day = {
+    runs: [
+      { job: 'trading/positions', status: 'ok', started: '2026-12-31 06:15:02', seconds: 41.3, peak_memory_mb: 812 },
+      { job: 'risk/exposure', status: 'error', started: '2026-12-31T06:20:01Z', seconds: 3.9, message: 'Catalog Error:\n  no table' },
+    ],
+    expected: [
+      { job: 'risk/report', status: 'missed', started: '2026-12-31 06:25:00', message: 'no record of the run due: 06:25' },
+      { job: 'risk/late', status: 'scheduled', started: '2026-12-31 22:00:00', message: '' },
+      { job: 'risk/odd', status: 'unknown', started: null, message: 'its schedule cannot be read' },
+    ],
+  };
+  const all = jobRows(day);
+  assert.deepEqual(all.map((r) => r.started), ['06:15:02', '06:20:01', '06:25:00', '22:00:00', '']);
+  assert.equal(all[1].message, 'Catalog Error: no table');
+  assert.deepEqual(all.map((r) => r.bad), [false, true, true, false, false]);
+  assert.deepEqual(jobRows(day, { failed: true }).map((r) => r.job), ['risk/exposure', 'risk/report']);
+  assert.deepEqual(jobRows(day, { text: ' RISK/re ' }).map((r) => r.job), ['risk/report']);
+  assert.deepEqual(jobRows(day, { text: 'catalog' }).map((r) => r.job), ['risk/exposure']);
+});
 
 const Arrow = createRequire(import.meta.url)('./vendor/arrow.min.js');
 

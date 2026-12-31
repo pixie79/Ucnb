@@ -224,6 +224,28 @@ pub struct Config {
     /// Where every job run leaves its record.
     #[serde(default)]
     pub history: Option<History>,
+    /// The notebook's Jobs page.
+    #[serde(default)]
+    pub jobs: Jobs,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Jobs {
+    /// The jobs repository's top folder: with it the page also shows what the
+    /// schedules say (missed, awaited, scheduled).
+    pub root: Option<PathBuf>,
+    /// Seconds between the page's refreshes. 0: only when asked.
+    pub refresh: u64,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            root: None,
+            refresh: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

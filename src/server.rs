@@ -485,6 +485,8 @@ async fn status(State(app): S) -> Json<Value> {
         }),
         "genie": app.cfg.genie.keys().collect::<Vec<_>>(),
         "python": app.cfg.python.enabled,
+        // The Jobs page: there only with a run history to read.
+        "jobs": app.cfg.history.as_ref().map(|_| json!({"refresh": app.cfg.jobs.refresh})),
         "network": json!({"mode": app.cfg.network.mode, "allowed": app.cfg.allowed()}),
         // Never the credential or where it is kept: only what and whether.
         "sources": app.sources.iter().map(|(name, src)| json!({
@@ -1438,6 +1440,36 @@ async fn stats(State(app): S, Json(b): Json<StatsBody>) -> std::result::Result<R
     Ok((headers, result.to_ipc()?).into_response())
 }
 
+/// A UTC date's job runs from the run history, for the Jobs page.
+async fn jobs_status(State(app): S, Query(q): Query<BTreeMap<String, String>>) -> Api {
+    let Some(history) = app.cfg.history.clone() else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "there is no [history] in the config".into(),
+        ));
+    };
+    let date = match q.get("date") {
+        Some(date) => date.clone(),
+        None => crate::history::date_of(std::time::SystemTime::now()),
+    };
+    let root = app.cfg.jobs.root.clone();
+    let (runs, expected, problems) = {
+        let date = date.clone();
+        // On a thread of its own: DuckDB reads the day's files.
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(async {
+                let place = crate::history::Place::open(&history).await?;
+                crate::jobs::day(&place, root.as_deref(), &date, None).await
+            })
+        })
+        .await??
+    };
+    Ok(Json(
+        json!({"date": date, "runs": runs, "expected": expected, "problems": problems}),
+    ))
+}
+
 async fn notebooks(State(app): S) -> Api {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(&app.cfg.server.notebook_dir)? {
@@ -1543,6 +1575,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/genie/refresh", post(genie_refresh))
         .route("/api/tree", get(tree))
         .route("/api/stats", post(stats))
+        .route("/api/jobs/status", get(jobs_status))
         .route("/api/notebooks", get(notebooks))
         .route("/api/notebooks/{name}", get(notebook_get).put(notebook_put))
         .route("/api/ipynb/parse", post(ipynb_parse))

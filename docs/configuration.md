@@ -65,5 +65,5 @@ Settings with pages of their own:
 | `[ai]`, `[genie.*]` | [Ask and Genie](ask-and-genie.md) |
 | `[python]` | [Python cells](python.md) |
 | `[network]` | [Security](security.md) |
-| `[history]` | [Run history](run-history.md) |
+| `[history]`, `[jobs]` | [Run history](run-history.md) |
 | `[hub]` | [Hub](hub.md) |

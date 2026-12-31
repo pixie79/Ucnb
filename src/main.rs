@@ -216,19 +216,10 @@ async fn jobs(
         let date = date
             .clone()
             .unwrap_or_else(|| ucnb::history::date_of(std::time::SystemTime::now()));
-        let mut runs = ucnb::history::on(&place, &date, memory_limit).await?;
-        // The job files are optional here: without them, only what ran is shown.
-        let mut extra = Vec::new();
-        if root.join("jobs").is_dir() {
-            let (jobs, problems) = ucnb::jobs::load(root)?;
-            for problem in &problems {
-                eprintln!("{problem}");
-            }
-            let now = std::time::SystemTime::now();
-            // A run due just before midnight starts on the next date.
-            let after = ucnb::jobs::day_after(&date)?;
-            let after = ucnb::history::on(&place, &after, memory_limit).await?;
-            extra = ucnb::jobs::expected(&runs, &after, &jobs, &date, now)?;
+        let (mut runs, mut extra, problems) =
+            ucnb::jobs::day(&place, Some(root), &date, memory_limit).await?;
+        for problem in &problems {
+            eprintln!("{problem}");
         }
         if *failed {
             runs.retain(|run| run["status"] != "ok");
