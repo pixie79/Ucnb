@@ -532,7 +532,8 @@ fn takes(field: &str, value: u32, low: u32, high: u32) -> bool {
 /// The minutes into a UTC date at which a schedule fires, read in its time zone.
 fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
     let field: Vec<&str> = job.schedule.split_whitespace().collect();
-    if let Some(problem) = cron_problem(&job.schedule) {
+    // Only a schedule that can be deployed fires at all.
+    if let Err(problem) = crate::schedule::aws_cron(&job.schedule) {
         bail!(problem);
     }
     // DuckDB knows the time zones: each minute of the day, as that zone's clock reads.
@@ -905,12 +906,14 @@ mod tests {
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!(rows[2]["status"], "unknown", "{rows:?}");
         // So is a schedule that is not one: it is not "not due".
-        odd.insert(
-            "c/odd".to_owned(),
-            job(&DAILY.replace("15 6 * * *", "15 6 * *")),
-        );
-        let rows = expected(&[], &[], &odd, "2026-07-01", at(day + 2, 0)).unwrap();
-        assert_eq!(rows[2]["status"], "unknown", "{rows:?}");
+        for schedule in ["15 6 * *", "0 9 1 * 1"] {
+            odd.insert(
+                "c/odd".to_owned(),
+                job(&DAILY.replace("15 6 * * *", schedule)),
+            );
+            let rows = expected(&[], &[], &odd, "2026-07-01", at(day + 2, 0)).unwrap();
+            assert_eq!(rows[2]["status"], "unknown", "{rows:?}");
+        }
         // A limit of 59 minutes 59 seconds is waited for as an hour.
         let nearly = job(&DAILY
             .replace("3600", "3599")
