@@ -128,20 +128,21 @@ pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let Ok(conn) = Connection::open_in_memory() else {
         return (reads, writes);
     };
+    // Tables the script has made outright so far, in lower case.
+    let mut own = BTreeSet::new();
     for statement in crate::sql::split_statements(sql) {
-        let mut made = None;
+        let mut made = Made::default();
         let (read, written) = read(&conn, &statement, &mut made);
-        let own = |table: &String| {
-            writes
-                .iter()
-                .any(|w: &String| w.eq_ignore_ascii_case(table))
-        };
-        let read: Vec<String> = read.into_iter().filter(|table| !own(table)).collect();
+        let read: Vec<String> = read
+            .into_iter()
+            .filter(|table| !own.contains(&table.to_lowercase()))
+            .collect();
         reads.extend(read);
         writes.extend(written);
         // Nothing runs, so stand an empty one in its place: the statements after
         // this one then see the name as the temporary table it will be.
-        if let Some(name) = made {
+        own.extend(made.created.map(|name| name.to_lowercase()));
+        if let Some(name) = made.temporary {
             let _ = conn.execute_batch(&format!(
                 "CREATE OR REPLACE TEMP TABLE {} (i INT)",
                 crate::sql::quote_ident(&name)
@@ -188,15 +189,21 @@ pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 
 /// What one statement, about to run on `conn`, reads and writes.
 fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
-    read(conn, statement, &mut None)
+    read(conn, statement, &mut Made::default())
+}
+
+/// What a statement brings into being, for `of_script`.
+#[derive(Default)]
+struct Made {
+    /// A temporary table or view, by its bare name.
+    temporary: Option<String>,
+    /// A table or view it creates or replaces outright: its contents are then
+    /// this script's, whatever was there before.
+    created: Option<String>,
 }
 
 /// As `tables`; `made` is set to the temporary table the statement makes, if it does.
-fn read(
-    conn: &Connection,
-    statement: &str,
-    made: &mut Option<String>,
-) -> (Vec<String>, Vec<String>) {
+fn read(conn: &Connection, statement: &str, made: &mut Made) -> (Vec<String>, Vec<String>) {
     let mut found = Found::default();
     if let Some(reads) = query_tables(conn, statement) {
         found.reads = reads;
@@ -246,6 +253,7 @@ fn read(
         }
     };
     let mut temporary = false;
+    let mut definite = false;
     let is_table = match word(verb).as_str() {
         "INSERT" => {
             skip(&mut at, &["OR", "REPLACE", "IGNORE", "INTO"]);
@@ -256,7 +264,10 @@ fn read(
             temporary = ["TEMP", "TEMPORARY"].contains(&word(at).as_str());
             skip(&mut at, &["TEMP", "TEMPORARY"]);
             let table = ["TABLE", "VIEW"].contains(&word(at).as_str());
-            skip(&mut at, &["TABLE", "VIEW", "IF", "NOT", "EXISTS"]);
+            skip(&mut at, &["TABLE", "VIEW"]);
+            // IF NOT EXISTS may make nothing: the table is then whatever it was.
+            definite = table && word(at) != "IF";
+            skip(&mut at, &["IF", "NOT", "EXISTS"]);
             table
         }
         "DROP" | "ALTER" => {
@@ -287,7 +298,11 @@ fn read(
                 .is_some_and(|i| word(i) == "TO");
         match (temporary, copied_out) {
             // It does not exist yet, so nothing else would leave it out.
-            (true, _) => *made = target.last().cloned(),
+            (true, _) => made.temporary = target.last().cloned(),
+            (false, false) if definite => {
+                made.created = Some(target.join("."));
+                found.writes.push(target)
+            }
             (_, true) => found.reads.push(target),
             _ => found.writes.push(target),
         }
@@ -600,6 +615,16 @@ mod tests {
         assert_eq!(
             reads("CREATE TABLE prod.t AS SELECT 1; SELECT * FROM Prod.T"),
             names(&[])
+        );
+        // Only a table the script makes outright is its own: one it may merely add
+        // to, or may find already there, still holds someone else's rows.
+        assert_eq!(
+            reads("CREATE TABLE IF NOT EXISTS prod.t AS SELECT 1; SELECT * FROM prod.t"),
+            names(&["prod.t"])
+        );
+        assert_eq!(
+            reads("INSERT INTO prod.t VALUES (1); SELECT * FROM prod.t"),
+            names(&["prod.t"])
         );
         // A temporary table that is dropped or renamed no longer hides a real one.
         assert_eq!(

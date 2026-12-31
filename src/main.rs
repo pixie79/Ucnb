@@ -172,6 +172,22 @@ enum Command {
     },
 }
 
+/// With `--needs`, wait until each of those jobs has succeeded today.
+async fn wait_for_needs(
+    args: &Args,
+    history: Option<&config::History>,
+    began: std::time::SystemTime,
+) -> Result<()> {
+    if args.needs.is_empty() {
+        return Ok(());
+    }
+    let history = history
+        .filter(|_| args.job.is_some())
+        .context("--needs waits on run records: it needs --job and [history] in the config")?;
+    let place = ucnb::history::Place::open(history).await?;
+    ucnb::history::wait(&place, &args.needs, began, args.memory_limit.as_deref()).await
+}
+
 /// `ucnb jobs ...`: the job files, checked, and the scheduler made to match them.
 async fn jobs(
     action: &JobsAction,
@@ -402,6 +418,8 @@ async fn run(args: Args, began: std::time::SystemTime) -> Result<()> {
         {
             let _ = HISTORY.set(history);
         }
+        // A named `jobs` command (the hourly fold, say) waits like any other job.
+        wait_for_needs(&args, HISTORY.get(), began).await?;
         return jobs(action, args.config.as_deref(), args.memory_limit.as_deref()).await;
     }
     tracing_subscriber::fmt()
@@ -417,15 +435,7 @@ async fn run(args: Args, began: std::time::SystemTime) -> Result<()> {
             ucnb::lineage::record();
         }
     }
-    if !args.needs.is_empty() {
-        let history = cfg
-            .history
-            .as_ref()
-            .filter(|_| args.job.is_some())
-            .context("--needs waits on run records: it needs --job and [history] in the config")?;
-        let place = ucnb::history::Place::open(history).await?;
-        ucnb::history::wait(&place, &args.needs, began, args.memory_limit.as_deref()).await?;
-    }
+    wait_for_needs(&args, cfg.history.as_ref(), began).await?;
     if let Some(Command::Hub) = args.command {
         let path = args
             .config

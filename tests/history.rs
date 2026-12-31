@@ -641,6 +641,23 @@ fn a_job_waits_for_the_jobs_it_needs() {
     assert!(text(&done.stdout).contains("42"));
     assert!(took.as_secs() >= 8, "{took:?}");
 
+    // A named `jobs` command waits too, and says so when it cannot.
+    let fold = ucnb(
+        &config,
+        &[
+            "--job",
+            "admin/fold",
+            "--needs",
+            "nobody/ran",
+            "--timeout",
+            "3",
+            "jobs",
+            "fold",
+        ],
+    );
+    assert_eq!(fold.status.code(), Some(124), "{}", text(&fold.stderr));
+    assert!(text(&fold.stderr).contains("still waiting for nobody/ran"));
+
     // Without a name or a place for records there is nothing to wait on.
     let nameless = ucnb(&config, &["--needs", "risk/exposure", "sql", "SELECT 1"]);
     assert!(text(&nameless.stderr).contains("--needs waits on run records"));
