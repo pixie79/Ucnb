@@ -120,7 +120,9 @@ const VERBS: [&str; 9] = [
 ];
 
 /// What a whole script would read and write, without running any of it: for checking
-/// a job's file before the job is ever run.
+/// a job's file before the job is ever run. A table the script has already written by
+/// the time it reads it is its own work and not among the reads; one it reads first,
+/// or in the statement that writes it, is.
 pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
     let Ok(conn) = Connection::open_in_memory() else {
@@ -129,6 +131,12 @@ pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     for statement in crate::sql::split_statements(sql) {
         let mut made = None;
         let (read, written) = read(&conn, &statement, &mut made);
+        let own = |table: &String| {
+            writes
+                .iter()
+                .any(|w: &String| w.eq_ignore_ascii_case(table))
+        };
+        let read: Vec<String> = read.into_iter().filter(|table| !own(table)).collect();
         reads.extend(read);
         writes.extend(written);
         // Nothing runs, so stand an empty one in its place: the statements after
@@ -138,6 +146,21 @@ pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
                 "CREATE OR REPLACE TEMP TABLE {} (i INT)",
                 crate::sql::quote_ident(&name)
             ));
+        }
+        // A stand-in that the script drops or renames goes the same way, so a real
+        // table of its name is seen again. On this empty database such a statement
+        // can touch nothing else, and one about a real table simply fails.
+        let words: Vec<String> = tokens(&statement)
+            .iter()
+            .filter_map(|token| match &token.kind {
+                Kind::Word(word) => Some(word.to_uppercase()),
+                _ => None,
+            })
+            .collect();
+        let first = words.first().map(String::as_str);
+        if first == Some("DROP") || (first == Some("ALTER") && words.iter().any(|w| w == "RENAME"))
+        {
+            let _ = conn.execute_batch(&statement);
         }
     }
     (reads, writes)
@@ -541,6 +564,33 @@ mod tests {
         assert_eq!(
             writes.into_iter().collect::<Vec<_>>(),
             names(&["prod.agg.daily"])
+        );
+
+        // Read before it is written, and in the statement that writes it: someone
+        // else's table. Read after: the script's own.
+        let reads = |sql| of_script(sql).0.into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            reads("SELECT * FROM prod.t; INSERT INTO prod.t VALUES (1)"),
+            names(&["prod.t"])
+        );
+        assert_eq!(
+            reads("INSERT INTO prod.t SELECT * FROM PROD.T"),
+            names(&["PROD.T"])
+        );
+        assert_eq!(
+            reads("CREATE TABLE prod.t AS SELECT 1; SELECT * FROM Prod.T"),
+            names(&[])
+        );
+        // A temporary table that is dropped or renamed no longer hides a real one.
+        assert_eq!(
+            reads("CREATE TEMP TABLE t (i INT); SELECT * FROM t; DROP TABLE t; SELECT * FROM t"),
+            names(&["t"])
+        );
+        assert_eq!(
+            reads(
+                "CREATE TEMP TABLE t (i INT); ALTER TABLE t RENAME TO u; SELECT * FROM t JOIN u USING (i)"
+            ),
+            names(&["t"])
         );
     }
 

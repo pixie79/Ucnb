@@ -257,6 +257,10 @@ pub async fn wait(place: &Place, needs: &[String], since: SystemTime) -> Result<
             }
         }
         for name in place.names("days", Some(date)).await? {
+            // Nothing left to look for: no file need be fetched.
+            if left.is_empty() {
+                break;
+            }
             if !name.ends_with(".parquet") || read.contains(&name) {
                 continue;
             }
