@@ -6,7 +6,7 @@ description: Add, change, check, order or schedule a ucnb job (a job file under 
 # Scheduled jobs with ucnb
 
 A jobs repository looks like `examples/jobs-repo`. Full detail:
-`docs/jobs.md`.
+`docs/job-files.md`, `docs/scheduling.md` and `docs/run-history.md`.
 
 ```
 jobs/<domain>/<job>.yaml   one file per job; the job's name is domain/job

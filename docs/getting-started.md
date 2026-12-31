@@ -1,8 +1,19 @@
 # Getting started
 
-Install, configure, sign in and find your way round the notebook.
+From nothing to a query in four steps. Every setting is in
+[configuration](configuration.md); ready-made configs are in
+[examples/config](../examples/config).
 
-## Quick start
+## 1. Try it with no workspace
+
+```zsh
+ucnb --local
+```
+
+Open the link it prints. This runs on local DuckDB only, which is enough
+to open [examples/notebooks/first-look.ipynb](../examples/notebooks/first-look.ipynb).
+
+## 2. Write a config
 
 ```zsh
 mkdir -p ~/.config/ucnb
@@ -12,80 +23,56 @@ mkdir -p ~/.config/ucnb
 ucnb --example-config > ~/.config/ucnb/config.toml
 ```
 
-Edit the file (workspace host, catalogs, region), then sign in and run:
-
-```zsh
-databricks auth login --host https://<workspace>.cloud.databricks.com
-ucnb
-```
-
-Open the link it prints. To try it with no workspace at all:
-
-```zsh
-ucnb --local
-```
-
-## Config
-
-`~/.config/ucnb/config.toml`, or `--config <file>`, or `UCNB_CONFIG`.
+Edit the workspace host, catalogs and region. The smallest config is:
 
 ```toml
-[server]
-port = 8642
-notebook_dir = "."
-max_rows = 10000
-read_only = true
-
 [workspaces.prod]
 host = "https://<workspace>.cloud.databricks.com"
 catalogs = ["main"]
 aws_region = "eu-west-2"
 prefix = "prod_"
-profile = "PROD"
-
-[workspaces.uat]
-host = "https://<other-workspace>.cloud.databricks.com"
-catalogs = ["main"]
-aws_region = "eu-west-2"
-prefix = "uat_"
-profile = "UAT"
-
-[ai]
-endpoint = "<serving-endpoint-name>"
-workspace = "prod"
-
-[genie.sales]
-space_id = "<genie-space-id>"
-workspace = "prod"
 ```
 
-A single `[workspace]` block still works and is named `default`.
+`prefix` goes in front of this workspace's catalog names, so `main` is
+queried as `prod_main`. It is required for a catalog called `main`,
+`temp`, `system` or `memory`, because DuckDB keeps those names for
+itself.
 
-| Key | Meaning |
+## 3. Sign in
+
+```zsh
+databricks auth login --host https://<workspace>.cloud.databricks.com
+```
+
+```zsh
+ucnb
+```
+
+Ways to sign in, in order of preference:
+
+| Way | Notes |
 |---|---|
-| `server.read_only` | `true`: only SELECT (plus DESCRIBE, SHOW, SUMMARIZE) runs. Build, Ask and Genie cells are read-only either way. |
-| `server.max_rows` | Rows returned to the browser per query. Job-mode file output is not capped. |
-| `workspaces.<name>.catalogs` | Unity Catalog catalogs to attach. |
-| `workspaces.<name>.prefix` | Put in front of this workspace's catalog names. **Required for a catalog called `main`, `temp`, `system` or `memory`**: DuckDB reserves those names. Also required when two workspaces share a catalog name. |
-| `workspaces.<name>.aws_region` | Region of the storage behind the tables. Set it. |
-| `workspaces.<name>.profile` | Profile in `~/.databrickscfg` for this workspace's sign-in. |
-| `workspaces.<name>.extensions` | Extra DuckDB extensions, e.g. `["azure"]` on Azure. |
-| `workspaces.<name>.reattach_on_refresh` | Default `true`. The extension keeps the token a catalog was attached with, so catalogs are re-attached when the token rotates. |
-| `ai.endpoint`, `ai.workspace` | Model serving endpoint (chat) used by Ask, and the workspace that serves it. |
-| `ai.provider` | Who runs Ask's model: `databricks` (the default), `openai` or `bedrock`. See "The model behind Ask". |
-| `genie.<name>.space_id`, `.workspace` | A Genie space people can ask from a Genie cell. |
-| `sources.<name>.kind`, `.scope`, `.secret` | Data outside Unity Catalog: `s3`, `http` or `sftp`; the address prefix its credential is valid for; and where the credential is kept. Also `region`, `endpoint`, `username`, `port`, `key_path`. See "External sources". |
-| `network.mode`, `network.allow` | `"enforce"` limits SQL to the configured workspaces and sources plus the hosts, buckets and folders in `allow`. Default `"off"`. See "Limiting what SQL can reach". |
-| `python.enabled`, `python.packages` | Switch Python cells on (default off) and list extra packages. See "Python cells". |
-| `workspaces.<name>.oauth_client_id` | OAuth client for **Sign in with browser**. Default `databricks-cli`. |
+| **Sign in with browser**, in the Connection dialog | Opens Databricks' own sign-in page and comes back to ucnb. Nothing to install. Kept in memory, renewed while ucnb runs, gone when it exits. Uses Databricks' `databricks-cli` OAuth client and port 8020; set `oauth_client_id` on the workspace to use your own OAuth app (it must allow `http://localhost:8020`). **Not yet tried against a real workspace.** |
+| `databricks auth login`, once | ucnb picks it up and keeps it fresh. |
+| Environment | `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` for a service principal. Use this for jobs. |
+| Paste a token, in the Connection dialog | Memory only, not refreshed. |
+| `--token` on the command line | Visible in the process list; avoid on shared machines. With several workspaces add `--workspace <name>`; that run then uses only that workspace. |
 
-A prefixed name such as `prod_main` exists only inside ucnb, so a cell
-that uses it will not run unchanged on Databricks.
+**What Databricks must allow.** External data access enabled on the
+metastore, and for each user `EXTERNAL USE SCHEMA` plus the usual
+`USE CATALOG`, `USE SCHEMA` and `SELECT`. Storage must be reachable from
+where ucnb runs: a bucket policy with VPC or IP conditions will refuse a
+laptop.
 
-### Comparing systems
+## 4. Query
 
-Every catalog from every workspace is attached to the same DuckDB, each
-through its own credentials, so one query can read both:
+```sql
+SELECT count(*) FROM prod_main.sales.orders
+```
+
+With two workspaces in the config, every catalog from both is attached to
+the same DuckDB, each through its own sign-in, so one query can compare
+them:
 
 ```sql
 SELECT 'prod' AS env, count(*) AS orders FROM prod_main.sales.orders
@@ -93,29 +80,8 @@ UNION ALL
 SELECT 'uat', count(*) FROM uat_main.sales.orders
 ```
 
-## Signing in
-
-In order of preference:
-
-1. **Sign in with browser** in the Connection dialog: opens Databricks'
-   own sign-in page in a new tab and comes back to ucnb. Nothing to
-   install. The session is kept in memory, renewed while ucnb runs, and
-   gone when it exits. It uses Databricks' `databricks-cli` OAuth client
-   and port 8020 for the redirect; set `oauth_client_id` on the workspace
-   to use your own OAuth app (it must allow `http://localhost:8020`).
-   **Not yet tried against a real workspace.**
-2. `databricks auth login` once; ucnb picks it up and keeps it fresh.
-3. Environment: `DATABRICKS_TOKEN`, or `DATABRICKS_CLIENT_ID` and
-   `DATABRICKS_CLIENT_SECRET` for a service principal (use this for jobs).
-4. The **Connection** button in the UI: paste a token (memory only, not
-   refreshed).
-5. `--token` on the command line (visible in the process list; avoid on
-   shared machines). With several workspaces, add `--workspace <name>`; that run then uses only that workspace.
-
-Databricks side: external data access enabled on the metastore, and
-`EXTERNAL USE SCHEMA` plus the usual `USE CATALOG`, `USE SCHEMA` and
-`SELECT` for each user. Storage must be reachable from where ucnb runs: a
-bucket policy with VPC or IP conditions will refuse a laptop.
+A prefixed name such as `prod_main` exists only inside ucnb, so a cell
+that uses it will not run unchanged on Databricks.
 
 ## Working in the notebook
 

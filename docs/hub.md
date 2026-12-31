@@ -1,7 +1,5 @@
 # Hub: ucnb for a team
 
-One address, a ucnb for each signed-in person.
-
 `ucnb hub` gives a team one address. Each person who arrives gets a ucnb
 of their own (their own engine, memory, Python and Databricks sign-in),
 started on their first visit and stopped when they have been idle.
@@ -19,6 +17,16 @@ max_sessions = 20
 ucnb hub --config /etc/ucnb/config.toml
 ```
 
+Set it up in this order:
+
+1. [Who is asking](#who-is-asking): a proxy or load balancer signs people in.
+2. [Signing in to Databricks](#signing-in-to-databricks): each person, as themselves.
+3. [Notebooks that outlive a session](#notebooks-that-outlive-a-session): a bucket.
+4. [Where sessions run](#where-sessions-run): processes on one machine, or a container each on ECS.
+
+**Not yet run on AWS**: ECS, the load balancer's token and the bucket are
+tested against stand-ins.
+
 | Setting | Meaning |
 |---|---|
 | `user_header` | The header in which the proxy in front names the signed-in person. Needed unless `[hub.alb]` is set (see below). |
@@ -27,7 +35,7 @@ ucnb hub --config /etc/ucnb/config.toml
 | `max_sessions` | The most sessions at once, spares included. One more person is told to try later. Default 20. |
 | `wait_seconds` | How long a request waits for a session to start before the person is shown "starting" (the page then opens by itself). Keep it under the proxy's own time limit. Default 20. |
 
-### Who is asking
+## Who is asking
 
 The hub does not sign anyone in; the proxy in front does. There are two
 ways for the hub to learn who that was.
@@ -52,7 +60,7 @@ can name themselves as anyone.
 
 Give one or the other, not both.
 
-### Signing in to Databricks
+## Signing in to Databricks
 
 Each person signs in to Databricks as themselves, inside their own
 session. Pasting a token always works. For "Sign in with browser", the
@@ -78,7 +86,7 @@ oauth_client_id = "your-app-client-id"
 The tokens stay in the person's session, in memory, and go when the
 session stops.
 
-### Notebooks that outlive a session
+## Notebooks that outlive a session
 
 A stopped session loses its files. Give the hub a bucket and it keeps
 each person's notebooks there, in a folder of their own:
@@ -107,7 +115,7 @@ prefix = "notebooks"
 - `endpoint` points at another store that speaks the S3 API (MinIO, R2).
   On AWS, use a bucket name without dots.
 
-### Where sessions run
+## Where sessions run
 
 Without more settings, sessions are processes on the hub's machine,
 under the hub's own user. That keeps people's work apart but is not a

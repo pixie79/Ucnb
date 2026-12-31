@@ -52,3 +52,31 @@ fn the_first_example_notebook_runs_with_no_workspace_and_no_writing() {
     );
     assert!(String::from_utf8_lossy(&run.stdout).contains("football"));
 }
+
+/// Needs uv, which builds a Python environment on the first run: skipped where there is none.
+#[test]
+fn the_python_example_notebook_runs() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipped: uv is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[python]\nenabled = true\n").unwrap();
+    let notebook = "examples/notebooks/sql-and-python.ipynb";
+    let run = ucnb(&[
+        "--local",
+        "--config",
+        config.to_str().unwrap(),
+        "run",
+        notebook,
+        "--python",
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("total 29") && out.contains("south"), "{out}");
+}

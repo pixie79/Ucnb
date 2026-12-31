@@ -1,8 +1,28 @@
 # Data outside Unity Catalog
 
-PostgreSQL and Lakebase, Glue, Athena, Redshift, Iceberg REST, Delta Sharing, files, APIs and archives.
+A source is a `[sources.<name>]` block in the config: what kind it is,
+the address its credential is valid for (`scope`), and where the
+credential is kept (`secret`). The credential itself never goes in the
+config.
 
-## External sources
+| Kind | What it reaches | Read in SQL as | Tried against the real thing |
+|---|---|---|---|
+| `s3`, `http` | Files in a bucket; an HTTPS API | The address: `FROM 's3://bucket/x.parquet'` | Stand-ins only |
+| `sftp` | Files over SFTP | The address | No: its extension is not built in |
+| `postgres` | PostgreSQL, and Lakebase | `FROM <source>.public.orders` | PostgreSQL yes (CI); Lakebase no |
+| `glue` | AWS Glue, Iceberg tables only | `FROM <source>.sales.orders` | No |
+| `athena` | An Athena workgroup | `FROM <source>.sales.orders` | No |
+| `redshift` | Amazon Redshift, sent its own SQL | `FROM redshift_query('<source>', '...')` | No |
+| `iceberg` | Any Iceberg REST catalog | `FROM <source>.sales.orders` | Stand-in; CI runs a real Iceberg catalog |
+| `delta_sharing` | A Delta Sharing share | `FROM <source>.sales.orders` | Stand-in only |
+
+Everything is read-only unless a source says `write = true` and the
+config has `read_only = false`, or a job is run with `--write`. Redshift
+is the exception: see its section.
+
+Also on this page: [files inside zip and tar archives](#files-inside-archives).
+
+## Files, APIs and where secrets are kept
 
 Reference data outside Unity Catalog: an S3 bucket, an HTTPS API, an SFTP
 drop. Name it in the config and say where its credential is kept; ucnb
