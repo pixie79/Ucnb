@@ -35,6 +35,8 @@ scripts/fetch-extensions.sh v2.0.1 linux_amd64
 cargo build --release --features bundled
 ```
 
+- `bundled` compiles DuckDB in, with its time-zone data (ICU): `AT TIME
+  ZONE` works in SQL, and `ucnb jobs status` reads schedules with it.
 - The files are DuckDB's own signed builds (and AWS's, for `athena` and
   `redshift`). They are embedded in the binary, unpacked to
   `~/.cache/ucnb/extensions` on first start and verified by DuckDB when

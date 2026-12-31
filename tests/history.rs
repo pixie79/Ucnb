@@ -712,7 +712,7 @@ fn a_job_waits_for_the_jobs_it_needs() {
     for job in ["trading/positions", "risk/exposure", "risk/report"] {
         assert!(
             idle.lines()
-                .any(|l| l.starts_with(job) && l.contains("no run")),
+                .any(|l| l.starts_with(job) && l.contains("missed") && l.contains("06:")),
             "{idle}"
         );
     }
@@ -728,7 +728,20 @@ fn a_job_waits_for_the_jobs_it_needs() {
             "--failed",
         ],
     );
-    assert!(!text(&quiet.stdout).contains("no run"));
+    // A run that never happened is a failure; one to come, or not due, is not.
+    assert_eq!(text(&quiet.stdout).matches("missed").count(), 3);
+    for (date, status) in [("2099-01-01", "scheduled"), ("2020-01-04", "not due")] {
+        for failed in [false, true] {
+            let mut args = vec!["jobs", "status", "--root", root, "--date", date];
+            args.extend(failed.then_some("--failed"));
+            let shown = text(&ucnb(&config, &args).stdout);
+            assert_eq!(
+                shown.matches(status).count(),
+                if failed { 0 } else { 3 },
+                "{shown}"
+            );
+        }
+    }
     let other = ucnb(&config, &["jobs", "status", "--date", "2020-01-01"]);
     assert_eq!(
         text(&other.stdout).lines().count(),

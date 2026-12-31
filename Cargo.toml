@@ -1,6 +1,6 @@
 [package]
 name = "ucnb"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/pixie79/Ucnb"
@@ -46,4 +46,4 @@ tower = { version = "0.5.3", features = ["util"] }
 
 [features]
 # Static DuckDB for a true single-file release binary (slow first build).
-bundled = ["duckdb/bundled", "duckdb/json", "duckdb/parquet"]
+bundled = ["duckdb/bundled", "duckdb/bundled-icu", "duckdb/json", "duckdb/parquet"]

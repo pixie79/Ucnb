@@ -73,17 +73,32 @@ job                status   started   seconds  peak MB  message
 trading/positions  ok       06:15:02  41.3     812
 risk/exposure      error    06:20:01  3.9      214      Catalog Error: Table with name positions does not exist!
 risk/exposure      ok       06:31:07  58.0     905
-risk/report        no run
+risk/report        missed   06:25:00                    no record of the run due: 06:25
 ```
 
 | Option | Meaning |
 |---|---|
 | `--date 2026-12-30` | Another day. |
-| `--failed` | Only runs that did not end `ok`. |
-| `--root <folder>` | The repository's top folder. If it holds `jobs/`, jobs with no run that day are listed as `no run`. |
+| `--failed` | Only runs that did not end `ok`, and the missed ones. |
+| `--root <folder>` | The repository's top folder. If it holds `jobs/`, the job files' schedules are read too. |
 
-`no run` only means there is no record for that job on that date. ucnb
-does not yet work out from the schedule whether one was due.
+With the job files, each job's schedule is worked out for that date, in
+the job's time zone, and set against the records:
+
+| Status | Meaning |
+|---|---|
+| `missed` | The schedule fired, the job's time limit has passed, and there is no record. The platform killed the run, or it never started. |
+| `awaited` | The schedule fired but the time limit has not passed, so the run may still be going. A record is only written when a run ends. |
+| `scheduled` | Still to come that day. `started` is the next time; the message lists the rest. |
+| `not due` | The schedule does not fire on that date, and nothing ran. |
+
+| `unknown` | The job's schedule or time zone cannot be read. `ucnb jobs check` says why. |
+
+A run counts for the latest time the schedule fired before it started,
+into the next date if it was due just before midnight. On the night the
+clocks go back, a time that comes twice is due once.
+Times are UTC. ucnb reads the schedule from the job files, not from
+EventBridge, so a job that was never applied shows as `missed`.
 
 ## Reading the history
 
