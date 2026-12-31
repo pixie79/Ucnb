@@ -1,0 +1,9 @@
+# The smallest useful config: one workspace, one catalog.
+# Sign in first:  databricks auth login --host https://<workspace>.cloud.databricks.com
+
+[workspaces.prod]
+host = "https://<workspace>.cloud.databricks.com"
+catalogs = ["main"]
+aws_region = "eu-west-2"
+# DuckDB keeps the name `main` for itself, so this catalog is queried as `prod_main`.
+prefix = "prod_"

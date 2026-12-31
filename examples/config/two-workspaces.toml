@@ -1,0 +1,17 @@
+# Two workspaces, each with its own sign-in, side by side in one query:
+#   SELECT count(*) FROM prod_main.sales.orders
+#   EXCEPT SELECT count(*) FROM uat_main.sales.orders
+
+[workspaces.prod]
+host = "https://<prod-workspace>.cloud.databricks.com"
+catalogs = ["main"]
+aws_region = "eu-west-2"
+prefix = "prod_"
+profile = "PROD"
+
+[workspaces.uat]
+host = "https://<uat-workspace>.cloud.databricks.com"
+catalogs = ["main"]
+aws_region = "eu-west-2"
+prefix = "uat_"
+profile = "UAT"

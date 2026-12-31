@@ -2,7 +2,8 @@
 
 ucnb is a single Rust binary: a local notebook server (and job runner) that
 queries Databricks Unity Catalog with an embedded DuckDB. Read
-[README.md](README.md) for what it does, [PLAN.md](PLAN.md) for phases and
+[README.md](README.md) for what it is, [docs/](docs/README.md) for what
+each part does, [PLAN.md](PLAN.md) for phases and
 the test plan, and [docs/adr/](docs/adr/README.md) for why it is built
 this way.
 
@@ -36,9 +37,14 @@ this way.
 | `ui/` | Plain HTML/JS, no build step; `ui/lib.mjs` is the pure, tested part |
 | `scripts/check-cooldown.py`, `cooldown.toml`, `deny.toml` | Dependency rules |
 | `tests/` | `http.rs`, `cli.rs`, `sources.rs` (cargo); `e2e*.mjs` (browser and stand-in workspaces) |
+| `docs/` | The documentation, a page per area; `README.md` only says what ucnb is and links here |
 | `docs/adr/` | Architecture decision records |
+| `examples/` | Configs, notebooks and a repository of job files, all tried by `tests/examples.rs` |
 
-Skills for common tasks are in `.claude/skills/`.
+Skills for common tasks are in `.claude/skills/`: for using ucnb
+(`ucnb-query`, `ucnb-jobs`, `ucnb-sources`) and for working on it
+(`build-and-test`, `adr`, `dependencies`, `offline-release`,
+`live-checklist`).
 
 ## Rules that must not be broken
 
@@ -148,4 +154,7 @@ Checked in CI (`supply-chain` job) and by `scripts/check-cooldown.py`.
   line as a command.
 - An architectural choice gets an ADR (see the `adr` skill). Update
   PLAN.md when a phase changes state.
+- A user-visible change is written up in the page for its area under
+  `docs/`, not in `README.md`. If it changes what people would copy,
+  update `examples/` too.
 - Bump the version in `Cargo.toml` for a user-visible change.

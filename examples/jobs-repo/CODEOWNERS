@@ -1,0 +1,4 @@
+# Each domain approves its own jobs; the platform team approves where they run.
+/jobs/trading/   @example-org/trading-data
+/jobs/risk/      @example-org/risk-data
+/infra/          @example-org/data-platform

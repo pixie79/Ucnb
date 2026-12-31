@@ -1,0 +1,9 @@
+description: Positions by book, rebuilt each weekday morning.
+sql: sql/positions.sql
+schedule: "15 6 * * 1-5"
+timezone: Europe/London
+platform: fargate
+timeout: 1800
+memory_mb: 8192
+importance: high
+write: true

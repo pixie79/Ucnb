@@ -1,0 +1,18 @@
+# Where jobs run. Owned by the platform team: give this folder its own code owners.
+region: eu-west-1
+schedule_group: ucnb-jobs
+scheduler_role: arn:aws:iam::123456789012:role/ucnb-scheduler
+# The folder in the job image that holds this repository.
+job_root: /work
+lambda:
+  function: arn:aws:lambda:eu-west-1:123456789012:function:ucnb-jobs
+  memory_mb: 4096
+  timeout: 900
+fargate:
+  cluster: arn:aws:ecs:eu-west-1:123456789012:cluster/ucnb
+  task_definition: arn:aws:ecs:eu-west-1:123456789012:task-definition/ucnb
+  container: ucnb
+  subnets: [subnet-0abc, subnet-0def]
+  security_groups: [sg-0abc]
+# An hourly schedule that gathers the run records into one Parquet file per day.
+fold_history: lambda

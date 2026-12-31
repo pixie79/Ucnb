@@ -1,0 +1,10 @@
+description: Exposure by book, from the morning's positions.
+run: notebooks/exposure.ipynb
+schedule: "20 6 * * 1-5"
+timezone: Europe/London
+platform: fargate
+timeout: 3600
+memory_mb: 8192
+importance: critical
+needs: [trading/positions]
+write: true

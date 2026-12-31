@@ -1,0 +1,10 @@
+description: The largest exposures, saved as a file for the risk desk.
+sql: sql/report.sql
+out: s3://risk-reports/exposure/latest.parquet
+schedule: "25 6 * * 1-5"
+timezone: Europe/London
+platform: lambda
+timeout: 600
+memory_mb: 2048
+needs: [risk/exposure]
+params: {top: "20"}
