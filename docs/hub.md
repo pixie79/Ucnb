@@ -35,6 +35,15 @@ tested against stand-ins.
 | `max_sessions` | The most sessions at once, spares included. One more person is told to try later. Default 20. |
 | `wait_seconds` | How long a request waits for a session to start before the person is shown "starting" (the page then opens by itself). Keep it under the proxy's own time limit. Default 20. |
 
+## How sessions behave
+
+| | |
+|---|---|
+| Same config for everyone | Every session is started with the same config, so sources, limits and the allowlist are the same for everyone. |
+| Signed out at the start | A session starts signed out of Databricks. The hub will not start if the config names a `profile`, since that would give everyone one person's access. On ECS, keep Databricks credentials out of the task definition for the same reason. |
+| Nothing kept when it stops | A stopped session loses its tables and its files. Notebooks are kept if the hub has a bucket for them; otherwise save them to the Databricks workspace from the notebook. |
+| Status | `GET /hub/status` returns how many sessions and spares are running. |
+
 ## Who is asking
 
 The hub does not sign anyone in; the proxy in front does. There are two
@@ -160,16 +169,3 @@ security_groups = ["sg-0abc"]
   network path to the tasks, to the hub.
 - Stopping the hub leaves its tasks running for the next hub. If you
   remove a hub for good, stop the tasks started by `ucnb-hub` yourself.
-
-What to know, wherever sessions run:
-
-- Every session is started with the same config, so sources, limits and
-  the allowlist are the same for everyone.
-- A session starts signed out of Databricks. The hub will not start if the config names a
-  `profile`, since that would give everyone one person's access. On ECS,
-  keep Databricks credentials out of the task definition for the same
-  reason.
-- A stopped session loses its tables and its files. Notebooks are kept
-  if the hub has a bucket for them (above); otherwise save them to the
-  Databricks workspace from the notebook.
-- `GET /hub/status` returns how many sessions and spares are running.

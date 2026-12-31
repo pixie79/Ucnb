@@ -80,3 +80,162 @@ fn the_python_example_notebook_runs() {
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(out.contains("total 29") && out.contains("south"), "{out}");
 }
+
+/// Every Markdown file a reader is sent to: the documentation, the README, the
+/// examples and the skills for using ucnb.
+fn pages() -> Vec<std::path::PathBuf> {
+    let mut pages = vec!["README.md".into(), "examples/README.md".into()];
+    pages.push("examples/jobs-repo/README.md".into());
+    for folder in ["docs", ".claude/skills"] {
+        let mut stack = vec![std::path::PathBuf::from(folder)];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    // Decision records are history: they say what was true when written.
+                    true if !path.ends_with("adr") => stack.push(path),
+                    false if path.extension().is_some_and(|e| e == "md") => pages.push(path),
+                    _ => {}
+                }
+            }
+        }
+    }
+    pages
+}
+
+/// The fenced blocks of one language in a page.
+fn blocks(text: &str, language: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut inside: Option<String> = None;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        match inside.take() {
+            Some(block) if fence => found.push(block),
+            Some(block) => inside = Some(block + line + "\n"),
+            None if line.trim_start() == format!("```{language}") => inside = Some(String::new()),
+            None => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn every_link_in_the_documentation_leads_somewhere() {
+    let slug = |heading: &str| -> String {
+        let kept = heading.to_lowercase().replace(' ', "-");
+        kept.chars()
+            .filter(|c| c.is_alphanumeric() || "-_".contains(*c))
+            .collect()
+    };
+    for page in pages() {
+        let text = std::fs::read_to_string(&page).unwrap();
+        for (at, _) in text.match_indices("](") {
+            let link: String = text[at + 2..].chars().take_while(|c| *c != ')').collect();
+            if link.starts_with("http") || link.contains(' ') || link.contains('<') {
+                continue;
+            }
+            let (path, anchor) = link.split_once('#').unwrap_or((&link, ""));
+            let target = match path {
+                "" => page.clone(),
+                path => page.parent().unwrap().join(path),
+            };
+            assert!(target.exists(), "{}: {link} leads nowhere", page.display());
+            if !anchor.is_empty() {
+                let there = std::fs::read_to_string(&target).unwrap();
+                let found = there
+                    .lines()
+                    .filter_map(|l| l.strip_prefix('#'))
+                    .any(|l| slug(l.trim_start_matches('#').trim()) == anchor);
+                assert!(found, "{}: no heading for {link}", page.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_documentation_names_only_options_and_settings_that_exist() {
+    // Everything the command line accepts, from its own help.
+    let mut help = String::new();
+    for command in [
+        vec![],
+        vec!["sql"],
+        vec!["run"],
+        vec!["ask"],
+        vec!["genie"],
+        vec!["jobs"],
+    ] {
+        let out = ucnb(&[&command[..], &["--help"]].concat());
+        help += &String::from_utf8_lossy(&out.stdout);
+    }
+    for action in ["check", "plan", "apply", "graph", "fold"] {
+        help += &String::from_utf8_lossy(&ucnb(&["jobs", action, "--help"]).stdout);
+    }
+    let settings = std::fs::read_to_string("src/config.rs").unwrap();
+    let job_fields = std::fs::read_to_string("src/jobs.rs").unwrap()
+        + &std::fs::read_to_string("src/schedule.rs").unwrap();
+    for page in pages() {
+        let text = std::fs::read_to_string(&page).unwrap();
+        let at = page.display();
+        // A `ucnb ...` line in a shell block: its command and options.
+        for line in blocks(&text, "zsh")
+            .iter()
+            .flat_map(|b| b.lines().map(str::to_owned).collect::<Vec<_>>())
+        {
+            let Some(rest) = line
+                .split("ucnb ")
+                .nth(1)
+                .filter(|_| !line.contains("docker"))
+            else {
+                continue;
+            };
+            for word in rest.split_whitespace() {
+                let option = word.split('=').next().unwrap();
+                if option.starts_with("--") && option.len() > 2 {
+                    assert!(
+                        help.contains(&format!("{option} "))
+                            || help.contains(&format!("{option}\n")),
+                        "{at}: ucnb has no {option} ({line})"
+                    );
+                }
+            }
+        }
+        // A config block: every key is a setting ucnb reads.
+        for block in blocks(&text, "toml") {
+            let Ok(parsed) = block.parse::<toml::Table>() else {
+                panic!("{at}: this is not TOML:\n{block}");
+            };
+            fn keys(table: &toml::Table, depth: usize, out: &mut Vec<String>) {
+                for (key, value) in table {
+                    match value {
+                        // A table two levels down is named by the reader: workspaces.prod.
+                        toml::Value::Table(inner) => {
+                            if depth != 1 {
+                                out.push(key.clone());
+                            }
+                            keys(inner, depth + 1, out)
+                        }
+                        _ => out.push(key.clone()),
+                    }
+                }
+            }
+            let mut found = Vec::new();
+            keys(&parsed, 0, &mut found);
+            for key in found {
+                let known = settings.contains(&format!("pub {key}:"))
+                    || settings.contains(&format!("\"{key}\""));
+                assert!(known, "{at}: {key} is not a setting in src/config.rs");
+            }
+        }
+        // A job file or the platform file: every field is one ucnb reads.
+        for block in blocks(&text, "yaml") {
+            for line in block.lines().filter(|l| !l.starts_with([' ', '#', '-'])) {
+                if let Some((field, _)) = line.split_once(':') {
+                    assert!(
+                        job_fields.contains(&format!("pub {field}:")),
+                        "{at}: {field} is not a field of a job or platform file"
+                    );
+                }
+            }
+        }
+    }
+}

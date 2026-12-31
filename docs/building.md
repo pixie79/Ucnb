@@ -1,25 +1,31 @@
 # Building and releasing
 
-Build from source, offline builds, releases, tests and the dependency rules.
+How to build ucnb, make a build that needs no downloads, cut a release
+and run the tests.
 
-## Building
-
-Development (links a prebuilt DuckDB that the build downloads; extensions
-are downloaded by DuckDB on first use):
+## Development build
 
 ```zsh
 cargo build
+```
+
+```zsh
 cargo test
+```
+
+```zsh
 node --test ui/lib.test.mjs
 ```
 
-### Release build for locked-down networks
+This links a prebuilt DuckDB that the build downloads, and DuckDB
+downloads its extensions on first use. For everything that must pass
+before a change is done, see the `build-and-test` skill in
+`.claude/skills/`.
 
-Fetch the extensions once per platform, then build. The files are
-DuckDB's own signed builds; they are embedded in the binary, unpacked to
-`~/.cache/ucnb/extensions` on first start (about three seconds) and
-verified by DuckDB when loaded. After that ucnb makes no extension
-downloads at all.
+## A build that downloads nothing
+
+For locked-down networks. Fetch the extensions once per platform, then
+build with them embedded:
 
 ```zsh
 scripts/fetch-extensions.sh v2.0.1 linux_amd64
@@ -29,16 +35,31 @@ scripts/fetch-extensions.sh v2.0.1 linux_amd64
 cargo build --release --features bundled
 ```
 
-The version given to the script must be exactly the DuckDB version the
-build links; ucnb refuses to start on a mismatch. The three default
-extensions add about 52 MB; the whole binary is about 143 MB on Linux. Add `azure` to the script's
-arguments for Azure storage.
+- The files are DuckDB's own signed builds (and AWS's, for `athena` and
+  `redshift`). They are embedded in the binary, unpacked to
+  `~/.cache/ucnb/extensions` on first start and verified by DuckDB when
+  loaded. After that ucnb makes no extension downloads at all.
+- The version given to the script must be exactly the DuckDB version the
+  build links. ucnb refuses to start on a mismatch.
+- With no names, the script fetches `unity_catalog`, `delta`, `httpfs`,
+  `postgres_scanner`, `avro`, `iceberg`, `athena` and `redshift`. Name
+  them yourself to change the set, for example adding `azure` for Azure
+  storage.
+- Platforms: `linux_amd64`, `linux_arm64`, `osx_amd64`, `osx_arm64`,
+  `windows_amd64`, `windows_arm64`.
 
-### Releases
+## Releases
 
 Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` builds
-ucnb for four platforms and publishes a GitHub release with one archive
-each and a `SHA256SUMS` file:
+ucnb for four platforms and publishes a GitHub release.
+
+```zsh
+git tag v0.16.0
+```
+
+```zsh
+git push origin v0.16.0
+```
 
 | Archive | Platform |
 |---|---|
@@ -46,28 +67,32 @@ each and a `SHA256SUMS` file:
 | `macos-arm64` | macOS on Apple silicon |
 | `windows-x86_64` | Windows (also runs on Windows arm64, under emulation) |
 
-```zsh
-git tag v0.5.0
-```
+What a release holds:
 
-```zsh
-git push origin v0.5.0
-```
+- One archive per platform, with the binary, `README.md`, `LICENSE`,
+  `BUILD.txt`, and the `docs/` and `examples/` folders.
+- A `SHA256SUMS` file.
+- An arm64 container image, `ghcr.io/pixie79/ucnb:<version>` (see
+  [scheduling](scheduling.md)).
 
-- Each binary has DuckDB and its `httpfs`, `delta` and `unity_catalog`
-  extensions built in, so nothing is downloaded at run time.
+What to know:
+
+- Each binary has DuckDB and the eight extensions above built in, so
+  nothing is downloaded at run time.
 - There is no build for Intel macOS or native Windows arm64: DuckDB does
   not publish its `unity_catalog` extension for them.
 - The binaries are **not code-signed**. On macOS clear the quarantine
   flag after downloading; on Windows, SmartScreen asks before the first
   run.
 - The same builds run, without publishing, on any pull request that
-  changes the release workflow, and from "Run workflow" in the Actions
-  tab.
+  changes the release workflow, the fetch script, `build.rs` or
+  `docker/`, and from "Run workflow" in the Actions tab.
+- **No release has been tagged yet.**
 
-### Browser and integration tests
+## Browser and integration tests
 
-Need Playwright and Chrome. Start ucnb, then pass the printed link:
+They need Playwright and Chrome. For the first, start ucnb and pass the
+printed link:
 
 ```zsh
 ucnb --local --config tests/e2e.toml
@@ -77,10 +102,14 @@ ucnb --local --config tests/e2e.toml
 UCNB_URL='<printed link>' node tests/e2e.mjs
 ```
 
-These two start ucnb themselves:
+These start ucnb themselves:
 
 ```zsh
 UCNB_BIN=target/debug/ucnb node tests/e2e-genie.mjs
+```
+
+```zsh
+UCNB_BIN=target/debug/ucnb node tests/e2e-python.mjs
 ```
 
 ```zsh
@@ -91,20 +120,26 @@ UCNB_BIN=target/release/ucnb node tests/e2e-uc.mjs
 UCNB_BIN=target/release/ucnb node tests/e2e-sources.mjs
 ```
 
-`e2e-uc` drives two stand-in workspaces through the real `unity_catalog`
-extension, and `e2e-sources` reads a token-protected API and a signed
-S3-compatible store through the real `httpfs` extension. Both need a
-build with embedded extensions.
+| Test | What it drives | Needs embedded extensions |
+|---|---|---|
+| `e2e.mjs` | The notebook page on local DuckDB (the config sets `read_only = false`) | No |
+| `e2e-genie.mjs` | The Genie cell against a stand-in Genie space | No |
+| `e2e-python.mjs` | Python cells with a real Python from uv | No |
+| `e2e-uc.mjs` | Two stand-in workspaces through the real `unity_catalog` extension | Yes |
+| `e2e-sources.mjs` | A token-protected API and a signed S3-compatible store through the real `httpfs` extension, in job mode | Yes, or `httpfs` downloadable |
 
-The UI is plain HTML and JS in `ui/`, compiled into the binary. Vendored
-in `ui/vendor/`: Vega, Vega-Lite, Vega-Embed and Apache Arrow JS
-(BSD-3-Clause / Apache-2.0) and CodeMirror 5 with its hint add-on (MIT).
+## The web page
 
-## Dependencies
+Plain HTML and JS in `ui/`, compiled into the binary, with no build
+step. Vendored in `ui/vendor/`: Vega, Vega-Lite, Vega-Embed and Apache
+Arrow JS (BSD-3-Clause / Apache-2.0), and CodeMirror 5 with its hint
+add-on (MIT).
 
-`Cargo.lock` only names crate versions that have been public for at least
-48 hours, and never a yanked one. CI enforces both, plus advisories and
-licences. After changing a dependency:
+## Dependency rules
+
+`Cargo.lock` only names crate versions that have been public for at
+least 48 hours, and never a yanked one. CI enforces both, plus advisories
+and licences. After changing a dependency:
 
 ```zsh
 python3 scripts/check-cooldown.py
@@ -114,4 +149,4 @@ python3 scripts/check-cooldown.py
 cargo deny check
 ```
 
-The rules and the exception process are in `AGENTS.md`.
+The rules and the exception process are in [AGENTS.md](../AGENTS.md).

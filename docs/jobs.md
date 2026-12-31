@@ -64,7 +64,7 @@ and SQL to standard error, so the output can be piped.
 With `--job`, the last line on standard error is:
 
 ```json
-{"ucnb_job":"daily","status":"ok","seconds":4.2,"peak_memory_mb":310}
+{"peak_memory_mb":310,"seconds":4.2,"status":"ok","ucnb_job":"daily"}
 ```
 
 A failure adds a `message`. Peak memory is reported on Linux.
