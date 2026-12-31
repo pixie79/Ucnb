@@ -16,3 +16,18 @@ fargate:
   security_groups: [sg-0abc]
 # An hourly schedule that gathers the run records into one Parquet file per day.
 fold_history: lambda
+# What `ucnb jobs infra` writes a CloudFormation template for: everything above, made
+# with those names, and who is told when a job fails.
+stack:
+  image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.20.0
+  # Made for the run history: [history] url = "s3://ucnb-history/prod"
+  history_bucket: ucnb-history
+  # What lets a job reach its secrets and data.
+  job_policies: ["arn:aws:iam::123456789012:policy/ucnb-jobs-data"]
+  log_retention_days: 30
+  # By the importance in each job file. A level left out tells nobody.
+  alerts:
+    critical:
+      - {protocol: https, endpoint: "https://events.pagerduty.com/integration/0123456789abcdef/enqueue"}
+    high:
+      - {protocol: email, endpoint: data-alerts@example.com}

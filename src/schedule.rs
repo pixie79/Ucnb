@@ -37,6 +37,41 @@ pub struct Infra {
     /// into its daily files.
     #[serde(default)]
     pub fold_history: Option<Platform>,
+    /// What `ucnb jobs infra` makes: without it the resources above are someone else's.
+    #[serde(default)]
+    pub stack: Option<Stack>,
+}
+
+/// What the generated CloudFormation template needs beyond the names above.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stack {
+    /// The job image's address in ECR.
+    pub image: String,
+    /// A bucket to make for the run history.
+    #[serde(default)]
+    pub history_bucket: Option<String>,
+    /// Managed policies given to the jobs' own roles: what lets a job reach its
+    /// secrets and data.
+    #[serde(default)]
+    pub job_policies: Vec<String>,
+    #[serde(default = "a_month")]
+    pub log_retention_days: u32,
+    /// Who is told when a job fails, by the job's importance.
+    #[serde(default)]
+    pub alerts: BTreeMap<String, Vec<Subscriber>>,
+}
+
+fn a_month() -> u32 {
+    30
+}
+
+/// One subscription to an alert topic, as SNS takes it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscriber {
+    pub protocol: String,
+    pub endpoint: String,
 }
 
 /// The schedule that folds the run history. No job's schedule has this name: theirs
@@ -181,6 +216,9 @@ pub fn job_args(name: &str, job: &Job, job_root: &str) -> Vec<String> {
         // The rest is for Python, the runtime and what DuckDB does not count.
         "--memory-limit".to_owned(),
         format!("{}MB", u64::from(job.memory_mb) * 7 / 10),
+        // In the status line, for the alert that goes with it.
+        "--importance".to_owned(),
+        format!("{:?}", job.importance).to_lowercase(),
     ];
     if job.write {
         args.push("--write".into());
@@ -213,7 +251,7 @@ pub fn job_args(name: &str, job: &Job, job_root: &str) -> Vec<String> {
 
 /// Everything about the jobs that does not fit this platform. Each starts with its file.
 pub fn problems(infra: &Infra, jobs: &BTreeMap<String, Job>) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = crate::infra::problems(infra);
     let group = &infra.schedule_group;
     let group_ok = !group.is_empty()
         && group.len() <= 64

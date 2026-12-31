@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.8"
+version: "0.9"
 last-modified: 2026-12-26
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.8 |
+| **Document version** | 0.9 |
 
 ## Reference
 
@@ -99,3 +99,4 @@ Decided by the owner: (1) one YAML file per job, in a folder per domain (`jobs/<
 | 0.6 | 2026-12-26 | Run history is built (v0.14). A named run writes its record when it ends, from the same place that prints the status line, so a run ended by its time limit records too; the write has its own thread, the caller waits at most 5 seconds for it, and it can only warn; Lambda's margin is 10 seconds to leave room for it. Records go under `runs/<date>/`. `ucnb jobs fold` makes a date's new Parquet file, under a name of its own in `days/<date>/`, from the waiting records and the files already there, one row per run id, and only then removes what it was made from. Nothing is written over, so there is no read-modify-write to race: two folds at once, or one that fails, can leave a run in two files until the next fold (readers take one row per run) and can never lose one. This was chosen over a lock or conditional writes, which not every store offers. Kept in a folder or over the S3 API (which other stores also speak) and written by ucnb itself, not through DuckDB, because the time-limit thread cannot use an engine that is busy. Lineage is not in the record yet. |
 | 0.7 | 2026-12-30 | Lineage is in the record (v0.15): `reads` and `writes`, the tables the run's SQL named, each as it was written. Reads come from DuckDB's own parse of each query; a written table is the name after the statement's leading words (INSERT INTO, CREATE TABLE, MERGE INTO and so on). Taken from the text as each statement runs, so a failed run records what it tried. Every query in a statement (subqueries, and the sources of UPDATE ... FROM, DELETE ... USING and MERGE ... USING) is read the same way, and a WITH name counts only where it is declared. Each statement is noted just before it runs, so one that is never reached is not recorded. Not recorded: files and table functions, temporary tables, and a query inside another statement that does not start with SELECT or WITH. |
 | 0.8 | 2026-12-31 | Dependencies are built (v0.16). `ucnb jobs check` reads each job's SQL without running it and fails on a job that reads a table another writes without needing it. A job started with `--needs` (added to its schedule from the job file) waits for an `ok` record of each needed job, in the day's records or its folded file, within its own time limit; a failed needed job is not final, since its schedule may retry it. The same run date is the UTC date the waiting job started on, so a chain must not cross midnight UTC. `ucnb jobs graph` prints the needs as a Mermaid flowchart. |
+| 0.9 | 2026-12-31 | The status page and the template are built (v0.19, v0.20). `ucnb jobs status` and the notebook's Jobs page read the run history and work out from the job files' schedules what was missed. `ucnb jobs infra` writes the CloudFormation template from a `stack` section in the platform file, naming everything from the ARNs already there. Alerts, by the owner's choice: one alarm per importance, not per job, on the status line each job ends with (which now carries the job's importance); the alert says a job of that importance failed and `ucnb jobs status --failed` says which. Delivery is an SNS topic per importance with the subscriptions listed in the file; AWS Chatbot was left out as more than is needed (Slack by a channel's email address or through PagerDuty). Runs the platform ends itself leave no status line, so they go to the loudest topic. |

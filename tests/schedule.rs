@@ -229,7 +229,7 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
         assert_eq!(
             event,
             json!({"job": "trading/prices", "args": ["--job", "trading/prices", "--timeout", "600",
-                "--memory-limit", "716MB", "--param", "day=today", "sql", "--file", "/work/sql/prices.sql",
+                "--memory-limit", "716MB", "--importance", "normal", "--param", "day=today", "sql", "--file", "/work/sql/prices.sql",
                 "--out", "s3://b/prices.parquet"]})
         );
         let task = &store["risk.big"]["Target"];
@@ -243,7 +243,7 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
         assert_eq!(
             overrides,
             json!({"cpu": "1024", "memory": "8192", "containerOverrides": [{"name": "ucnb", "command":
-                ["--job", "risk/big", "--timeout", "7200", "--memory-limit", "5734MB", "--write",
+                ["--job", "risk/big", "--timeout", "7200", "--memory-limit", "5734MB", "--importance", "normal", "--write",
                  "run", "/work/nb/big.ipynb", "--python"]}]})
         );
         assert_eq!(store["risk.big"]["Description"], "Nightly");

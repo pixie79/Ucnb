@@ -63,6 +63,10 @@ struct Args {
     /// wait counts toward --timeout
     #[arg(long, global = true, value_name = "JOBS", value_delimiter = ',')]
     needs: Vec<String>,
+    /// Job mode: the job's importance (critical, high, normal or low), put in the
+    /// status line so that an alert can be sent by it
+    #[arg(long, global = true, value_name = "LEVEL")]
+    importance: Option<String>,
     /// Job mode: stop after this many seconds, with exit code 124
     #[arg(long, env = "UCNB_TIMEOUT", global = true, value_name = "SECONDS")]
     timeout: Option<u64>,
@@ -92,6 +96,13 @@ enum JobsAction {
     /// Make the scheduler match the job files: add, change and remove schedules
     Apply {
         /// The repository's top folder, which holds jobs/ and infra/platform.yaml
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Print a CloudFormation template for everything the jobs run on and for who is
+    /// told when one fails, from the stack section of infra/platform.yaml
+    Infra {
+        /// The repository's top folder, which holds jobs/ and infra/
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
@@ -233,8 +244,10 @@ async fn jobs(
         print!("{}", ucnb::jobs::graph(&ucnb::jobs::load(root)?.0));
         return Ok(());
     }
-    let (JobsAction::Check { root } | JobsAction::Plan { root } | JobsAction::Apply { root }) =
-        action
+    let (JobsAction::Check { root }
+    | JobsAction::Plan { root }
+    | JobsAction::Apply { root }
+    | JobsAction::Infra { root }) = action
     else {
         let cfg = Config::load(config)?;
         let history = cfg
@@ -273,6 +286,11 @@ async fn jobs(
     if !problems.is_empty() {
         bail!("{} problem(s) in the job files", problems.len());
     }
+    if let (JobsAction::Infra { .. }, Some(infra)) = (action, &infra) {
+        let template = ucnb::infra::template(infra)?;
+        println!("{}", serde_json::to_string_pretty(&template)?);
+        return Ok(());
+    }
     let (JobsAction::Plan { .. } | JobsAction::Apply { .. }, Some(infra)) = (action, &infra) else {
         println!("{}", ucnb::jobs::table(&jobs));
         eprintln!("{} job(s), no problems", jobs.len());
@@ -303,6 +321,7 @@ async fn main() -> std::process::ExitCode {
     let job = !matches!(args.command, None | Some(Command::Lambda | Command::Hub));
     let report = Arc::new(Report {
         job: args.job.clone().filter(|_| job),
+        importance: args.importance.clone(),
         started: std::time::Instant::now(),
         began: std::time::SystemTime::now(),
         said: std::sync::atomic::AtomicBool::new(false),
@@ -373,6 +392,8 @@ static HISTORY: std::sync::OnceLock<config::History> = std::sync::OnceLock::new(
 struct Report {
     /// The name given with --job; without one there is no status line and no record.
     job: Option<String>,
+    /// The job's importance, for whoever alerts on the status line.
+    importance: Option<String>,
     started: std::time::Instant,
     /// The same moment by the calendar, for the record.
     began: std::time::SystemTime,
@@ -404,6 +425,9 @@ impl Report {
             });
             if let Some(message) = message {
                 line["message"] = message.chars().take(500).collect::<String>().into();
+            }
+            if let Some(importance) = &self.importance {
+                line["importance"] = importance.as_str().into();
             }
             if let Some(mb) = peak_memory_mb() {
                 line["peak_memory_mb"] = mb.into();
