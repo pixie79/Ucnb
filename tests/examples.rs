@@ -39,6 +39,16 @@ fn the_example_jobs_pass_their_check_and_the_readme_shows_their_graph() {
         readme.replace("\r\n", "\n").contains(graph.trim_end()),
         "{graph}"
     );
+    // Its platform file's stack section becomes a template.
+    let infra = ucnb(&["jobs", "infra", "--root", root]);
+    assert!(
+        infra.status.success(),
+        "{}",
+        String::from_utf8_lossy(&infra.stderr)
+    );
+    let template: serde_json::Value = serde_json::from_slice(&infra.stdout).unwrap();
+    assert_eq!(template["AWSTemplateFormatVersion"], "2010-09-09");
+    assert!(template["Resources"]["CriticalAlarm"].is_object());
 }
 
 #[test]
@@ -167,7 +177,7 @@ fn the_documentation_names_only_options_and_settings_that_exist() {
         let out = ucnb(&[&command[..], &["--help"]].concat());
         help += &String::from_utf8_lossy(&out.stdout);
     }
-    for action in ["check", "plan", "apply", "graph", "fold", "status"] {
+    for action in ["check", "plan", "apply", "graph", "fold", "status", "infra"] {
         help += &String::from_utf8_lossy(&ucnb(&["jobs", action, "--help"]).stdout);
     }
     let settings = std::fs::read_to_string("src/config.rs").unwrap();

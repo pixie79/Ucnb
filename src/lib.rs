@@ -11,6 +11,7 @@ pub mod engine;
 pub mod extensions;
 pub mod history;
 pub mod hub;
+pub mod infra;
 pub mod ipynb;
 pub mod job;
 pub mod jobs;

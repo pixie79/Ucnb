@@ -64,6 +64,10 @@ job file. Both need AWS credentials. Run `plan` first and show it.
 
 ## Why did a run stop
 
+`ucnb jobs infra` prints a CloudFormation template for what the jobs run
+on and for alerts by importance, from `stack:` in `infra/platform.yaml`.
+An alert says a job of that importance failed, not which one.
+
 `ucnb jobs status` lists the day's runs and how each ended (`--failed`
 for the failures only, `--date YYYY-MM-DD` for another day). Run from the
 jobs repository (or with `--root`) it also reads the schedules: `missed`

@@ -37,6 +37,77 @@ pub struct Infra {
     /// into its daily files.
     #[serde(default)]
     pub fold_history: Option<Platform>,
+    /// What `ucnb jobs infra` makes: without it the resources above are someone else's.
+    #[serde(default)]
+    pub stack: Option<Stack>,
+}
+
+/// What the generated CloudFormation template needs beyond the names above.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stack {
+    /// The job image's address in ECR.
+    pub image: String,
+    /// A bucket to make for the run history.
+    #[serde(default)]
+    pub history_bucket: Option<String>,
+    /// Managed policies given to the jobs' own roles: what lets a job reach its
+    /// secrets and data.
+    #[serde(default)]
+    pub job_policies: Vec<String>,
+    #[serde(default = "a_month")]
+    pub log_retention_days: u32,
+    /// Who is told when a job fails, by the job's importance.
+    #[serde(default)]
+    pub alerts: BTreeMap<String, Vec<Subscriber>>,
+    /// An ECR repository to make for the job image, in a template of its own
+    /// (`ucnb jobs infra --repository`): it must hold the image before the rest is made.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// A network to make for Fargate jobs: private subnets that reach out through one
+    /// NAT gateway, and a security group that lets nothing in.
+    #[serde(default)]
+    pub network: Option<Network>,
+    /// What the jobs' own roles may read and write, each thing named.
+    #[serde(default)]
+    pub access: Access,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// The network's addresses, such as 10.40.0.0/16.
+    pub cidr: String,
+    /// How many availability zones the private subnets are spread over.
+    #[serde(default = "two")]
+    pub zones: u8,
+}
+
+fn two() -> u8 {
+    2
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Access {
+    /// Secrets Manager secrets, by ARN.
+    pub secrets: Vec<String>,
+    /// Buckets, or `bucket/prefix`, the jobs may read.
+    pub read: Vec<String>,
+    /// Buckets, or `bucket/prefix`, the jobs may read, write and delete in.
+    pub write: Vec<String>,
+}
+
+fn a_month() -> u32 {
+    30
+}
+
+/// One subscription to an alert topic, as SNS takes it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscriber {
+    pub protocol: String,
+    pub endpoint: String,
 }
 
 /// The schedule that folds the run history. No job's schedule has this name: theirs
@@ -59,6 +130,8 @@ pub struct FargateTarget {
     pub task_definition: String,
     /// The container's name in the task definition.
     pub container: String,
+    /// Empty only until a network the stack makes exists: then its Subnets output.
+    #[serde(default)]
     pub subnets: Vec<String>,
     #[serde(default)]
     pub security_groups: Vec<String>,
@@ -181,6 +254,9 @@ pub fn job_args(name: &str, job: &Job, job_root: &str) -> Vec<String> {
         // The rest is for Python, the runtime and what DuckDB does not count.
         "--memory-limit".to_owned(),
         format!("{}MB", u64::from(job.memory_mb) * 7 / 10),
+        // In the status line, for the alert that goes with it.
+        "--importance".to_owned(),
+        format!("{:?}", job.importance).to_lowercase(),
     ];
     if job.write {
         args.push("--write".into());
@@ -213,7 +289,7 @@ pub fn job_args(name: &str, job: &Job, job_root: &str) -> Vec<String> {
 
 /// Everything about the jobs that does not fit this platform. Each starts with its file.
 pub fn problems(infra: &Infra, jobs: &BTreeMap<String, Job>) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = crate::infra::problems(infra);
     let group = &infra.schedule_group;
     let group_ok = !group.is_empty()
         && group.len() <= 64
@@ -301,7 +377,8 @@ fn fold_schedule(infra: &Infra) -> Result<Option<Value>> {
     };
     let timeout = timeout.to_string();
     const MEMORY_MB: u32 = 1024;
-    let mut args = vec!["--job", FOLD, "--timeout", &timeout];
+    // If the history is not gathered, someone should hear.
+    let mut args = vec!["--job", FOLD, "--timeout", &timeout, "--importance", "high"];
     // As for any job: 70% for DuckDB. In Lambda, ucnb takes it from the function's size.
     let limit = format!("{}MB", MEMORY_MB * 7 / 10);
     if platform == Platform::Fargate {
@@ -344,6 +421,22 @@ fn schedule(
         }
         Platform::Fargate => {
             let fargate = infra.fargate.as_ref().context("no fargate section")?;
+            if fargate.subnets.is_empty() {
+                bail!(
+                    "infra/platform.yaml: fargate.subnets is empty: put in the subnets jobs run in (the Subnets output of the stack, if it makes the network)"
+                );
+            }
+            // With none named, a task gets the network's default group, which lets
+            // everything out: not the HTTPS-only one the stack made.
+            let made = infra
+                .stack
+                .as_ref()
+                .is_some_and(|stack| stack.network.is_some());
+            if made && fargate.security_groups.is_empty() {
+                bail!(
+                    "infra/platform.yaml: fargate.security_groups is empty: put in the SecurityGroup output of the stack, or jobs run in the network's default group"
+                );
+            }
             let cpu = fargate_cpu(memory_mb).context("memory above 120 GB")?;
             json!({
                 "Arn": fargate.cluster,
@@ -617,6 +710,29 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_the_stack_makes_must_be_copied_in_whole() {
+        let job: Job = serde_norway::from_str(
+            "sql: sql/report.sql\nschedule: \"15 6 * * *\"\nplatform: fargate\ntimeout: 300\nmemory_mb: 2048\n",
+        )
+        .unwrap();
+        let platform = |fargate: &str| {
+            let text = format!(
+                "region: eu-west-1\nschedule_group: g\nscheduler_role: arn:aws:iam::1:role/s\njob_root: /work\nfargate: {{cluster: 'arn:aws:ecs:eu-west-1:1:cluster/c', task_definition: 'arn:aws:ecs:eu-west-1:1:task-definition/t', container: ucnb{fargate}}}\nstack: {{image: i, network: {{cidr: 10.40.0.0/16}}}}\n"
+            );
+            serde_norway::from_str::<Infra>(&text).unwrap()
+        };
+        let said =
+            |fargate: &str| wanted("a/b", &job, &platform(fargate)).map_err(|e| e.to_string());
+        assert!(said("").unwrap_err().contains("fargate.subnets is empty"));
+        assert!(
+            said(", subnets: [subnet-1]")
+                .unwrap_err()
+                .contains("fargate.security_groups is empty")
+        );
+        assert!(said(", subnets: [subnet-1], security_groups: [sg-1]").is_ok());
+    }
 
     #[test]
     fn a_scheduled_job_is_told_what_to_wait_for() {

@@ -67,4 +67,7 @@ With `--job`, the last line on standard error is:
 {"peak_memory_mb":310,"seconds":4.2,"status":"ok","ucnb_job":"daily"}
 ```
 
-A failure adds a `message`. Peak memory is reported on Linux.
+A failure adds a `message`. Peak memory is reported on Linux. With
+`--importance critical` (scheduled jobs are given their job file's) the
+line also carries `"importance":"critical"`, for
+[alerts](scheduling.md#alerts).
