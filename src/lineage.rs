@@ -148,20 +148,40 @@ pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
             ));
         }
         // A stand-in that the script drops or renames goes the same way, so a real
-        // table of its name is seen again. On this empty database such a statement
-        // can touch nothing else, and one about a real table simply fails.
-        let words: Vec<String> = tokens(&statement)
-            .iter()
-            .filter_map(|token| match &token.kind {
-                Kind::Word(word) => Some(word.to_uppercase()),
-                _ => None,
-            })
-            .collect();
-        let first = words.first().map(String::as_str);
-        if first == Some("DROP") || (first == Some("ALTER") && words.iter().any(|w| w == "RENAME"))
-        {
-            let _ = conn.execute_batch(&statement);
+        // table of its name is seen again. Never by running the script's own
+        // statement (a DROP can reach outside this database: a stored secret, say):
+        // the name is read from it, and a statement of ours is run on the stand-in,
+        // which is always a table whatever the script made.
+        let tokens = tokens(&statement);
+        let word = |i: usize| match tokens.get(i).map(|t| &t.kind) {
+            Some(Kind::Word(w)) => w.to_uppercase(),
+            _ => String::new(),
+        };
+        let mut at = 2;
+        while ["IF", "EXISTS"].contains(&word(at).as_str()) {
+            at += 1;
         }
+        let (target, after) = name(&tokens, at);
+        let stand_in = target
+            .filter(|_| ["TABLE", "VIEW"].contains(&word(1).as_str()))
+            .and_then(|n| {
+                let before = n[..n.len() - 1].join(".").to_lowercase();
+                matches!(before.as_str(), "" | "temp" | "temp.main")
+                    .then(|| format!("temp.main.{}", crate::sql::quote_ident(&n[n.len() - 1])))
+            });
+        let ours = match (word(0).as_str(), stand_in, name(&tokens, after + 2).0) {
+            ("DROP", Some(table), _) => format!("DROP TABLE IF EXISTS {table}"),
+            ("ALTER", Some(table), Some(new))
+                if word(after) == "RENAME" && word(after + 1) == "TO" && new.len() == 1 =>
+            {
+                format!(
+                    "ALTER TABLE {table} RENAME TO {}",
+                    crate::sql::quote_ident(&new[0])
+                )
+            }
+            _ => continue,
+        };
+        let _ = conn.execute_batch(&ours);
     }
     (reads, writes)
 }
@@ -591,6 +611,19 @@ mod tests {
                 "CREATE TEMP TABLE t (i INT); ALTER TABLE t RENAME TO u; SELECT * FROM t JOIN u USING (i)"
             ),
             names(&["t"])
+        );
+        assert_eq!(
+            reads(
+                "CREATE TEMP VIEW \"T x\" AS SELECT 1; DROP VIEW IF EXISTS temp.\"t X\"; SELECT * FROM \"t x\""
+            ),
+            names(&["t x"])
+        );
+        // Still hidden after a drop of something else, which is never run.
+        assert_eq!(
+            reads(
+                "CREATE TEMP TABLE t (i INT); DROP TABLE prod.t; DROP PERSISTENT SECRET t; SELECT * FROM t"
+            ),
+            names(&[])
         );
     }
 

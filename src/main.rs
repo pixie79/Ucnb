@@ -424,7 +424,7 @@ async fn run(args: Args, began: std::time::SystemTime) -> Result<()> {
             .filter(|_| args.job.is_some())
             .context("--needs waits on run records: it needs --job and [history] in the config")?;
         let place = ucnb::history::Place::open(history).await?;
-        ucnb::history::wait(&place, &args.needs, began).await?;
+        ucnb::history::wait(&place, &args.needs, began, args.memory_limit.as_deref()).await?;
     }
     if let Some(Command::Hub) = args.command {
         let path = args

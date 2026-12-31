@@ -229,13 +229,29 @@ pub fn waiting() -> Vec<String> {
 ///
 /// shortcut: "the same run" is the same UTC date, so a chain of jobs must not be
 /// scheduled across midnight UTC; pass a run date down from the scheduler if it must.
-pub async fn wait(place: &Place, needs: &[String], since: SystemTime) -> Result<()> {
+pub async fn wait(
+    place: &Place,
+    needs: &[String],
+    since: SystemTime,
+    memory_limit: Option<&str>,
+) -> Result<()> {
     let date = &utc(since)[..10];
     let mut left: BTreeSet<&str> = needs.iter().map(String::as_str).collect();
     let mut read = BTreeSet::new();
     let db = duckdb::Connection::open_in_memory()?;
     // shortcut: left behind when the time limit ends the wait; a container is thrown away.
     let scratch = private_folder()?;
+    // The job's own limit holds for this reading too, spilling into the same folder.
+    db.execute_batch(&format!(
+        "SET temp_directory = {}",
+        crate::sql::quote_lit(&scratch.join("spill").to_string_lossy())
+    ))?;
+    if let Some(limit) = memory_limit {
+        db.execute_batch(&format!(
+            "SET memory_limit = {}",
+            crate::sql::quote_lit(limit)
+        ))?;
+    }
     loop {
         // Records first, then the day's files: a fold publishes its file before it
         // removes the records in it, so a run is always in one or the other.

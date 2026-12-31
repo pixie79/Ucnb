@@ -240,6 +240,8 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
     }
     let mut jobs = BTreeMap::new();
     let mut problems = Vec::new();
+    // Jobs with something wrong in their own file: what they run is not opened.
+    let mut invalid = BTreeSet::new();
     let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
         let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| format!("cannot read {}", dir.display()))?
@@ -325,11 +327,11 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
                 .and_then(|text| Ok(serde_norway::from_str::<Job>(&text)?));
             match parsed {
                 Ok(job) => {
-                    problems.extend(
-                        job.problems(root)
-                            .into_iter()
-                            .map(|p| format!("{shown}: {p}")),
-                    );
+                    let wrong = job.problems(root);
+                    if !wrong.is_empty() {
+                        invalid.insert(name.clone());
+                    }
+                    problems.extend(wrong.into_iter().map(|p| format!("{shown}: {p}")));
                     jobs.insert(name, (shown, job));
                 }
                 Err(e) => problems.push(format!("{shown}: {e}")),
@@ -370,6 +372,11 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
     // whenever each is scheduled. Read from the SQL itself, so nobody has to remember.
     let mut lineage: BTreeMap<&str, _> = BTreeMap::new();
     for (name, (shown, job)) in &jobs {
+        // A file already refused (outside the repository, not a file) is not read.
+        if invalid.contains(name) {
+            lineage.insert(name.as_str(), Default::default());
+            continue;
+        }
         match tables(root, job) {
             Ok(tables) => lineage.insert(name.as_str(), tables),
             Err(e) => {
@@ -412,10 +419,14 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
 /// notebook's Python cells are not read. A file that is not there is reported
 /// elsewhere; one that is there and cannot be read as what it should be is an error.
 fn tables(root: &Path, job: &Job) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-    let text = |file: &PathBuf| std::fs::read(root.join(file)).ok();
+    let text = |file: &PathBuf| match std::fs::read(root.join(file)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("{} cannot be read", file.display())),
+    };
     let sql = match (&job.sql, &job.run) {
-        (Some(file), _) => text(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-        (_, Some(file)) => match text(file) {
+        (Some(file), _) => text(file)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        (_, Some(file)) => match text(file)? {
             Some(bytes) => {
                 let notebook = serde_json::from_slice(&bytes)
                     .context("not a notebook file")
