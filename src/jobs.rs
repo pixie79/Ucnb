@@ -599,7 +599,12 @@ mod tests {
             ])
         };
         // Nothing declared: each read of another job's table is named, with the fix.
-        let (_, problems) = load(files("", "").path()).unwrap();
+        // Windows shows a file with `\\`.
+        let problems_in = |dir: &Path| -> Vec<String> {
+            let (_, problems) = load(dir).unwrap();
+            problems.iter().map(|p| p.replace('\\', "/")).collect()
+        };
+        let problems = problems_in(files("", "").path());
         assert_eq!(
             problems,
             [
@@ -618,7 +623,7 @@ mod tests {
         let positions = dir.path().join("jobs/trading/positions.yaml");
         let text = std::fs::read_to_string(&positions).unwrap();
         std::fs::write(&positions, format!("{text}needs: [risk/report]\n")).unwrap();
-        let (_, problems) = load(dir.path()).unwrap();
+        let problems = problems_in(dir.path());
         assert_eq!(
             problems,
             [
@@ -631,7 +636,7 @@ mod tests {
             "{\"cells\": 3}",
         )
         .unwrap();
-        let (_, problems) = load(dir.path()).unwrap();
+        let problems = problems_in(dir.path());
         assert!(
             problems[0]
                 .starts_with("jobs/risk/exposure.yaml: notebooks/exposure.ipynb cannot be read"),
