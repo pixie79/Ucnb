@@ -701,6 +701,34 @@ fn a_job_waits_for_the_jobs_it_needs() {
         failed.contains("timeout") && failed.contains("error") && !failed.contains(" ok "),
         "{failed}"
     );
+    // A day nothing ran: every job in the files is listed as not run, unless only
+    // failures were asked for.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/jobs-repo");
+    let idle = ucnb(
+        &config,
+        &["jobs", "status", "--root", root, "--date", "2020-01-01"],
+    );
+    let idle = text(&idle.stdout);
+    for job in ["trading/positions", "risk/exposure", "risk/report"] {
+        assert!(
+            idle.lines()
+                .any(|l| l.starts_with(job) && l.contains("no run")),
+            "{idle}"
+        );
+    }
+    let quiet = ucnb(
+        &config,
+        &[
+            "jobs",
+            "status",
+            "--root",
+            root,
+            "--date",
+            "2020-01-01",
+            "--failed",
+        ],
+    );
+    assert!(!text(&quiet.stdout).contains("no run"));
     let other = ucnb(&config, &["jobs", "status", "--date", "2020-01-01"]);
     assert_eq!(
         text(&other.stdout).lines().count(),
