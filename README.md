@@ -460,6 +460,13 @@ when it started and ended, its status (`ok`, `error`, `timeout`,
 `out_of_memory`), the reason, its peak memory and where it ran. It is
 written when the run ends, including when the time limit ends it.
 
+The record also lists the tables the run's SQL read (`reads`) and wrote
+(`writes`), each name as it was written. They are taken from the text of
+the statements, never from the data: a file or a table function
+(`read_parquet(...)`) is not listed, nor is a temporary table, and a
+table built up by name inside Python is only seen once it reaches
+`ucnb.sql()`.
+
 A run the platform kills outright (Lambda's own timeout, a container
 out of memory) writes nothing. Its missing record is the sign: the
 schedule says it should have run, and there is no run.

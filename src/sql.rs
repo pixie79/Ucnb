@@ -86,7 +86,7 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 }
 
 /// If `$tag$` opens at `i` and is closed later, the index just past the close.
-fn dollar_quote_end(sql: &str, i: usize) -> Option<usize> {
+pub(crate) fn dollar_quote_end(sql: &str, i: usize) -> Option<usize> {
     let rest = &sql[i + 1..];
     let len = rest.find('$')?;
     let tag = &rest[..len];

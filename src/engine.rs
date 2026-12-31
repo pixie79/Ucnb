@@ -396,12 +396,16 @@ impl Engine {
             }
         }
         let last = statements.pop().context("nothing to run")?;
+        // Each is noted for the run's record just before it runs: a statement that is
+        // never reached is no part of what the run read and wrote.
         for s in &statements {
             halted()?;
+            crate::lineage::note(conn, s);
             conn.execute_batch(s)?;
         }
         // The last one is the caller's to run, at once.
         halted()?;
+        crate::lineage::note(conn, &last);
         Ok(last)
     }
 

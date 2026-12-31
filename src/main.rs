@@ -259,6 +259,18 @@ async fn main() -> std::process::ExitCode {
             if report.claim() {
                 ucnb::engine::halt();
                 report.tell("timeout", Some(&message));
+                // Without the usual end-of-process tidying where there is another way:
+                // that would take DuckDB apart under the threads still stopping their
+                // queries, and the process dies of that ("pure virtual method called")
+                // in place of its exit code. Windows ends the other threads first.
+                // Nothing is flushed first: the job's own thread may hold standard
+                // output for good, and the status line went to standard error, unbuffered.
+                // SAFETY: `_exit` only ends the process.
+                #[cfg(unix)]
+                unsafe {
+                    libc::_exit(EXIT_TIMEOUT.into())
+                }
+                #[cfg(not(unix))]
                 std::process::exit(EXIT_TIMEOUT.into());
             }
         });
@@ -380,6 +392,11 @@ async fn run(args: Args) -> Result<()> {
     let mut cfg = Config::load(args.config.as_deref())?;
     if let Some(history) = &cfg.history {
         let _ = HISTORY.set(history.clone());
+        // Only a named job leaves a record, so only it gathers what goes in one.
+        let job = !matches!(args.command, None | Some(Command::Lambda | Command::Hub));
+        if job && args.job.is_some() {
+            ucnb::lineage::record();
+        }
     }
     if let Some(Command::Hub) = args.command {
         let path = args
@@ -746,6 +763,8 @@ async fn ask_genie(
         return Ok(());
     };
     eprintln!("\nGenie ran this on Databricks:\n{sql}\n");
+    // For the run's record: the tables are Genie's, not the local copy of its answer.
+    ucnb::lineage::note_elsewhere(sql);
     let result = dbx::genie_result(&api, &reqwest::Client::new(), &space.space_id, &answer).await?;
     if result.truncated {
         tracing::warn!("the result was cut short at {} rows", result.rows.len());

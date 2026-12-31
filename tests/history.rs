@@ -45,7 +45,13 @@ fn records(history: &Path) -> Vec<serde_json::Value> {
 
 /// Three runs that end three ways, and a run with no name.
 fn three_runs(config: &Path) {
-    let ok = ucnb(config, &["--job", "trading/prices", "sql", "SELECT 1"]);
+    let lineage = "CREATE TABLE src AS SELECT 1 AS i; \
+                   CREATE TABLE memory.main.prices AS SELECT * FROM src; \
+                   SELECT * FROM memory.main.prices";
+    let ok = ucnb(
+        config,
+        &["--write", "--job", "trading/prices", "sql", lineage],
+    );
     assert!(ok.status.success(), "{}", text(&ok.stderr));
     let failed = ucnb(
         config,
@@ -83,6 +89,17 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
             ("risk/slow", "timeout"),
             ("trading/prices", "ok")
         ]
+    );
+    // From the text of the SQL each ran, a failed one included.
+    assert_eq!(found[0]["reads"], serde_json::json!(["nowhere"]));
+    assert_eq!(found[0]["writes"], serde_json::json!([]));
+    assert_eq!(
+        found[2]["reads"],
+        serde_json::json!(["memory.main.prices", "src"])
+    );
+    assert_eq!(
+        found[2]["writes"],
+        serde_json::json!(["memory.main.prices", "src"])
     );
     assert!(
         found[0]["message"].as_str().unwrap().contains("nowhere"),
@@ -177,6 +194,19 @@ fn every_named_run_leaves_a_record_and_they_fold_into_a_table() {
         ],
         "{}",
         text(&read.stdout)
+    );
+
+    // What each run read and wrote is a list in the table.
+    let lineage = format!(
+        "SELECT list_sort(reads)::VARCHAR || ' > ' || list_sort(writes)::VARCHAR AS lineage FROM read_parquet('{}') WHERE job = 'trading/prices' AND len(writes) > 0",
+        day.to_string_lossy().replace('\\', "/")
+    );
+    let read = ucnb(&config, &["sql", &lineage]);
+    assert!(
+        text(&read.stdout).contains("[memory.main.prices, src] > [memory.main.prices, src]"),
+        "{}{}",
+        text(&read.stdout),
+        text(&read.stderr)
     );
 
     // Two files for the date and no new record (two folds at once, then quiet): the
