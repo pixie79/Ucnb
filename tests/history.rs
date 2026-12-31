@@ -641,6 +641,52 @@ fn a_job_waits_for_the_jobs_it_needs() {
     assert!(text(&done.stdout).contains("42"));
     assert!(took.as_secs() >= 8, "{took:?}");
 
+    // The day's runs, wherever they are kept, each once and in order; then the rest.
+    let status = ucnb(
+        &config,
+        &["jobs", "status", "--root", dir.path().to_str().unwrap()],
+    );
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    let shown = text(&status.stdout);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert!(
+        lines[0].starts_with("job") && lines[0].contains("peak MB"),
+        "{shown}"
+    );
+    let of = |job: &str, status: &str| {
+        let found = lines
+            .iter()
+            .filter(|l| l.starts_with(&format!("{job} ")) && l.contains(status));
+        found.count()
+    };
+    assert_eq!(of("trading/positions", " ok "), 1, "{shown}");
+    assert_eq!(
+        (of("risk/exposure", " error "), of("risk/exposure", " ok ")),
+        (1, 1),
+        "{shown}"
+    );
+    assert_eq!(
+        (of("risk/report", " timeout "), of("risk/report", " ok ")),
+        (1, 1),
+        "{shown}"
+    );
+    assert!(shown.contains("nowhere"), "{shown}");
+    let failed = ucnb(&config, &["jobs", "status", "--failed"]);
+    let failed = text(&failed.stdout);
+    assert!(
+        failed.contains("timeout") && failed.contains("error") && !failed.contains(" ok "),
+        "{failed}"
+    );
+    let other = ucnb(&config, &["jobs", "status", "--date", "2020-01-01"]);
+    assert_eq!(
+        text(&other.stdout).lines().count(),
+        1,
+        "{}",
+        text(&other.stdout)
+    );
+    let bad = ucnb(&config, &["jobs", "status", "--date", "yesterday"]);
+    assert!(text(&bad.stderr).contains("is not a date"));
+
     // A named `jobs` command waits too, and says so when it cannot.
     let fold = ucnb(
         &config,

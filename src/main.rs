@@ -104,6 +104,19 @@ enum JobsAction {
     /// Gather the run records into one Parquet file per day (run this hourly). Needs
     /// [history] in the config
     Fold,
+    /// Show a day's runs and how each ended, from the run history. Needs [history]
+    /// in the config
+    Status {
+        /// The repository's top folder: if it holds jobs/, jobs with no run are listed too
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// The day to show, as YYYY-MM-DD in UTC. Default: today
+        #[arg(long)]
+        date: Option<String>,
+        /// Show only runs that did not end ok
+        #[arg(long)]
+        failed: bool,
+    },
 }
 
 /// Exit codes a scheduler can tell apart; any other failure is 1.
@@ -195,6 +208,27 @@ async fn jobs(
     memory_limit: Option<&str>,
 ) -> Result<()> {
     use ucnb::schedule::{Infra, Scheduler};
+    if let JobsAction::Status { root, date, failed } = action {
+        let history = Config::load(config)?
+            .history
+            .context("ucnb jobs status needs [history] in the config: where the run records are")?;
+        let place = ucnb::history::Place::open(&history).await?;
+        let date = date
+            .clone()
+            .unwrap_or_else(|| ucnb::history::date_of(std::time::SystemTime::now()));
+        let mut runs = ucnb::history::on(&place, &date).await?;
+        // The job files are optional here: without them, only what ran is shown.
+        let mut jobs = ucnb::jobs::load(root)
+            .map(|(jobs, _)| jobs)
+            .unwrap_or_default();
+        if *failed {
+            runs.retain(|run| run["status"] != "ok");
+            jobs.clear();
+        }
+        eprintln!("runs on {date} (UTC)");
+        println!("{}", ucnb::jobs::status(&runs, &jobs));
+        return Ok(());
+    }
     if let JobsAction::Graph { root } = action {
         print!("{}", ucnb::jobs::graph(&ucnb::jobs::load(root)?.0));
         return Ok(());

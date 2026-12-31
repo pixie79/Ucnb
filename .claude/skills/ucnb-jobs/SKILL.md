@@ -64,6 +64,9 @@ job file. Both need AWS credentials. Run `plan` first and show it.
 
 ## Why did a run stop
 
+`ucnb jobs status` lists the day's runs and how each ended (`--failed`
+for the failures only, `--date YYYY-MM-DD` for another day).
+
 Every named run ends with one JSON line on standard error and, with
 `[history]`, a record: `status` is `ok`, `error`, `timeout` (exit 124) or
 `out_of_memory` (exit 125), with `message`, `seconds`, `peak_memory_mb`,

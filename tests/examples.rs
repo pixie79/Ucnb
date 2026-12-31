@@ -167,7 +167,7 @@ fn the_documentation_names_only_options_and_settings_that_exist() {
         let out = ucnb(&[&command[..], &["--help"]].concat());
         help += &String::from_utf8_lossy(&out.stdout);
     }
-    for action in ["check", "plan", "apply", "graph", "fold"] {
+    for action in ["check", "plan", "apply", "graph", "fold", "status"] {
         help += &String::from_utf8_lossy(&ucnb(&["jobs", action, "--help"]).stdout);
     }
     let settings = std::fs::read_to_string("src/config.rs").unwrap();

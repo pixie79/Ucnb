@@ -304,6 +304,62 @@ pub async fn wait(
     }
 }
 
+/// Every run recorded for one UTC date, each once and earliest first: from the
+/// records still waiting and from the day's folded files.
+pub async fn on(place: &Place, date: &str) -> Result<Vec<Value>> {
+    if !is_date(date) {
+        bail!("{date:?} is not a date: use YYYY-MM-DD");
+    }
+    let mut runs: BTreeMap<String, Value> = BTreeMap::new();
+    let mut keep = |run: Value| {
+        if let Some(id) = run["run"].as_str().map(str::to_owned) {
+            runs.entry(id).or_insert(run);
+        }
+    };
+    for name in place.names("runs", Some(date)).await? {
+        // Gone since it was listed: folded, and read from the day's file below.
+        if let Some(bytes) = place.get(&name).await?
+            && let Ok(run) = serde_json::from_slice::<Value>(&bytes)
+        {
+            keep(run);
+        }
+    }
+    let db = duckdb::Connection::open_in_memory()?;
+    let scratch = private_folder()?;
+    let mut read = async || -> Result<()> {
+        for name in place.names("days", Some(date)).await? {
+            let Some(bytes) = place
+                .get(&name)
+                .await?
+                .filter(|_| name.ends_with(".parquet"))
+            else {
+                continue;
+            };
+            let file = scratch.join("day.parquet");
+            std::fs::write(&file, bytes)?;
+            let mut rows = db.prepare(&format!(
+                "SELECT to_json(day)::VARCHAR FROM read_parquet({}) AS day",
+                crate::sql::quote_lit(&file.to_string_lossy())
+            ))?;
+            for row in rows.query_map([], |r| r.get::<_, String>(0))? {
+                keep(serde_json::from_str(&row?)?);
+            }
+        }
+        Ok(())
+    };
+    let outcome = read().await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    outcome?;
+    let mut runs: Vec<Value> = runs.into_values().collect();
+    runs.sort_by_key(|run| run["started"].as_str().unwrap_or_default().to_owned());
+    Ok(runs)
+}
+
+/// The UTC date of a moment, as YYYY-MM-DD.
+pub fn date_of(moment: SystemTime) -> String {
+    utc(moment)[..10].to_owned()
+}
+
 /// One run, as it is recorded.
 pub fn record(
     job: &str,
