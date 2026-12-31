@@ -225,7 +225,10 @@ async fn jobs(
                 eprintln!("{problem}");
             }
             let now = std::time::SystemTime::now();
-            extra = ucnb::jobs::expected(&runs, &jobs, &date, now)?;
+            // A run due just before midnight starts on the next date.
+            let after = ucnb::jobs::day_after(&date)?;
+            let after = ucnb::history::on(&place, &after, memory_limit).await?;
+            extra = ucnb::jobs::expected(&runs, &after, &jobs, &date, now)?;
         }
         if *failed {
             runs.retain(|run| run["status"] != "ok");

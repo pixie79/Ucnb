@@ -92,7 +92,11 @@ the job's time zone, and set against the records:
 | `scheduled` | Still to come that day. `started` is the next time; the message lists the rest. |
 | `not due` | The schedule does not fire on that date, and nothing ran. |
 
-A run counts for the latest time the schedule fired before it started.
+| `unknown` | The job's schedule or time zone cannot be read. `ucnb jobs check` says why. |
+
+A run counts for the latest time the schedule fired before it started,
+into the next date if it was due just before midnight. On the night the
+clocks go back, a time that comes twice is due once.
 Times are UTC. ucnb reads the schedule from the job files, not from
 EventBridge, so a job that was never applied shows as `missed`.
 

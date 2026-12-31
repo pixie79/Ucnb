@@ -544,6 +544,9 @@ fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
         crate::sql::quote_lit(&job.timezone)
     ))?;
     let mut out = Vec::new();
+    // When clocks go back an hour comes twice: the scheduler fires at the first only.
+    // shortcut: a repeat that straddles UTC midnight is not seen, no zone ucnb's users have named does that
+    let mut seen = BTreeSet::new();
     let rows = minutes.query_map([], |r| {
         let part = |n| r.get::<_, i64>(n).map(|v| v as u32);
         Ok((
@@ -561,6 +564,7 @@ fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
             && takes(field[2], day, 1, 31)
             && takes(field[3], month, 1, 12)
             && weekday_fits
+            && seen.insert((day, hour, minute))
         {
             out.push(at);
         }
@@ -568,47 +572,78 @@ fn fires(db: &duckdb::Connection, job: &Job, date: &str) -> Result<Vec<i64>> {
     Ok(out)
 }
 
+/// The date after a date.
+pub fn day_after(date: &str) -> Result<String> {
+    let db = duckdb::Connection::open_in_memory()?;
+    let sql = format!("SELECT (DATE {} + 1)::VARCHAR", crate::sql::quote_lit(date));
+    Ok(db.query_row(&sql, [], |r| r.get(0))?)
+}
+
 /// What the schedules say about a UTC date beyond the runs there are records of: a
 /// row for each job with runs that left no record (`missed`), runs whose record may
 /// yet come (`awaited`), runs still to start (`scheduled`), or nothing due (`not due`).
+/// `after` is the next date's runs: one that fired just before midnight starts there.
 pub fn expected(
     runs: &[serde_json::Value],
+    after: &[serde_json::Value],
     jobs: &BTreeMap<String, Job>,
     date: &str,
     now: std::time::SystemTime,
 ) -> Result<Vec<serde_json::Value>> {
     let db = duckdb::Connection::open_in_memory()?;
     let clock = |at: i64| format!("{:02}:{:02}", at / 60, at % 60);
-    // Minutes of that date already gone: all of a past day, none of a coming one.
-    let passed = match date.cmp(crate::history::date_of(now).as_str()) {
-        std::cmp::Ordering::Less => i64::MAX / 2,
-        std::cmp::Ordering::Greater => -1,
-        std::cmp::Ordering::Equal => {
-            let seconds = now
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            (seconds % 86_400 / 60) as i64
-        }
+    // Minutes from the start of that date to now: below zero for a date to come.
+    let midnight: i64 = db.query_row(
+        &format!(
+            "SELECT epoch(TIMESTAMP {})::BIGINT",
+            crate::sql::quote_lit(date)
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    let seconds = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let passed = (seconds as i64 - midnight).div_euclid(60);
+    let next_date = day_after(date)?;
+    let started = |runs: &[serde_json::Value], name: &str, add: i64| -> Vec<i64> {
+        runs.iter()
+            .filter(|run| run["job"] == name)
+            .filter_map(|run| {
+                let at = run["started"].as_str()?;
+                let part = |from: usize| at.get(from..from + 2)?.parse::<i64>().ok();
+                Some(part(11)? * 60 + part(14)? + add)
+            })
+            .collect()
     };
     let mut out = Vec::new();
     for (name, job) in jobs {
-        let fires = fires(&db, job, date).with_context(|| format!("{name}: its schedule"))?;
-        let started: Vec<i64> = runs
-            .iter()
-            .filter(|run| run["job"] == name.as_str())
-            .filter_map(|run| {
-                let at = run["started"].as_str()?;
-                Some(
-                    at.get(11..13)?.parse::<i64>().ok()? * 60
-                        + at.get(14..16)?.parse::<i64>().ok()?,
-                )
-            })
-            .collect();
+        let mut row = |status: &str, at: &[i64], message: String| {
+            let started = at.first().map(|&at| format!("{date} {}:00", clock(at)));
+            out.push(serde_json::json!({"job": name, "status": status, "started": started, "message": message}));
+        };
+        // A job file with something wrong (`load` has said what) hides nobody's runs.
+        let (fires, later) = match (fires(&db, job, date), fires(&db, job, &next_date)) {
+            (Ok(fires), Ok(later)) => (fires, later),
+            (Err(problem), _) | (_, Err(problem)) => {
+                row(
+                    "unknown",
+                    &[],
+                    format!("its schedule cannot be read: {problem}"),
+                );
+                continue;
+            }
+        };
+        let today = started(runs, name, 0);
+        let mut ran = today.clone();
+        ran.extend(started(after, name, 1440));
+        // The last run of the day may start after midnight: up to the next day's first.
+        let end = 1440 + later.first().copied().unwrap_or(1440);
         let (mut missed, mut awaited, mut coming) = (Vec::new(), Vec::new(), Vec::new());
         for (n, &at) in fires.iter().enumerate() {
             // A run belongs to the latest time the schedule fired before it started.
-            let next = fires.get(n + 1).copied().unwrap_or(1440);
-            if started.iter().any(|&s| at <= s && s < next) {
+            let next = fires.get(n + 1).copied().unwrap_or(end);
+            if ran.iter().any(|&s| at <= s && s < next) {
                 continue;
             }
             // A record is written when a run ends: until the time limit has passed
@@ -619,10 +654,6 @@ pub fn expected(
                 at => missed.push(at),
             }
         }
-        let mut row = |status: &str, at: &[i64], message: String| {
-            let started = at.first().map(|&at| format!("{date} {}:00", clock(at)));
-            out.push(serde_json::json!({"job": name, "status": status, "started": started, "message": message}));
-        };
         let times = |at: &[i64]| at.iter().map(|&at| clock(at)).collect::<Vec<_>>().join(" ");
         if !missed.is_empty() {
             row(
@@ -641,7 +672,7 @@ pub fn expected(
         if !coming.is_empty() {
             row("scheduled", &coming, times(&coming[1..]));
         }
-        if fires.is_empty() && started.is_empty() {
+        if fires.is_empty() && today.is_empty() {
             row("not due", &[], String::new());
         }
     }
@@ -796,7 +827,7 @@ mod tests {
         };
         let day = 20_635; // 2026-07-01
         assert_eq!(crate::history::date_of(at(day, 0)), "2026-07-01");
-        let rows = expected(&runs, &jobs, "2026-07-01", at(day, 330)).unwrap();
+        let rows = expected(&runs, &[], &jobs, "2026-07-01", at(day, 330)).unwrap();
         let said: Vec<String> = rows
             .iter()
             .map(|r| {
@@ -819,18 +850,49 @@ mod tests {
         );
         // The day after, everything without a record was missed; the day before the
         // date, all of it is to come; on a Sunday the weekday job is not due.
-        let later = expected(&runs, &jobs, "2026-07-01", at(day + 1, 0)).unwrap();
+        let later = expected(&runs, &[], &jobs, "2026-07-01", at(day + 1, 60)).unwrap();
         assert!(
             later.iter().all(|r| r["status"] == "missed") && later.len() == 2,
             "{later:?}"
         );
-        let before = expected(&[], &jobs, "2026-07-01", at(day - 1, 0)).unwrap();
+        let before = expected(&[], &[], &jobs, "2026-07-01", at(day - 1, 0)).unwrap();
         assert!(
             before.iter().all(|r| r["status"] == "scheduled") && before.len() == 2,
             "{before:?}"
         );
-        let sunday = expected(&[], &jobs, "2026-07-05", at(day, 0)).unwrap();
+        let sunday = expected(&[], &[], &jobs, "2026-07-05", at(day, 0)).unwrap();
         assert_eq!(sunday[1]["status"], "not due", "{sunday:?}");
+
+        // The night the clocks go back, 01:30 comes twice and the job is due once.
+        let night = job(&DAILY.replace("15 6 * * *", "30 1 * * *"));
+        assert_eq!(fires(&db, &night, "2026-10-25").unwrap(), [30]);
+        // Due at 23:59 with an hour's limit: a minute into the next day it is still
+        // awaited, and a run that started then is its run.
+        let late = BTreeMap::from([(
+            "a/late".to_owned(),
+            job(&DAILY
+                .replace("15 6", "59 23")
+                .replace("Europe/London", "UTC")),
+        )]);
+        let status = |after: &[serde_json::Value], now| {
+            let rows = expected(&[], after, &late, "2026-07-01", now).unwrap();
+            rows.iter()
+                .map(|r| r["status"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(status(&[], at(day + 1, 1)), ["awaited"]);
+        assert_eq!(status(&[], at(day + 1, 120)), ["missed"]);
+        let ran = [serde_json::json!({"job": "a/late", "started": "2026-07-02 00:01:10"})];
+        assert!(status(&ran, at(day + 1, 120)).is_empty());
+        // A zone that does not exist is said on its own row, and stops nothing else.
+        let mut odd = jobs.clone();
+        odd.insert(
+            "c/odd".to_owned(),
+            job(&DAILY.replace("Europe/London", "Europe/Londn")),
+        );
+        let rows = expected(&[], &[], &odd, "2026-07-01", at(day + 2, 0)).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[2]["status"], "unknown", "{rows:?}");
     }
 
     #[test]
