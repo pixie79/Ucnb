@@ -27,6 +27,41 @@ pub fn problems(infra: &Infra) -> Vec<String> {
     if stack.image.trim().is_empty() {
         say("image must be the job image's address in ECR".into());
     }
+    // What is made is named from these: each must be a name and no more.
+    let plain = |name: &str| !name.is_empty() && !name.contains([':', '/']);
+    if let Some(lambda) = &infra.lambda
+        && !lambda
+            .function
+            .split_once(":function:")
+            .is_some_and(|(_, name)| plain(name))
+    {
+        say(format!(
+            "lambda.function {:?} must end in :function:<name>, with no alias or version",
+            lambda.function
+        ));
+    }
+    if let Some(fargate) = &infra.fargate {
+        for (what, arn, marker) in [
+            ("cluster", &fargate.cluster, "cluster/"),
+            (
+                "task_definition",
+                &fargate.task_definition,
+                "task-definition/",
+            ),
+        ] {
+            if !arn.split_once(marker).is_some_and(|(_, name)| plain(name)) {
+                say(format!(
+                    "fargate.{what} {arn:?} must end in {marker}<name>, with no revision"
+                ));
+            }
+        }
+    }
+    if !infra.scheduler_role.contains(":role/") {
+        say(format!(
+            "scheduler_role {:?} must be a role's ARN",
+            infra.scheduler_role
+        ));
+    }
     if let Some(network) = &stack.network {
         let prefix = network
             .cidr
@@ -61,6 +96,11 @@ pub fn problems(infra: &Infra) -> Vec<String> {
         }
     }
     for (level, subscribers) in &stack.alerts {
+        if subscribers.is_empty() {
+            say(format!(
+                "alerts: {level}: name someone to tell, or leave the level out"
+            ));
+        }
         if !LEVELS.contains(&level.as_str()) {
             say(format!(
                 "alerts: {level:?} is not an importance: use one of {}",
@@ -80,9 +120,10 @@ pub fn problems(infra: &Infra) -> Vec<String> {
     out
 }
 
-/// The last part of an ARN: the name the resource was given.
-fn name_in(arn: &str) -> &str {
-    arn.rsplit([':', '/']).next().unwrap_or(arn)
+/// The name in an ARN: what follows `marker` (`:function:`, `cluster/`, …). `problems`
+/// has refused an ARN that says more than a name (an alias, a revision).
+fn name_in<'a>(arn: &'a str, marker: &str) -> &'a str {
+    arn.split_once(marker).map_or(arn, |(_, name)| name)
 }
 
 fn role(name: Option<&str>, service: &str, managed: Vec<Value>, statements: Vec<Value>) -> Value {
@@ -94,7 +135,14 @@ fn role(name: Option<&str>, service: &str, managed: Vec<Value>, statements: Vec<
         }]},
     });
     if let Some(name) = name {
+        // `platform/ucnb-scheduler` is the role ucnb-scheduler at the path /platform/.
+        let (path, name) = name
+            .rsplit_once('/')
+            .map_or(("", name), |(path, name)| (path, name));
         properties["RoleName"] = json!(name);
+        if !path.is_empty() {
+            properties["Path"] = json!(format!("/{path}/"));
+        }
     }
     if !managed.is_empty() {
         properties["ManagedPolicyArns"] = json!(managed);
@@ -215,7 +263,7 @@ pub fn template(infra: &Infra) -> Result<Value> {
     let mut log_groups = Vec::new();
 
     if let Some(lambda) = &infra.lambda {
-        let function = name_in(&lambda.function);
+        let function = name_in(&lambda.function, ":function:");
         add("FunctionLogs", logs(format!("/aws/lambda/{function}")));
         let mut managed = vec![aws_policy("service-role/AWSLambdaBasicExecutionRole")];
         managed.extend(job_policies.clone());
@@ -253,11 +301,11 @@ pub fn template(infra: &Infra) -> Result<Value> {
     }
 
     if let Some(fargate) = &infra.fargate {
-        let family = name_in(&fargate.task_definition);
+        let family = name_in(&fargate.task_definition, "task-definition/");
         add(
             "Cluster",
             json!({"Type": "AWS::ECS::Cluster", "Properties": {
-                "ClusterName": name_in(&fargate.cluster),
+                "ClusterName": name_in(&fargate.cluster, "cluster/"),
             }}),
         );
         add("TaskLogs", logs(format!("/ecs/{family}")));
@@ -324,7 +372,7 @@ pub fn template(infra: &Infra) -> Result<Value> {
     add(
         "SchedulerRole",
         role(
-            Some(name_in(&infra.scheduler_role)),
+            Some(name_in(&infra.scheduler_role, ":role/")),
             "scheduler.amazonaws.com",
             Vec::new(),
             scheduler_may,
@@ -344,7 +392,8 @@ pub fn template(infra: &Infra) -> Result<Value> {
         add(
             &topic,
             json!({"Type": "AWS::SNS::Topic", "Properties": {
-                "TopicName": format!("{group}-{level}"),
+                // A topic's name may not hold the `.` a schedule group's may.
+                "TopicName": format!("{group}-{level}").replace('.', "-"),
                 "Subscription": subscribers.iter().map(|s| json!({
                     "Protocol": s.protocol, "Endpoint": s.endpoint,
                 })).collect::<Vec<_>>(),
@@ -425,11 +474,21 @@ pub fn template(infra: &Infra) -> Result<Value> {
                 "KilledTaskMayTell",
                 json!({"Type": "AWS::SNS::TopicPolicy", "Properties": {
                     "Topics": [{"Ref": topic}],
+                    // A policy of our own replaces the one that let this account's
+                    // alarms publish: say that again beside the rule.
                     "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
                         "Effect": "Allow",
                         "Principal": {"Service": "events.amazonaws.com"},
                         "Action": "sns:Publish",
                         "Resource": {"Ref": topic},
+                        "Condition": {"ArnEquals": {"aws:SourceArn": get("KilledTask", "Arn")}},
+                    }, {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "cloudwatch.amazonaws.com"},
+                        "Action": "sns:Publish",
+                        "Resource": {"Ref": topic},
+                        "Condition": {"ArnLike": {"aws:SourceArn": {"Fn::Sub":
+                            "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"}}},
                     }]},
                 }}),
             );
@@ -835,6 +894,44 @@ mod tests {
             );
         }
 
+        // A role at a path keeps it; a group with a dot still names its topics rightly;
+        // with a rule of its own on the topic, alarms may still publish to it.
+        let pathed = include_str!("../examples/jobs-repo/infra/platform.yaml")
+            .replace("role/ucnb-scheduler", "role/platform/ucnb-scheduler")
+            .replace("schedule_group: ucnb-jobs", "schedule_group: ucnb.jobs");
+        let pathed: Infra = serde_norway::from_str(&pathed).unwrap();
+        let pathed = template(&pathed).unwrap();
+        let made = &pathed["Resources"];
+        assert_eq!(
+            made["SchedulerRole"]["Properties"]["RoleName"],
+            "ucnb-scheduler"
+        );
+        assert_eq!(made["SchedulerRole"]["Properties"]["Path"], "/platform/");
+        assert_eq!(
+            made["CriticalTopic"]["Properties"]["TopicName"],
+            "ucnb-jobs-critical"
+        );
+        let may_tell =
+            made["KilledTaskMayTell"]["Properties"]["PolicyDocument"]["Statement"].to_string();
+        assert!(
+            may_tell.contains("events.amazonaws.com")
+                && may_tell.contains("cloudwatch.amazonaws.com"),
+            "{may_tell}"
+        );
+
+        // An ARN that says more than a name would make one thing and schedule another.
+        let aliased: Infra =
+            serde_norway::from_str(&text.replace("function:f'", "function:f:prod'")).unwrap();
+        assert!(
+            problems(&aliased)
+                .join("\n")
+                .contains("with no alias or version")
+        );
+        let revised = include_str!("../examples/jobs-repo/infra/platform.yaml")
+            .replace("task-definition/ucnb", "task-definition/ucnb:7");
+        let revised: Infra = serde_norway::from_str(&revised).unwrap();
+        assert!(problems(&revised).join("\n").contains("with no revision"));
+
         let none: Infra = serde_norway::from_str(&text.replace("stack: {image: i}\n", "")).unwrap();
         assert!(
             template(&none)
@@ -847,6 +944,10 @@ mod tests {
         let said = problems(&wrong).join("\n");
         assert!(
             said.contains("\"urgent\" is not an importance") && said.contains("protocol \"slack\""),
+            "{said}"
+        );
+        assert!(
+            said.contains("alerts: urgent: name someone to tell"),
             "{said}"
         );
         assert!(template(&wrong).is_err());

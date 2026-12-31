@@ -377,7 +377,8 @@ fn fold_schedule(infra: &Infra) -> Result<Option<Value>> {
     };
     let timeout = timeout.to_string();
     const MEMORY_MB: u32 = 1024;
-    let mut args = vec!["--job", FOLD, "--timeout", &timeout];
+    // If the history is not gathered, someone should hear.
+    let mut args = vec!["--job", FOLD, "--timeout", &timeout, "--importance", "high"];
     // As for any job: 70% for DuckDB. In Lambda, ucnb takes it from the function's size.
     let limit = format!("{}MB", MEMORY_MB * 7 / 10);
     if platform == Platform::Fargate {

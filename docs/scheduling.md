@@ -267,6 +267,7 @@ where `status` is not `ok` and raises an alarm to that level's topic.
 - A run the platform ended itself (Lambda's own timeout or memory limit,
   a Fargate task killed or never started) leaves no status line. Those
   go to the loudest topic there is, since the job is not known.
+- The hourly fold of the run history counts as `high`.
 - A run that never started at all raises nothing: `ucnb jobs status`
   shows it as `missed`.
 

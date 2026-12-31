@@ -336,7 +336,7 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
                 .unwrap();
         assert_eq!(
             event,
-            json!({"job": "fold-history", "args": ["--job", "fold-history", "--timeout", "600", "jobs", "fold"]})
+            json!({"job": "fold-history", "args": ["--job", "fold-history", "--timeout", "600", "--importance", "high", "jobs", "fold"]})
         );
     }
     // On Fargate it gets a memory limit of its own, as any job does there.
@@ -356,6 +356,8 @@ async fn the_scheduler_is_made_to_match_the_job_files() {
             "fold-history",
             "--timeout",
             "600",
+            "--importance",
+            "high",
             "--memory-limit",
             "716MB",
             "jobs",
