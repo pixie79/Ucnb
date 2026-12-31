@@ -361,9 +361,43 @@ reads every job file under `jobs/` and reports everything wrong, each
 problem with its file: a misspelt field, a notebook that is not there, a
 schedule that is not valid, a limit the platform does not allow, a job
 that needs one that does not exist, jobs that wait on each other in a
-circle. It exits 1 if there is any problem and otherwise prints the jobs
+circle, a job that reads a table another job writes without needing that
+job. It exits 1 if there is any problem and otherwise prints the jobs
 as a table, so it is the check to run in CI on every pull request. Add
 `--root <folder>` if the repository is not the current folder.
+
+### Jobs that depend on each other
+
+A job that lists others under `needs` keeps its own ordinary schedule.
+When it starts it waits, looking every few seconds, until each job it
+needs has a run that ended `ok` that day, and only then does its work.
+There is no orchestrator: the order comes from the run records, so it
+needs `[history]` in the config (see Run history).
+
+- The wait counts toward the job's own `timeout`. If the limit passes
+  first, the run ends as a timeout that says what it was still waiting
+  for.
+- A needed job that failed is not the end: its schedule may run it again,
+  and the waiting job goes on once it succeeds.
+- "That day" is the UTC date the waiting job started on. Schedule a chain
+  of jobs so that none of it crosses midnight UTC.
+- `ucnb jobs check` reads each job's SQL (a notebook's SQL cells; not its
+  Python) and fails if a job reads a table another job writes without
+  needing it, directly or through other jobs. Table names are compared as
+  written, so use the same full name in both jobs.
+
+```zsh
+ucnb jobs graph
+```
+
+prints the jobs and what each waits for as a Mermaid flowchart, which
+GitHub shows as a picture in any Markdown file.
+
+By hand, the same wait is `--needs`:
+
+```zsh
+ucnb --job risk/report --needs trading/positions,risk/exposure --timeout 900 sql --file sql/report.sql
+```
 
 ### Schedules
 

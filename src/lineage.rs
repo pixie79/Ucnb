@@ -119,8 +119,41 @@ const VERBS: [&str; 9] = [
     "INSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "UPDATE", "DELETE", "MERGE", "COPY",
 ];
 
+/// What a whole script would read and write, without running any of it: for checking
+/// a job's file before the job is ever run.
+pub fn of_script(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
+    let Ok(conn) = Connection::open_in_memory() else {
+        return (reads, writes);
+    };
+    for statement in crate::sql::split_statements(sql) {
+        let mut made = None;
+        let (read, written) = read(&conn, &statement, &mut made);
+        reads.extend(read);
+        writes.extend(written);
+        // Nothing runs, so stand an empty one in its place: the statements after
+        // this one then see the name as the temporary table it will be.
+        if let Some(name) = made {
+            let _ = conn.execute_batch(&format!(
+                "CREATE OR REPLACE TEMP TABLE {} (i INT)",
+                crate::sql::quote_ident(&name)
+            ));
+        }
+    }
+    (reads, writes)
+}
+
 /// What one statement, about to run on `conn`, reads and writes.
 fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
+    read(conn, statement, &mut None)
+}
+
+/// As `tables`; `made` is set to the temporary table the statement makes, if it does.
+fn read(
+    conn: &Connection,
+    statement: &str,
+    made: &mut Option<String>,
+) -> (Vec<String>, Vec<String>) {
     let mut found = Found::default();
     if let Some(reads) = query_tables(conn, statement) {
         found.reads = reads;
@@ -211,7 +244,7 @@ fn tables(conn: &Connection, statement: &str) -> (Vec<String>, Vec<String>) {
                 .is_some_and(|i| word(i) == "TO");
         match (temporary, copied_out) {
             // It does not exist yet, so nothing else would leave it out.
-            (true, _) => {}
+            (true, _) => *made = target.last().cloned(),
             (_, true) => found.reads.push(target),
             _ => found.writes.push(target),
         }
@@ -491,6 +524,23 @@ mod tests {
         assert_eq!(
             of("SELECT * FROM genie_answer JOIN t USING (i)").0,
             names(&["t"])
+        );
+    }
+
+    #[test]
+    fn a_script_is_read_without_being_run() {
+        let (reads, writes) = of_script(
+            "CREATE TEMP TABLE scratch AS SELECT * FROM prod.bets.placed; \
+             INSERT INTO scratch SELECT * FROM prod.bets.late; \
+             CREATE OR REPLACE TABLE prod.agg.daily AS SELECT * FROM scratch JOIN prod.ref.sports USING (sport);",
+        );
+        assert_eq!(
+            reads.into_iter().collect::<Vec<_>>(),
+            names(&["prod.bets.late", "prod.bets.placed", "prod.ref.sports"])
+        );
+        assert_eq!(
+            writes.into_iter().collect::<Vec<_>>(),
+            names(&["prod.agg.daily"])
         );
     }
 

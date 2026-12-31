@@ -366,12 +366,90 @@ pub fn load(root: &Path) -> Result<(BTreeMap<String, Job>, Vec<String>)> {
             ));
         }
     }
+    // What a job reads that another writes, it must wait for: the order then holds
+    // whenever each is scheduled. Read from the SQL itself, so nobody has to remember.
+    let lineage: BTreeMap<&str, _> = jobs
+        .iter()
+        .map(|(name, (_, job))| (name.as_str(), tables(root, job)))
+        .collect();
+    let lower = |table: &String| table.to_lowercase();
+    for (name, (shown, _)) in &jobs {
+        let (reads, writes) = &lineage[name.as_str()];
+        let own: BTreeSet<String> = writes.iter().map(lower).collect();
+        for (other, (_, written)) in &lineage {
+            // Not one it waits for already, and not one that waits for it: that one
+            // reads what this job leaves, and cannot also come first.
+            if *other == name || reaches(name, other, &needs) || reaches(other, name, &needs) {
+                continue;
+            }
+            let written: BTreeSet<String> = written.iter().map(lower).collect();
+            for table in reads.iter().filter(|t| !own.contains(&lower(t))) {
+                if written.contains(&lower(table)) {
+                    problems.push(format!(
+                        "{shown}: reads {table}, which {other} writes: add {other} to needs"
+                    ));
+                }
+            }
+        }
+    }
     Ok((
         jobs.into_iter()
             .map(|(name, (_, job))| (name, job))
             .collect(),
         problems,
     ))
+}
+
+/// The tables a job's SQL reads and writes, from its file and without running it. A
+/// notebook's Python cells are not read; a file that cannot be read is reported elsewhere.
+fn tables(root: &Path, job: &Job) -> (BTreeSet<String>, BTreeSet<String>) {
+    let text = |file: &PathBuf| std::fs::read(root.join(file)).ok();
+    let sql = match (&job.sql, &job.run) {
+        (Some(file), _) => text(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        (_, Some(file)) => text(file)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|doc| crate::ipynb::from_ipynb(doc).ok())
+            .map(|notebook| {
+                let cells = notebook.cells.iter();
+                let sql: Vec<String> = cells
+                    .filter_map(|cell| crate::job::cell_sql(cell).ok().flatten())
+                    .map(|(sql, _)| sql)
+                    .collect();
+                sql.join(";\n")
+            }),
+        _ => None,
+    };
+    crate::lineage::of_script(&sql.unwrap_or_default())
+}
+
+/// Whether `from` needs `to`, directly or through other jobs.
+fn reaches(from: &str, to: &str, needs: &BTreeMap<&str, Vec<&str>>) -> bool {
+    let (mut seen, mut next) = (BTreeSet::new(), vec![from]);
+    while let Some(at) = next.pop() {
+        for needed in needs.get(at).into_iter().flatten() {
+            if *needed == to {
+                return true;
+            }
+            if seen.insert(*needed) {
+                next.push(needed);
+            }
+        }
+    }
+    false
+}
+
+/// The jobs and what each waits for, as a Mermaid flowchart: an arrow runs from a job
+/// to the one that waits for it.
+pub fn graph(jobs: &BTreeMap<String, Job>) -> String {
+    let id = |name: &str| jobs.keys().position(|k| k == name).unwrap_or(0);
+    let mut out = String::from("graph LR\n");
+    for (name, job) in jobs {
+        out.push_str(&format!("  j{}[\"{name}\"]\n", id(name)));
+        for needed in job.needs.iter().filter(|n| jobs.contains_key(*n)) {
+            out.push_str(&format!("  j{} --> j{}\n", id(needed), id(name)));
+        }
+    }
+    out
 }
 
 /// The chain of needs that leads from `start` back to `start`, if there is one.
@@ -467,6 +545,63 @@ mod tests {
 
     const DAILY: &str = "run: notebooks/daily.ipynb\nschedule: \"15 6 * * *\"\ntimezone: Europe/London\nplatform: fargate\ntimeout: 3600\nmemory_mb: 8192\nimportance: high\n";
     const CHECK: &str = "sql: sql/check.sql\nschedule: \"*/15 * * * 1-5\"\nplatform: lambda\ntimeout: 300\nmemory_mb: 2048\nneeds: [trading/daily]\nparams: {day: today}\n";
+
+    #[test]
+    fn a_job_must_need_the_job_whose_table_it_reads() {
+        let job = |file: &str, needs: &str| {
+            format!(
+                "{file}\nschedule: \"15 6 * * *\"\nplatform: lambda\ntimeout: 300\nmemory_mb: 2048\n{needs}"
+            )
+        };
+        let cell = |source: &str| serde_json::json!({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": null, "source": source});
+        let notebook =
+            serde_json::json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+                cell("%sql\nCREATE TEMP TABLE positions AS SELECT * FROM PROD.trading.Positions"),
+                cell("print('prod.raw.trades is not SQL here')"),
+                cell("%sql\nCREATE OR REPLACE TABLE prod.risk.exposure AS SELECT * FROM positions"),
+            ]})
+            .to_string();
+        let files = |exposure: &str, report: &str| {
+            repo(&[
+                (
+                    "jobs/trading/positions.yaml",
+                    &job("sql: sql/positions.sql", "write: true\n"),
+                ),
+                (
+                    "jobs/risk/exposure.yaml",
+                    &job("run: notebooks/exposure.ipynb", exposure),
+                ),
+                ("jobs/risk/report.yaml", &job("sql: sql/report.sql", report)),
+                (
+                    "sql/positions.sql",
+                    "CREATE OR REPLACE TABLE prod.trading.positions AS SELECT * FROM prod.raw.trades",
+                ),
+                ("notebooks/exposure.ipynb", &notebook),
+                (
+                    "sql/report.sql",
+                    "SELECT * FROM prod.risk.exposure JOIN prod.trading.positions USING (book)",
+                ),
+            ])
+        };
+        // Nothing declared: each read of another job's table is named, with the fix.
+        let (_, problems) = load(files("", "").path()).unwrap();
+        assert_eq!(
+            problems,
+            [
+                "jobs/risk/exposure.yaml: reads PROD.trading.Positions, which trading/positions writes: add trading/positions to needs",
+                "jobs/risk/report.yaml: reads prod.risk.exposure, which risk/exposure writes: add risk/exposure to needs",
+                "jobs/risk/report.yaml: reads prod.trading.positions, which trading/positions writes: add trading/positions to needs",
+            ]
+        );
+        // Declared, one of them through another job: nothing to say.
+        let dir = files("needs: [trading/positions]\n", "needs: [risk/exposure]\n");
+        let (jobs, problems) = load(dir.path()).unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(
+            graph(&jobs),
+            "graph LR\n  j0[\"risk/exposure\"]\n  j2 --> j0\n  j1[\"risk/report\"]\n  j0 --> j1\n  j2[\"trading/positions\"]\n"
+        );
+    }
 
     #[test]
     fn a_good_set_of_jobs_loads_by_domain() {

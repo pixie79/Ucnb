@@ -8,7 +8,7 @@
 //!
 //! Kept in a folder, or in a bucket over the S3 API (AWS, or any store that speaks it).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -110,8 +110,9 @@ impl Place {
         }
     }
 
-    /// Everything under `top` ("runs" or "days"), as `<top>/<date>/<file>`.
-    async fn names(&self, top: &str) -> Result<Vec<String>> {
+    /// Everything under `top` ("runs" or "days"), as `<top>/<date>/<file>`: for one
+    /// date, or for all.
+    async fn names(&self, top: &str, date: Option<&str>) -> Result<Vec<String>> {
         match self {
             Place::Dir(dir) => {
                 // Not there yet is empty; anything else that stops the reading is an
@@ -125,7 +126,11 @@ impl Place {
                     Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
                 };
                 let mut found = Vec::new();
-                for date in read(dir.join(top))? {
+                let dates = match date {
+                    Some(date) => vec![date.to_owned()],
+                    None => read(dir.join(top))?,
+                };
+                for date in dates {
                     for file in read(dir.join(top).join(&date))? {
                         found.push(format!("{top}/{date}/{file}"));
                     }
@@ -133,7 +138,10 @@ impl Place {
                 Ok(found)
             }
             Place::Bucket(bucket, prefix) => Ok(bucket
-                .list(&format!("{prefix}{top}/"))
+                .list(&format!(
+                    "{prefix}{top}/{}",
+                    date.map(|d| format!("{d}/")).unwrap_or_default()
+                ))
                 .await?
                 .iter()
                 .filter_map(|key| key.strip_prefix(prefix.as_str()).map(str::to_owned))
@@ -174,6 +182,108 @@ fn platform() -> &'static str {
     }
 }
 
+/// The name a job's record files start with. Only what a key may hold: see `Bucket`.
+/// A job's name is `domain/job`.
+fn file_stem(job: &str) -> String {
+    format!("{}__", job.replace('/', "."))
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() || "._-".contains(c) {
+            true => c,
+            false => '-',
+        })
+        .collect()
+}
+
+/// Sixteen random hex digits.
+fn random_hex() -> Result<String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A new folder of the caller's own, that nobody else could have made or can look into.
+fn private_folder() -> Result<PathBuf> {
+    let folder = std::env::temp_dir().join(format!("ucnb-history-{}", random_hex()?));
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&folder)
+        .with_context(|| format!("cannot make {}", folder.display()))?;
+    Ok(folder)
+}
+
+/// How often a waiting job looks again.
+const LOOK: Duration = Duration::from_secs(5);
+
+/// What `wait` is still waiting for, for the message when a time limit ends it.
+static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The jobs a `wait` in this process has not yet seen succeed.
+pub fn waiting() -> Vec<String> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Wait until each of `needs` has a run that ended `ok` on the day of `since` (UTC).
+/// There is no giving up here: the job's own time limit is the limit. A needed job
+/// that failed may be run again by its schedule's retry, so a failure is not the end.
+///
+/// shortcut: "the same run" is the same UTC date, so a chain of jobs must not be
+/// scheduled across midnight UTC; pass a run date down from the scheduler if it must.
+pub async fn wait(place: &Place, needs: &[String], since: SystemTime) -> Result<()> {
+    let date = &utc(since)[..10];
+    let mut left: BTreeSet<&str> = needs.iter().map(String::as_str).collect();
+    let mut read = BTreeSet::new();
+    let db = duckdb::Connection::open_in_memory()?;
+    // shortcut: left behind when the time limit ends the wait; a container is thrown away.
+    let scratch = private_folder()?;
+    loop {
+        // Records first, then the day's files: a fold publishes its file before it
+        // removes the records in it, so a run is always in one or the other.
+        for name in place.names("runs", Some(date)).await? {
+            let file = name.rsplit('/').next().unwrap_or_default();
+            let wanted = left.iter().any(|job| file.starts_with(&file_stem(job)));
+            if !wanted || read.contains(&name) {
+                continue;
+            }
+            // Gone since it was listed: folded, and in a day file by now.
+            let Some(bytes) = place.get(&name).await? else {
+                continue;
+            };
+            read.insert(name);
+            if let Ok(run) = serde_json::from_slice::<Value>(&bytes)
+                && run["status"] == "ok"
+            {
+                left.remove(run["job"].as_str().unwrap_or_default());
+            }
+        }
+        for name in place.names("days", Some(date)).await? {
+            if !name.ends_with(".parquet") || read.contains(&name) {
+                continue;
+            }
+            let Some(bytes) = place.get(&name).await? else {
+                continue;
+            };
+            read.insert(name);
+            let file = scratch.join("day.parquet");
+            std::fs::write(&file, bytes)?;
+            let mut ok = db.prepare(&format!(
+                "SELECT DISTINCT job FROM read_parquet({}) WHERE status = 'ok'",
+                crate::sql::quote_lit(&file.to_string_lossy())
+            ))?;
+            for job in ok.query_map([], |r| r.get::<_, String>(0))? {
+                left.remove(job?.as_str());
+            }
+        }
+        *WAITING.lock().unwrap_or_else(|e| e.into_inner()) =
+            left.iter().map(|job| job.to_string()).collect();
+        if left.is_empty() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Ok(());
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
 /// One run, as it is recorded.
 pub fn record(
     job: &str,
@@ -188,21 +298,7 @@ pub fn record(
     let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let at = utc(started);
     let (reads, writes) = crate::lineage::seen();
-    // Only what a key may hold: see `Bucket`. A job's name is `domain/job`.
-    let file: String = format!(
-        "{}__{}-{random}",
-        job.replace('/', "."),
-        at[11..19].replace(':', "")
-    )
-    .chars()
-    .map(|c| {
-        if c.is_ascii_alphanumeric() || "._-".contains(c) {
-            c
-        } else {
-            '-'
-        }
-    })
-    .collect();
+    let file = format!("{}{}-{random}", file_stem(job), at[11..19].replace(':', ""));
     Ok((
         format!("runs/{}/{file}.json", &at[..10]),
         json!({
@@ -279,7 +375,7 @@ async fn by_date(
     ending: &str,
 ) -> Result<(BTreeMap<String, Vec<String>>, usize)> {
     let (mut dates, mut odd): (BTreeMap<String, Vec<String>>, usize) = Default::default();
-    for name in place.names(top).await? {
+    for name in place.names(top, None).await? {
         let mut parts = name.split('/').skip(1);
         if let (Some(date), Some(file), None) = (parts.next(), parts.next(), parts.next())
             && is_date(date)
@@ -322,16 +418,8 @@ pub async fn fold(place: &Place, memory_limit: Option<&str>) -> Result<Folded> {
     if waiting.is_empty() {
         return Ok(folded);
     }
-    // A folder of this fold's own, that nobody else could have made or can look into.
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let scratch = std::env::temp_dir().join(format!("ucnb-fold-{random}"));
-    let mut make = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
-    make.create(&scratch)
-        .with_context(|| format!("cannot make {}", scratch.display()))?;
+    let scratch = private_folder()?;
+    let random = random_hex()?;
     let mut outcome = Ok(());
     for (date, records) in &waiting {
         let files = days.remove(date).unwrap_or_default();
