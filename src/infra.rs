@@ -160,6 +160,12 @@ fn one_secret(arn: &str) -> bool {
         && account.len() == 12
         && account.chars().all(|c| c.is_ascii_digit())
         && !name.is_empty()
+        // AWS ends every secret's ARN with - and six characters: without them (or the
+        // wildcards for them) the ARN names nothing.
+        && (arn.ends_with("-??????")
+            || name.rsplit_once('-').is_some_and(|(before, end)| {
+                !before.is_empty() && end.len() == 6 && end.chars().all(|c| c.is_ascii_alphanumeric())
+            }))
 }
 
 /// The prefix length of an IPv4 address range, such as 10.0.0.0/8.
@@ -203,8 +209,27 @@ fn may_reach(access: &Access) -> Vec<Value> {
 
 /// A bucket nobody outside can read, encrypted, over TLS only, and kept when the stack
 /// goes: the bucket and its policy, under `name` and `<name>Policy`.
-fn private_bucket(name: &str, bucket: &str) -> [(String, Value); 2] {
+fn private_bucket(name: &str, bucket: &str, kept_out: Vec<Value>) -> [(String, Value); 2] {
     let arn = json!({"Fn::GetAtt": [name, "Arn"]});
+    let all = json!([arn, {"Fn::Sub": format!("${{{name}.Arn}}/*")}]);
+    let mut refusals = vec![json!({
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": all,
+        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+    })];
+    // Roles refused whatever their own policies say: a wide policy of the owner's
+    // given to one of them must not open this bucket.
+    if !kept_out.is_empty() {
+        refusals.push(json!({
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "s3:*",
+            "Resource": all,
+            "Condition": {"ArnLike": {"aws:PrincipalArn": kept_out}},
+        }));
+    }
     [
         (
             name.to_owned(),
@@ -229,13 +254,7 @@ fn private_bucket(name: &str, bucket: &str) -> [(String, Value); 2] {
             // Kept with the bucket: a kept bucket without it would take plain HTTP.
             json!({"Type": "AWS::S3::BucketPolicy", "DeletionPolicy": "Retain", "UpdateReplacePolicy": "Retain", "Properties": {
                 "Bucket": {"Ref": name},
-                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
-                    "Effect": "Deny",
-                    "Principal": "*",
-                    "Action": "s3:*",
-                    "Resource": [arn, {"Fn::Sub": format!("${{{name}.Arn}}/*")}],
-                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
-                }]},
+                "PolicyDocument": {"Version": "2012-10-17", "Statement": refusals},
             }}),
         ),
     ]
@@ -307,7 +326,7 @@ pub fn template(infra: &Infra) -> Result<Value> {
     let job_policies: Vec<Value> = stack.job_policies.iter().map(|arn| json!(arn)).collect();
     let mut job_may = may_reach(&stack.access);
     if let Some(bucket) = &stack.history_bucket {
-        for (name, resource) in private_bucket("HistoryBucket", bucket) {
+        for (name, resource) in private_bucket("HistoryBucket", bucket, Vec::new()) {
             add(&name, resource);
         }
         job_may.push(json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": get("HistoryBucket", "Arn")}));
@@ -1053,7 +1072,16 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
     let mut made = Vec::new();
     let mut add = |name: &str, resource: Value| made.push((name.to_owned(), resource));
     if let Some(bucket) = &hub.notebooks_bucket {
-        for (name, resource) in private_bucket("HubNotebooks", bucket) {
+        // Jobs and sessions are refused outright: not even a policy of the owner's own
+        // gets them in.
+        let mut kept_out = vec![get("HubSessionRole", "Arn")];
+        if infra.lambda.is_some() {
+            kept_out.push(get("FunctionRole", "Arn"));
+        }
+        if infra.fargate.is_some() {
+            kept_out.push(get("TaskRole", "Arn"));
+        }
+        for (name, resource) in private_bucket("HubNotebooks", bucket, kept_out) {
             add(&name, resource);
         }
         // The hub alone: a session is never given a way in to other people's notebooks.
@@ -1559,6 +1587,23 @@ mod tests {
             "[hub]\npublic_url = \"https://ucnb.example.com\"\n"
         );
         assert_eq!(made["HubNotebooksPolicy"]["DeletionPolicy"], "Retain");
+        // Jobs and sessions are refused the notebooks whatever policies they are given.
+        let refused = &made["HubNotebooksPolicy"]["Properties"]["PolicyDocument"]["Statement"][1];
+        assert_eq!(refused["Effect"], "Deny");
+        let who: Vec<&str> = refused["Condition"]["ArnLike"]["aws:PrincipalArn"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|role| role["Fn::GetAtt"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(who, ["HubSessionRole", "FunctionRole", "TaskRole"]);
+        assert_eq!(
+            made["HistoryBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         for (cpu, memory_mb, sold) in [
             (256, 1536, false),
             (256, 2048, true),
@@ -1594,6 +1639,14 @@ mod tests {
                 false,
             ),
             ("arn:aws:secretsmanager:eu-west-1:12345:secret:a", false),
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/databricks",
+                false,
+            ),
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:-AbCdEf",
+                false,
+            ),
             (
                 "arn:aws:secretsmanager:eu-west-1:123456789012:secret:",
                 false,
