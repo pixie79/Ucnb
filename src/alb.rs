@@ -125,11 +125,20 @@ impl Alb {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         // The load balancer puts the expiry in the signed header; some tokens carry
         // one among the claims too. There must be one, and none may have passed.
-        let mut expiries = [&header["exp"], &claims["exp"]]
-            .into_iter()
-            .filter_map(Value::as_u64)
-            .peekable();
-        if expiries.peek().is_none() || expiries.any(|exp| exp <= now) {
+        let mut dated = false;
+        for exp in [&header["exp"], &claims["exp"]] {
+            // A number, or a number written as text; anything else is no expiry at all.
+            let at = match exp {
+                Value::Null => continue,
+                Value::String(text) => text.parse::<u64>().ok(),
+                other => other.as_u64(),
+            };
+            if at.is_none_or(|at| at <= now) {
+                bail!("the token has expired");
+            }
+            dated = true;
+        }
+        if !dated {
             bail!("the token has expired");
         }
         match claims[&self.cfg.claim].as_str().map(str::trim) {

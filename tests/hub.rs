@@ -763,6 +763,11 @@ async fn a_load_balancers_token_is_checked() {
         json!({"email": "alice@example.com", "sub": "1"}),
     );
     assert_eq!(ask("x-amzn-oidc-data", as_sent).await, StatusCode::OK);
+    // The expiry written as text, as AWS's own example has it.
+    let mut texted = header.clone();
+    texted["exp"] = json!(later.to_string());
+    let as_text = token(&real, texted, json!({"email": "alice@example.com"}));
+    assert_eq!(ask("x-amzn-oidc-data", as_text).await, StatusCode::OK);
 
     // The same token with another name put in it.
     let parts: Vec<&str> = good.split('.').collect();
@@ -812,6 +817,10 @@ async fn a_load_balancers_token_is_checked() {
         (
             "expired by its header",
             token(&real, with(("exp", json!(later - 600))), alice.clone()),
+        ),
+        (
+            "an expiry that is not one, beside a good one",
+            token(&real, with(("exp", json!("soon"))), alice.clone()),
         ),
         (
             "no expiry",

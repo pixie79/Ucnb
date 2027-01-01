@@ -37,6 +37,26 @@ The owner wants ucnb as a service for a team, with the aim of cheaper exploratio
 
 ucnb listens on this computer only and is opened with a secret in the link. Everything in it is single-user by design: DuckDB runs inside the process, so one person's runaway query would take down everyone sharing it; Python cells are not sandboxed (ADR-0011), so sharing a process would let anyone run code as everyone; and data access must stay each person's own, under their own Unity Catalog permissions. Exploratory users are idle most of the time, so what costs money is a session left running.
 
+```mermaid
+%% name: hub-on-aws
+flowchart LR
+  P[People, from the address ranges allowed] -- "HTTPS 443" --> LB[Load balancer: signs everyone in with OIDC]
+  LB -- "8640, signed token" --> H
+  subgraph service cluster
+    H[Hub: one task]
+  end
+  subgraph session cluster
+    S1[Session: one person]
+    S2[Session: one person]
+  end
+  H -- "8642, a secret per session" --> S1
+  H -- "8642" --> S2
+  H -- "start, find, stop" --> S1
+  H -- "read and write" --> N[(Notebooks bucket)]
+  S1 -. "only what access names" .-> D[(Named secrets and buckets)]
+  IdP[Sign-in provider] <-- "HTTPS" --> LB
+```
+
 ## Decision makers
 
 - Mark Olliver (pixie79), author — primary decision maker

@@ -114,7 +114,8 @@ fn access_problems(access: &Access) -> Vec<String> {
     }
     for place in access.read.iter().chain(&access.write) {
         let bucket = place.split('/').next().unwrap_or_default();
-        if bucket.is_empty() || place.contains(['*', '?', ':']) {
+        // Nor anything CloudFormation would read as a reference to something else.
+        if bucket.is_empty() || place.contains(['*', '?', ':', '$', '{', '}']) {
             out.push(format!(
                 "access: {place:?} must be a bucket's name, or bucket/prefix, with no wildcards"
             ));
@@ -784,8 +785,19 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
         .as_ref()
         .and_then(|stack| stack.network.as_ref())
         .map_or(0, |n| n.zones);
-    let for_balancer = match hub.load_balancer_subnets.len() {
-        0 if hub.vpc.is_some() => hub.subnets.len(),
+    let distinct = |subnets: &[String]| {
+        subnets
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    if distinct(&hub.subnets) < hub.subnets.len()
+        || distinct(&hub.load_balancer_subnets) < hub.load_balancer_subnets.len()
+    {
+        say("a subnet is listed twice".into());
+    }
+    let for_balancer = match distinct(&hub.load_balancer_subnets) {
+        0 if hub.vpc.is_some() => distinct(&hub.subnets),
         0 => usize::from(zones),
         given => given,
     };
@@ -821,6 +833,40 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
         say(format!(
             "session: {} cpu with {} MB is not a Fargate size (1024 cpu takes 2048 to 8192 MB)",
             hub.session.cpu, hub.session.memory_mb
+        ));
+    }
+    // These are written into the hub's settings as they stand.
+    let word = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+    };
+    if !word(&hub.oidc.claim) {
+        say(format!(
+            "oidc: claim {:?} must be one of the person's details, such as email or sub",
+            hub.oidc.claim
+        ));
+    }
+    if !hub
+        .domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        say(format!(
+            "domain {:?} may use letters, digits, . and -",
+            hub.domain
+        ));
+    }
+    // No dots: the hub reaches the bucket at a name S3's certificate must cover.
+    if let Some(bucket) = &hub.notebooks_bucket
+        && !((3..=63).contains(&bucket.len())
+            && bucket
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+    {
+        say(format!(
+            "notebooks_bucket {bucket:?} may use lower-case letters, digits and -, 3 to 63 of them, and no dots"
         ));
     }
     for problem in access_problems(&hub.access) {
@@ -1051,7 +1097,7 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
     add(
         "HubLoadBalancer",
         json!({"Type": "AWS::ElasticLoadBalancingV2::LoadBalancer", "Properties": {
-            "Name": name,
+            // No name of its own: one it could not be replaced under.
             "Type": "application",
             "Scheme": if hub.internet_facing { "internet-facing" } else { "internal" },
             "Subnets": balancer_subnets,
@@ -1066,14 +1112,14 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
     add(
         "HubTargets",
         json!({"Type": "AWS::ElasticLoadBalancingV2::TargetGroup", "Properties": {
-            "Name": name,
+            // No name of its own: one it could not be replaced under.
             "VpcId": vpc,
             "Protocol": "HTTP",
             "Port": HUB_PORT,
             "TargetType": "ip",
             "HealthCheckPath": "/",
             // The hub answers a check that carries nobody's name with 401: it is up.
-            "Matcher": {"HttpCode": "200-499"},
+            "Matcher": {"HttpCode": "401"},
             "TargetGroupAttributes": [{"Key": "deregistration_delay.timeout_seconds", "Value": "30"}],
         }}),
     );
@@ -1168,11 +1214,26 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
             ),
         ),
     );
+    // In a network this stack makes, not before there is a way out of it: the image is
+    // pulled, and the hub asks ECS for its sessions, before it listens.
+    let mut service_waits_for: Vec<String> = [
+        "HubListener",
+        "HubFromBalancer",
+        "HubSessionFromHub",
+        "HubSessionTask",
+    ]
+    .map(String::from)
+    .to_vec();
+    if hub.vpc.is_none() {
+        service_waits_for
+            .extend(["PublicWayOut", "PublicSubnetRoutes", "PrivateWayOut"].map(String::from));
+        service_waits_for.extend((1..=zones).map(|n| format!("PrivateSubnet{n}Routes")));
+    }
     add(
         "HubService",
         json!({
             "Type": "AWS::ECS::Service",
-            "DependsOn": ["HubListener", "HubFromBalancer", "HubSessionFromHub", "HubSessionTask"],
+            "DependsOn": service_waits_for,
             "Properties": {
                 "ServiceName": name,
                 "Cluster": {"Ref": "HubServiceCluster"},
@@ -1508,6 +1569,28 @@ mod tests {
         ] {
             assert_eq!(one_secret(arn), one, "{arn}");
         }
+        // It is up when it refuses a check that names nobody, and only then.
+        assert_eq!(
+            made["HubTargets"]["Properties"]["Matcher"]["HttpCode"],
+            "401"
+        );
+        assert!(made["HubLoadBalancer"]["Properties"].get("Name").is_none());
+        let dotted = PLATFORM.replace(
+            "notebooks_bucket: ucnb-notebooks",
+            "notebooks_bucket: ucnb.notebooks",
+        );
+        let dotted: Infra = serde_norway::from_str(&dotted).unwrap();
+        assert!(problems(&dotted).join("\n").contains("and no dots"));
+        let twice = PLATFORM.replace(
+            "subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]",
+            "subnets: [subnet-0a1b2c3d, subnet-0a1b2c3d]",
+        );
+        let twice: Infra = serde_norway::from_str(&twice).unwrap();
+        let said = problems(&twice).join("\n");
+        assert!(
+            said.contains("listed twice") && said.contains("subnets in two zones"),
+            "{said}"
+        );
         // One hub for a cluster, never two.
         let service = &made["HubService"]["Properties"];
         assert_eq!(service["DesiredCount"], 1);
@@ -1561,7 +1644,8 @@ mod tests {
             .replace("subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]", "subnets: [subnet-0a1b2c3d]")
             .replace("token_endpoint: https://", "token_endpoint: http://")
             .replace("read: [trading-landing/prices]\n", "read: [trading-landing/prices, ucnb-notebooks/notebooks]\n")
-            .replace("name: ucnb-hub", "name: internal-hub");
+            .replace("name: ucnb-hub", "name: internal-hub")
+            .replace("write: [risk-results]", "write: [risk-results, '${HubNotebooks}/x']");
         let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
         let said = problems(&wrong).join("\n");
         for part in [
@@ -1572,6 +1656,7 @@ mod tests {
             "token_endpoint must start with https://",
             "is the notebooks bucket, which sessions are never given",
             "not starting internal-",
+            "with no wildcards",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
