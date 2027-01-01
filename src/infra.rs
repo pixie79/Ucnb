@@ -1743,7 +1743,8 @@ mod tests {
             .replace("session: {cpu: 1024, memory_mb: 4096}", "session: {cpu: 1024, memory_mb: 1000}")
             .replace("subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]", "subnets: [subnet-0a1b2c3d]")
             .replace("token_endpoint: https://", "token_endpoint: http://")
-            .replace("read: [trading-landing/prices]\n", "read: [trading-landing/prices, ucnb-notebooks/notebooks]\n")
+            // No line ending in what is looked for: the file has Windows' own there.
+            .replace("read: [trading-landing/prices]", "read: [trading-landing/prices, ucnb-notebooks/notebooks]")
             .replace("name: ucnb-hub", "name: internal-hub")
             .replace("write: [risk-results]", "write: [risk-results, '${HubNotebooks}/x']");
         let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
