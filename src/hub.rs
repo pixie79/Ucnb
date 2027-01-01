@@ -665,7 +665,10 @@ fn for_session(headers: &mut axum::http::HeaderMap, bearer: HeaderValue) {
     headers.insert(header::AUTHORIZATION, bearer);
     // What a load balancer adds when it signs someone in is for the hub alone: the
     // person's access token at the sign-in provider is not for their Python to read.
+    // Nor the browser's cookies: ucnb uses none, and the load balancer's own sign-in
+    // cookie is among them.
     for name in [
+        "cookie",
         "x-amzn-oidc-accesstoken",
         "x-amzn-oidc-data",
         "x-amzn-oidc-identity",
@@ -687,6 +690,7 @@ mod session_headers {
             ("x-amzn-oidc-accesstoken", "a token"),
             ("x-amzn-oidc-data", "a.signed.token"),
             ("x-amzn-oidc-identity", "1"),
+            ("cookie", "AWSELBAuthSessionCookie-0=theirs"),
             ("content-type", "application/json"),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
