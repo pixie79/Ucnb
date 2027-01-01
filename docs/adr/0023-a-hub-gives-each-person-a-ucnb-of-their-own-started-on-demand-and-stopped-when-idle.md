@@ -11,7 +11,7 @@ architectural-significance: HIGH
 domain: ucnb
 decision-makers: ["Mark Olliver (pixie79), author"]
 superseded-by:
-version: "0.4"
+version: "0.5"
 last-modified: 2026-12-28
 confluence-url:
 ---
@@ -23,7 +23,7 @@ confluence-url:
 | **State** | Draft |
 | **Architectural Significance** | HIGH |
 | **Domain** | ucnb |
-| **Document version** | 0.4 |
+| **Document version** | 0.5 |
 
 ## Reference
 
@@ -87,3 +87,4 @@ Chosen by the owner (28 December 2026): one ucnb per person behind a hub, starte
 | 0.2 | 2026-12-28 | Phase 25 is built (v0.11). Sessions can be ECS tasks: Fargate, or a named capacity provider. The hub keeps no database: its tasks carry `startedBy` and a tag naming their person, and each task's secret is in its own run settings, so a restarted hub reads everything back from ECS; the cost is that whoever may describe tasks in the cluster can read those secrets. Stopping a hub leaves its tasks running for the next one. A request that would wait too long for a start is shown a page that retries. Behind an AWS load balancer the person is taken from its signed token, checked with aws-lc-rs (already in the build) against the load balancer's published key, its ARN and the expiry; a trusted header remains for other proxies. |
 | 0.3 | 2026-12-28 | Phase 26 is built (v0.12). A browser sign-in to Databricks returns to the hub's `public_url` and is passed to the person's session, which finishes only the sign-in whose `state` it issued; that one path is exempt from the hub's refusal of calls caused by another site. It needs a custom OAuth app that allows the hub's address, because Databricks' own client allows only the person's own computer. |
 | 0.4 | 2026-12-28 | Phase 27 is built (v0.13). Notebooks are kept by the hub, not by sessions: with a bucket set, the hub answers the page's three notebook calls (list, open, save) itself from a folder per person. Chosen over giving sessions the bucket because Python cells are not sandboxed: a session's role would be every user's role, and anyone could read anyone's notebooks. The S3 API is called directly, with an `endpoint` setting for other stores that speak it; object keys use only letters, digits, `.` and `-`, so that every signer and store writes them the same way. |
+| 0.5 | 2027-01-01 | Phase 28 is built (v0.21), checked with cfn-lint and never deployed. `ucnb jobs infra` also makes a hub from a `hub` section in the platform file: an internal load balancer whose HTTPS listener signs everyone in with OIDC before anything reaches the hub, the hub as a service of one task, and the session's task definition. By the owner's choices: OIDC (the client secret is read from Secrets Manager when the stack is made, never written down), internal unless said otherwise with the address ranges let in always named, and settings in the platform file. What only the stack knows (the load balancer, subnets, security group) reaches the hub through `UCNB_CONFIG_EXTRA`, a new way to lay settings over the config file, so nothing is copied back by hand. |

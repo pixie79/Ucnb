@@ -1007,11 +1007,36 @@ impl Config {
             Some(p) => {
                 let text = std::fs::read_to_string(&p)
                     .with_context(|| format!("cannot read config {}", p.display()))?;
-                Self::parse(&text).with_context(|| format!("in {}", p.display()))
+                // Settings only the place it runs knows (a hub's load balancer, its
+                // subnets), laid over the file by whatever starts ucnb there.
+                match std::env::var("UCNB_CONFIG_EXTRA") {
+                    Ok(extra) if !extra.trim().is_empty() => Self::parse(&overlaid(&text, &extra)?)
+                        .with_context(|| format!("in {} with UCNB_CONFIG_EXTRA", p.display())),
+                    _ => Self::parse(&text).with_context(|| format!("in {}", p.display())),
+                }
             }
             None => Ok(Self::default()),
         }
     }
+}
+
+/// A config file's text with more settings laid over it: a table is merged into the
+/// table of the same name, and anything else replaces what was there.
+fn overlaid(text: &str, extra: &str) -> Result<String> {
+    fn lay(under: &mut toml::Table, over: toml::Table) {
+        for (key, value) in over {
+            match (under.get_mut(&key), value) {
+                (Some(toml::Value::Table(under)), toml::Value::Table(over)) => lay(under, over),
+                (_, value) => {
+                    under.insert(key, value);
+                }
+            }
+        }
+    }
+    let mut under: toml::Table = toml::from_str(text).context("config file is not valid")?;
+    let over: toml::Table = toml::from_str(extra).context("UCNB_CONFIG_EXTRA is not valid TOML")?;
+    lay(&mut under, over);
+    Ok(toml::to_string(&under)?)
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -1024,6 +1049,23 @@ pub fn default_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_the_place_it_runs_are_laid_over_the_file() {
+        let file = "[hub]\nspare = 2\nidle_seconds = 600\n[hub.ecs]\nregion = \"eu-west-1\"\ncluster = \"old\"\ntask_definition = \"t\"\ncontainer = \"c\"\nsubnets = [\"subnet-old\"]\n";
+        let extra = "[hub]\nidle_seconds = 900\n[hub.ecs]\ncluster = \"new\"\nsubnets = [\"subnet-a\", \"subnet-b\"]\n[hub.alb]\narn = \"arn:x\"\nregion = \"eu-west-1\"\n";
+        let cfg = Config::parse(&overlaid(file, extra).unwrap()).unwrap();
+        // Kept, replaced, replaced whole (a list), and added.
+        assert_eq!((cfg.hub.spare, cfg.hub.idle_seconds), (2, 900));
+        let ecs = cfg.hub.ecs.unwrap();
+        assert_eq!(
+            (ecs.cluster.as_str(), ecs.task_definition.as_str()),
+            ("new", "t")
+        );
+        assert_eq!(ecs.subnets, ["subnet-a", "subnet-b"]);
+        assert_eq!(cfg.hub.alb.unwrap().arn, "arn:x");
+        assert!(overlaid(file, "not toml").is_err());
+    }
 
     #[test]
     fn defaults_are_safe() {

@@ -66,4 +66,10 @@ Settings with pages of their own:
 | `[python]` | [Python cells](python.md) |
 | `[network]` | [Security](security.md) |
 | `[history]`, `[jobs]` | [Run history](run-history.md) |
+
+`UCNB_CONFIG_EXTRA` holds more settings as TOML text, laid over the file:
+a table is merged into the table of the same name, and anything else
+replaces what the file says. It is how [the hub's template](hub.md#what-you-still-set)
+tells a hub where it runs.
+
 | `[hub]` | [Hub](hub.md) |

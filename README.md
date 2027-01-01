@@ -74,12 +74,12 @@ has the detail.
 
 ## Status
 
-v0.20. Everything is covered by automated tests, run against stand-ins
+v0.21. Everything is covered by automated tests, run against stand-ins
 for Databricks and AWS. **It has not yet been run against a real Unity
 Catalog, real cloud storage or real AWS services**: start with the live
 checklist in [PLAN.md](PLAN.md) section 5.2. The generated infrastructure
-template has been checked with cfn-lint and never deployed. Not built
-yet: the hub's part of that template.
+template, the hub's part included, has been checked with cfn-lint and
+never deployed.
 
 ## Licence
 

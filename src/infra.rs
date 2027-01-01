@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::schedule::Infra;
+use crate::schedule::{Access, HubStack, Infra};
 
 /// The levels a job's `importance` can be, loudest first.
 pub const LEVELS: [&str; 4] = ["critical", "high", "normal", "low"];
@@ -20,9 +20,9 @@ const PROTOCOLS: [&str; 5] = ["email", "email-json", "https", "sms", "sqs"];
 /// Everything wrong with the `stack` section. Each starts with the file.
 pub fn problems(infra: &Infra) -> Vec<String> {
     let Some(stack) = &infra.stack else {
-        return Vec::new();
+        return hub_problems(infra);
     };
-    let mut out = Vec::new();
+    let mut out = hub_problems(infra);
     let mut say = |problem: String| out.push(format!("infra/platform.yaml: stack: {problem}"));
     if stack.image.trim().is_empty() {
         say("image must be the job image's address in ECR".into());
@@ -77,24 +77,8 @@ pub fn problems(infra: &Infra) -> Vec<String> {
             say("network: zones must be 1, 2 or 3".into());
         }
     }
-    // Each thing a job may reach is named: nothing is given by a bare wildcard.
-    for secret in &stack.access.secrets {
-        // The six characters AWS adds may be wildcards; nothing else may.
-        let named = secret.strip_suffix("-??????").unwrap_or(secret);
-        let name = named.split_once(":secret:").map_or("", |(_, name)| name);
-        if !secret.starts_with("arn:") || name.is_empty() || named.contains(['*', '?']) {
-            say(format!(
-                "access: secrets: {secret:?} must be one secret's ARN (its end may be -??????)"
-            ));
-        }
-    }
-    for place in stack.access.read.iter().chain(&stack.access.write) {
-        let bucket = place.split('/').next().unwrap_or_default();
-        if bucket.is_empty() || place.contains(['*', '?', ':']) {
-            say(format!(
-                "access: {place:?} must be a bucket's name, or bucket/prefix, with no wildcards"
-            ));
-        }
+    for problem in access_problems(&stack.access) {
+        say(problem);
     }
     for (level, subscribers) in &stack.alerts {
         if subscribers.is_empty() {
@@ -119,6 +103,107 @@ pub fn problems(infra: &Infra) -> Vec<String> {
         }
     }
     out
+}
+
+/// What is wrong with what a role is given. Each thing it may reach is named: nothing
+/// is given by a bare wildcard.
+fn access_problems(access: &Access) -> Vec<String> {
+    let mut out = Vec::new();
+    for secret in &access.secrets {
+        if !one_secret(secret) {
+            out.push(format!(
+                "access: secrets: {secret:?} must be one secret's ARN (its end may be -??????)"
+            ));
+        }
+    }
+    for place in access.read.iter().chain(&access.write) {
+        let bucket = place.split('/').next().unwrap_or_default();
+        if bucket.is_empty() || place.contains(['*', '?', ':']) {
+            out.push(format!(
+                "access: {place:?} must be a bucket's name, or bucket/prefix, with no wildcards"
+            ));
+        }
+    }
+    out
+}
+
+/// One Secrets Manager secret's ARN. The six characters AWS adds may be wildcards;
+/// nothing else may.
+fn one_secret(arn: &str) -> bool {
+    let named = arn.strip_suffix("-??????").unwrap_or(arn);
+    let name = named.split_once(":secret:").map_or("", |(_, name)| name);
+    arn.starts_with("arn:") && !name.is_empty() && !named.contains(['*', '?'])
+}
+
+/// The policy statements for what `access` names.
+fn may_reach(access: &Access) -> Vec<Value> {
+    let mut may = Vec::new();
+    if !access.secrets.is_empty() {
+        may.push(json!({
+            "Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": access.secrets,
+        }));
+    }
+    let s3 = |rest: &str| json!({"Fn::Sub": format!("arn:${{AWS::Partition}}:s3:::{rest}")});
+    for (places, actions) in [
+        (&access.read, vec!["s3:GetObject"]),
+        (
+            &access.write,
+            vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+        ),
+    ] {
+        for place in places {
+            let (bucket, prefix) = place.split_once('/').unwrap_or((place, ""));
+            let mut list =
+                json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": s3(bucket)});
+            if !prefix.is_empty() {
+                list["Condition"] = json!({"StringLike": {"s3:prefix": [format!("{prefix}*")]}});
+            }
+            may.push(list);
+            may.push(json!({
+                "Effect": "Allow", "Action": actions, "Resource": s3(&format!("{bucket}/{prefix}*")),
+            }));
+        }
+    }
+    may
+}
+
+/// A bucket nobody outside can read, encrypted, over TLS only, and kept when the stack
+/// goes: the bucket and its policy, under `name` and `<name>Policy`.
+fn private_bucket(name: &str, bucket: &str) -> [(String, Value); 2] {
+    let arn = json!({"Fn::GetAtt": [name, "Arn"]});
+    [
+        (
+            name.to_owned(),
+            json!({
+                "Type": "AWS::S3::Bucket",
+                "DeletionPolicy": "Retain",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": {
+                    "BucketName": bucket,
+                    "PublicAccessBlockConfiguration": {
+                        "BlockPublicAcls": true, "BlockPublicPolicy": true,
+                        "IgnorePublicAcls": true, "RestrictPublicBuckets": true,
+                    },
+                    "BucketEncryption": {"ServerSideEncryptionConfiguration": [
+                        {"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}},
+                    ]},
+                },
+            }),
+        ),
+        (
+            format!("{name}Policy"),
+            json!({"Type": "AWS::S3::BucketPolicy", "Properties": {
+                "Bucket": {"Ref": name},
+                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "s3:*",
+                    "Resource": [arn, {"Fn::Sub": format!("${{{name}.Arn}}/*")}],
+                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                }]},
+            }}),
+        ),
+    ]
 }
 
 /// The name in an ARN: what follows `marker` (`:function:`, `cluster/`, …). `problems`
@@ -185,67 +270,11 @@ pub fn template(infra: &Infra) -> Result<Value> {
     // What a job itself may do: the policies named, what `access` names, and the run
     // history if it is here.
     let job_policies: Vec<Value> = stack.job_policies.iter().map(|arn| json!(arn)).collect();
-    let mut job_may = Vec::new();
-    if !stack.access.secrets.is_empty() {
-        job_may.push(json!({
-            "Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": stack.access.secrets,
-        }));
-    }
-    let s3 = |rest: &str| json!({"Fn::Sub": format!("arn:${{AWS::Partition}}:s3:::{rest}")});
-    for (places, actions) in [
-        (&stack.access.read, vec!["s3:GetObject"]),
-        (
-            &stack.access.write,
-            vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-        ),
-    ] {
-        for place in places {
-            let (bucket, prefix) = place.split_once('/').unwrap_or((place, ""));
-            let mut list =
-                json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": s3(bucket)});
-            if !prefix.is_empty() {
-                list["Condition"] = json!({"StringLike": {"s3:prefix": [format!("{prefix}*")]}});
-            }
-            job_may.push(list);
-            job_may.push(json!({
-                "Effect": "Allow", "Action": actions, "Resource": s3(&format!("{bucket}/{prefix}*")),
-            }));
-        }
-    }
+    let mut job_may = may_reach(&stack.access);
     if let Some(bucket) = &stack.history_bucket {
-        add(
-            "HistoryBucket",
-            json!({
-                "Type": "AWS::S3::Bucket",
-                // The history outlives the stack.
-                "DeletionPolicy": "Retain",
-                "UpdateReplacePolicy": "Retain",
-                "Properties": {
-                    "BucketName": bucket,
-                    "PublicAccessBlockConfiguration": {
-                        "BlockPublicAcls": true, "BlockPublicPolicy": true,
-                        "IgnorePublicAcls": true, "RestrictPublicBuckets": true,
-                    },
-                    "BucketEncryption": {"ServerSideEncryptionConfiguration": [
-                        {"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}},
-                    ]},
-                },
-            }),
-        );
-        // Only over TLS.
-        add(
-            "HistoryBucketPolicy",
-            json!({"Type": "AWS::S3::BucketPolicy", "Properties": {
-                "Bucket": {"Ref": "HistoryBucket"},
-                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
-                    "Effect": "Deny",
-                    "Principal": "*",
-                    "Action": "s3:*",
-                    "Resource": [get("HistoryBucket", "Arn"), {"Fn::Sub": "${HistoryBucket.Arn}/*"}],
-                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
-                }]},
-            }}),
-        );
+        for (name, resource) in private_bucket("HistoryBucket", bucket) {
+            add(&name, resource);
+        }
         job_may.push(json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": get("HistoryBucket", "Arn")}));
         job_may.push(json!({
             "Effect": "Allow",
@@ -629,6 +658,18 @@ pub fn template(infra: &Infra) -> Result<Value> {
         );
     }
 
+    if let Some(section) = &infra.hub {
+        let (resources, more) = hub(
+            infra,
+            section,
+            section.image.as_ref().unwrap_or(&stack.image),
+        );
+        for (name, resource) in resources {
+            add(&name, resource);
+        }
+        outputs.extend(more);
+    }
+
     let mut template = json!({
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": format!("ucnb jobs: where they run and who is told when one fails ({group}). Written by ucnb jobs infra: change infra/platform.yaml, not this."),
@@ -638,6 +679,483 @@ pub fn template(infra: &Infra) -> Result<Value> {
         template["Outputs"] = outputs.into();
     }
     Ok(template)
+}
+
+/// Resources or outputs, each under its name.
+type Named = Vec<(String, Value)>;
+
+/// The ports the hub and a session listen on.
+const HUB_PORT: u16 = 8640;
+const SESSION_PORT: u16 = 8642;
+
+/// Everything wrong with the `hub` section. Each starts with the file.
+fn hub_problems(infra: &Infra) -> Vec<String> {
+    let Some(hub) = &infra.hub else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut say = |problem: String| out.push(format!("infra/platform.yaml: hub: {problem}"));
+    let made = infra
+        .stack
+        .as_ref()
+        .is_some_and(|stack| stack.network.is_some());
+    if infra.stack.is_none() {
+        say("needs a stack section beside it: the hub is made by the same template".into());
+    }
+    let plain = |name: &str| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if !plain(&hub.name) || hub.name.len() > 24 {
+        say(format!(
+            "name {:?} may use letters, digits and -, 24 at most",
+            hub.name
+        ));
+    }
+    if !hub.config.starts_with('/') {
+        say("config must be the config file's full path inside the image".into());
+    }
+    if hub.domain.is_empty() || hub.domain.contains(['/', ':', ' ']) {
+        say(format!(
+            "domain {:?} must be a name, such as ucnb.example.com",
+            hub.domain
+        ));
+    }
+    if !hub.certificate.contains(":acm:") {
+        say(format!(
+            "certificate {:?} must be an ACM certificate's ARN",
+            hub.certificate
+        ));
+    }
+    // Who may reach the sign-in page is said, never assumed.
+    if hub.allow.is_empty() {
+        say("allow must list the address ranges let in, such as 10.0.0.0/8".into());
+    }
+    for range in &hub.allow {
+        let bits = range
+            .split_once('/')
+            .and_then(|(_, bits)| bits.parse::<u8>().ok());
+        if bits.is_none() {
+            say(format!(
+                "allow: {range:?} must be an address range, such as 10.0.0.0/8"
+            ));
+        }
+        if bits == Some(0) && !hub.internet_facing {
+            say(format!(
+                "allow: {range:?} is everyone: say internet_facing: true if that is meant"
+            ));
+        }
+    }
+    match (&hub.vpc, made) {
+        (None, false) => say("needs vpc and subnets, or a network under stack".into()),
+        (Some(_), _) if hub.subnets.is_empty() => {
+            say("subnets must list the private subnets it runs in".into())
+        }
+        (None, true) if !hub.subnets.is_empty() || !hub.load_balancer_subnets.is_empty() => {
+            say("subnets are the stack's own when there is no vpc: leave them out".into())
+        }
+        _ => {}
+    }
+    // A load balancer needs two zones; one the internet reaches needs public subnets.
+    let zones = infra
+        .stack
+        .as_ref()
+        .and_then(|stack| stack.network.as_ref())
+        .map_or(0, |n| n.zones);
+    let for_balancer = match hub.load_balancer_subnets.len() {
+        0 if hub.vpc.is_some() => hub.subnets.len(),
+        0 => usize::from(zones),
+        given => given,
+    };
+    if for_balancer < 2 {
+        say("the load balancer needs subnets in two zones".into());
+    }
+    if hub.internet_facing && hub.load_balancer_subnets.is_empty() {
+        say(
+            "internet_facing needs load_balancer_subnets: public subnets of your own, in two zones"
+                .into(),
+        );
+    }
+    for (what, address) in [
+        ("issuer", &hub.oidc.issuer),
+        ("authorization_endpoint", &hub.oidc.authorization_endpoint),
+        ("token_endpoint", &hub.oidc.token_endpoint),
+        ("user_info_endpoint", &hub.oidc.user_info_endpoint),
+    ] {
+        if !address.starts_with("https://") {
+            say(format!("oidc: {what} must start with https://"));
+        }
+    }
+    if hub.oidc.client_id.is_empty() {
+        say("oidc: client_id is empty".into());
+    }
+    if !one_secret(&hub.oidc.client_secret) || hub.oidc.client_secret.ends_with('?') {
+        say("oidc: client_secret must be the whole ARN of the secret that holds it, never the secret itself".into());
+    }
+    if !hub.oidc.scope.split(' ').any(|scope| scope == "openid") {
+        say("oidc: scope must include openid".into());
+    }
+    if fargate_size(hub.session.cpu, hub.session.memory_mb).is_none() {
+        say(format!(
+            "session: {} cpu with {} MB is not a Fargate size (1024 cpu takes 2048 to 8192 MB)",
+            hub.session.cpu, hub.session.memory_mb
+        ));
+    }
+    for problem in access_problems(&hub.access) {
+        say(problem);
+    }
+    out
+}
+
+/// Whether Fargate runs a task of this size.
+fn fargate_size(cpu: u32, memory_mb: u32) -> Option<()> {
+    let (low, high, step) = match cpu {
+        256 => (512, 2048, 512),
+        512 => (1024, 4096, 1024),
+        1024 => (2048, 8192, 1024),
+        2048 => (4096, 16384, 1024),
+        4096 => (8192, 30720, 1024),
+        8192 => (16384, 61440, 4096),
+        16384 => (32768, 122_880, 8192),
+        _ => return None,
+    };
+    ((low..=high).contains(&memory_mb) && memory_mb.is_multiple_of(step)).then_some(())
+}
+
+/// The hub: a load balancer that signs people in, the hub's own service, and the task
+/// each person's session runs as. Resources, then outputs.
+fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
+    let name = &hub.name;
+    let get = |name: &str, what: &str| json!({"Fn::GetAtt": [name, what]});
+    let zones = infra
+        .stack
+        .as_ref()
+        .and_then(|stack| stack.network.as_ref())
+        .map_or(0, |n| n.zones);
+    let (vpc, subnets): (Value, Vec<Value>) = match &hub.vpc {
+        Some(vpc) => (json!(vpc), hub.subnets.iter().map(|s| json!(s)).collect()),
+        // The network the stack makes.
+        None => (
+            json!({"Ref": "Network"}),
+            (1..=zones)
+                .map(|n| json!({"Ref": format!("PrivateSubnet{n}")}))
+                .collect(),
+        ),
+    };
+    let balancer_subnets: Vec<Value> = match hub.load_balancer_subnets.is_empty() {
+        true => subnets.clone(),
+        false => hub.load_balancer_subnets.iter().map(|s| json!(s)).collect(),
+    };
+    let https_out = json!({
+        "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0", "Description": "HTTPS out",
+    });
+    let group = |what: &str, ingress: Vec<Value>, egress: Vec<Value>| {
+        let mut properties = json!({
+            "GroupDescription": format!("{name}: {what}"),
+            "VpcId": vpc,
+            "SecurityGroupEgress": egress,
+            "Tags": [{"Key": "Name", "Value": format!("{name}-{what}")}],
+        });
+        if !ingress.is_empty() {
+            properties["SecurityGroupIngress"] = ingress.into();
+        }
+        json!({"Type": "AWS::EC2::SecurityGroup", "Properties": properties})
+    };
+    let from = |to: &str, source: &str, port: u16, why: &str| {
+        json!({"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {
+            "GroupId": get(to, "GroupId"),
+            "SourceSecurityGroupId": get(source, "GroupId"),
+            "IpProtocol": "tcp", "FromPort": port, "ToPort": port, "Description": why,
+        }})
+    };
+    let to = |target: &str, port: u16, why: &str| {
+        json!({
+            "IpProtocol": "tcp", "FromPort": port, "ToPort": port,
+            "DestinationSecurityGroupId": get(target, "GroupId"), "Description": why,
+        })
+    };
+    let logs = |group: String| {
+        json!({"Type": "AWS::Logs::LogGroup", "Properties": {
+            "LogGroupName": group, "RetentionInDays": hub.log_retention_days,
+        }})
+    };
+    let container = |logs: &str, port: u16, more: Value| {
+        let mut one = json!({
+            "Name": "ucnb",
+            "Image": image,
+            "Essential": true,
+            "PortMappings": [{"ContainerPort": port, "Protocol": "tcp"}],
+            "LogConfiguration": {"LogDriver": "awslogs", "Options": {
+                "awslogs-group": {"Ref": logs},
+                "awslogs-region": {"Ref": "AWS::Region"},
+                "awslogs-stream-prefix": "ucnb",
+            }},
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            one[key] = value.clone();
+        }
+        one
+    };
+    let task = |family: String, cpu: u32, memory_mb: u32, role: &str, container: Value| {
+        json!({"Type": "AWS::ECS::TaskDefinition", "Properties": {
+            "Family": family,
+            "RequiresCompatibilities": ["FARGATE"],
+            "NetworkMode": "awsvpc",
+            "Cpu": cpu.to_string(),
+            "Memory": memory_mb.to_string(),
+            "RuntimePlatform": {"CpuArchitecture": "ARM64", "OperatingSystemFamily": "LINUX"},
+            "ExecutionRoleArn": get("HubExecutionRole", "Arn"),
+            "TaskRoleArn": get(role, "Arn"),
+            "ContainerDefinitions": [container],
+        }})
+    };
+    let session_family = format!("{name}-session");
+
+    // What only this stack knows, laid over the config file in the image.
+    let mut extra = format!(
+        "[hub]\nlisten = \"0.0.0.0:{HUB_PORT}\"\npublic_url = \"https://{}\"\n\n\
+         [hub.alb]\narn = \"${{HubLoadBalancer}}\"\nregion = \"${{AWS::Region}}\"\nclaim = \"{}\"\n\n\
+         [hub.ecs]\nregion = \"${{AWS::Region}}\"\ncluster = \"{name}\"\ntask_definition = \"{session_family}\"\n\
+         container = \"ucnb\"\nport = {SESSION_PORT}\nsubnets = [\"${{Subnets}}\"]\n\
+         security_groups = [\"${{HubSessionSecurityGroup.GroupId}}\"]\n",
+        hub.domain, hub.oidc.claim
+    );
+    // What the hub itself may do: start, find and stop its own sessions, and no more.
+    let tasks = json!({"Fn::Sub": format!(
+        "arn:${{AWS::Partition}}:ecs:${{AWS::Region}}:${{AWS::AccountId}}:task/{name}/*"
+    )});
+    let here = json!({"ArnEquals": {"ecs:cluster": get("HubCluster", "Arn")}});
+    let mut hub_may = vec![
+        json!({
+            "Effect": "Allow", "Action": "ecs:RunTask",
+            "Resource": {"Fn::Sub": format!(
+                "arn:${{AWS::Partition}}:ecs:${{AWS::Region}}:${{AWS::AccountId}}:task-definition/{session_family}:*"
+            )},
+            "Condition": here,
+        }),
+        json!({"Effect": "Allow", "Action": ["ecs:DescribeTasks", "ecs:StopTask", "ecs:TagResource"], "Resource": tasks}),
+        json!({"Effect": "Allow", "Action": "ecs:ListTasks", "Resource": "*", "Condition": here}),
+        json!({
+            "Effect": "Allow", "Action": "iam:PassRole",
+            "Resource": [get("HubExecutionRole", "Arn"), get("HubSessionRole", "Arn")],
+            "Condition": {"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}},
+        }),
+    ];
+
+    let mut made = Vec::new();
+    let mut add = |name: &str, resource: Value| made.push((name.to_owned(), resource));
+    if let Some(bucket) = &hub.notebooks_bucket {
+        for (name, resource) in private_bucket("HubNotebooks", bucket) {
+            add(&name, resource);
+        }
+        // The hub alone: a session is never given a way in to other people's notebooks.
+        hub_may.push(json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": get("HubNotebooks", "Arn")}));
+        hub_may.push(json!({
+            "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": {"Fn::Sub": "${HubNotebooks.Arn}/notebooks/*"},
+        }));
+        extra.push_str(&format!(
+            "\n[hub.notebooks]\nbucket = \"{bucket}\"\nregion = \"${{AWS::Region}}\"\nprefix = \"notebooks\"\n"
+        ));
+    }
+
+    add(
+        "HubCluster",
+        json!({"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": name}}),
+    );
+    add("HubLogs", logs(format!("/ecs/{name}")));
+    add("HubSessionLogs", logs(format!("/ecs/{session_family}")));
+
+    // Three groups, each let in only from the one before it: people, the load balancer,
+    // the hub, a session.
+    add(
+        "HubSessionSecurityGroup",
+        group("session", Vec::new(), vec![https_out.clone()]),
+    );
+    add(
+        "HubSecurityGroup",
+        group(
+            "hub",
+            Vec::new(),
+            vec![
+                https_out.clone(),
+                to("HubSessionSecurityGroup", SESSION_PORT, "To sessions"),
+            ],
+        ),
+    );
+    add("HubBalancerSecurityGroup", group(
+        "balancer",
+        hub.allow.iter().map(|range| json!({
+            "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": range, "Description": "People",
+        })).collect(),
+        // Out to the sign-in provider, and on to the hub.
+        vec![https_out, to("HubSecurityGroup", HUB_PORT, "To the hub")],
+    ));
+    add(
+        "HubFromBalancer",
+        from(
+            "HubSecurityGroup",
+            "HubBalancerSecurityGroup",
+            HUB_PORT,
+            "From the load balancer",
+        ),
+    );
+    add(
+        "HubSessionFromHub",
+        from(
+            "HubSessionSecurityGroup",
+            "HubSecurityGroup",
+            SESSION_PORT,
+            "From the hub",
+        ),
+    );
+
+    add(
+        "HubLoadBalancer",
+        json!({"Type": "AWS::ElasticLoadBalancingV2::LoadBalancer", "Properties": {
+            "Name": name,
+            "Type": "application",
+            "Scheme": if hub.internet_facing { "internet-facing" } else { "internal" },
+            "Subnets": balancer_subnets,
+            "SecurityGroups": [get("HubBalancerSecurityGroup", "GroupId")],
+            "LoadBalancerAttributes": [
+                {"Key": "routing.http.drop_invalid_header_fields.enabled", "Value": "true"},
+                // A long query keeps its connection.
+                {"Key": "idle_timeout.timeout_seconds", "Value": "300"},
+            ],
+        }}),
+    );
+    add(
+        "HubTargets",
+        json!({"Type": "AWS::ElasticLoadBalancingV2::TargetGroup", "Properties": {
+            "Name": name,
+            "VpcId": vpc,
+            "Protocol": "HTTP",
+            "Port": HUB_PORT,
+            "TargetType": "ip",
+            "HealthCheckPath": "/",
+            // The hub answers a check that carries nobody's name with 401: it is up.
+            "Matcher": {"HttpCode": "200-499"},
+            "TargetGroupAttributes": [{"Key": "deregistration_delay.timeout_seconds", "Value": "30"}],
+        }}),
+    );
+    add(
+        "HubListener",
+        json!({"Type": "AWS::ElasticLoadBalancingV2::Listener", "Properties": {
+            "LoadBalancerArn": {"Ref": "HubLoadBalancer"},
+            "Port": 443,
+            "Protocol": "HTTPS",
+            "SslPolicy": "ELBSecurityPolicy-TLS13-1-2-2021-06",
+            "Certificates": [{"CertificateArn": hub.certificate}],
+            // Nobody reaches the hub without signing in first.
+            "DefaultActions": [
+                {"Type": "authenticate-oidc", "Order": 1, "AuthenticateOidcConfig": {
+                    "Issuer": hub.oidc.issuer,
+                    "AuthorizationEndpoint": hub.oidc.authorization_endpoint,
+                    "TokenEndpoint": hub.oidc.token_endpoint,
+                    "UserInfoEndpoint": hub.oidc.user_info_endpoint,
+                    "ClientId": hub.oidc.client_id,
+                    // Read from Secrets Manager when the stack is made: never in this file.
+                    "ClientSecret": format!("{{{{resolve:secretsmanager:{}:SecretString:client_secret}}}}", hub.oidc.client_secret),
+                    "Scope": hub.oidc.scope,
+                    "OnUnauthenticatedRequest": "authenticate",
+                }},
+                {"Type": "forward", "Order": 2, "TargetGroupArn": {"Ref": "HubTargets"}},
+            ],
+        }}),
+    );
+
+    add(
+        "HubExecutionRole",
+        role(
+            None,
+            "ecs-tasks.amazonaws.com",
+            vec![aws_policy("service-role/AmazonECSTaskExecutionRolePolicy")],
+            Vec::new(),
+        ),
+    );
+    add(
+        "HubRole",
+        role(None, "ecs-tasks.amazonaws.com", Vec::new(), hub_may),
+    );
+    add(
+        "HubSessionRole",
+        role(
+            None,
+            "ecs-tasks.amazonaws.com",
+            Vec::new(),
+            may_reach(&hub.access),
+        ),
+    );
+    add(
+        "HubSessionTask",
+        task(
+            session_family.clone(),
+            hub.session.cpu,
+            hub.session.memory_mb,
+            "HubSessionRole",
+            container(
+                "HubSessionLogs",
+                SESSION_PORT,
+                json!({
+                    "Environment": [{"Name": "UCNB_CONFIG", "Value": hub.config}],
+                }),
+            ),
+        ),
+    );
+    add(
+        "HubTask",
+        task(
+            name.clone(),
+            512,
+            1024,
+            "HubRole",
+            container(
+                "HubLogs",
+                HUB_PORT,
+                json!({
+                    "Command": ["hub"],
+                    "Environment": [
+                        {"Name": "UCNB_CONFIG", "Value": hub.config},
+                        {"Name": "UCNB_CONFIG_EXTRA", "Value": {"Fn::Sub": [extra, {
+                            "Subnets": {"Fn::Join": ["\", \"", subnets]},
+                        }]}},
+                    ],
+                }),
+            ),
+        ),
+    );
+    add(
+        "HubService",
+        json!({
+            "Type": "AWS::ECS::Service",
+            "DependsOn": ["HubListener", "HubFromBalancer", "HubSessionFromHub", "HubSessionTask"],
+            "Properties": {
+                "ServiceName": name,
+                "Cluster": {"Ref": "HubCluster"},
+                "TaskDefinition": {"Ref": "HubTask"},
+                "DesiredCount": 1,
+                "LaunchType": "FARGATE",
+                // One hub for a cluster, never two: the old one stops before the new starts.
+                "DeploymentConfiguration": {"MinimumHealthyPercent": 0, "MaximumPercent": 100},
+                "NetworkConfiguration": {"AwsvpcConfiguration": {
+                    "Subnets": subnets,
+                    "SecurityGroups": [get("HubSecurityGroup", "GroupId")],
+                    "AssignPublicIp": "DISABLED",
+                }},
+                "LoadBalancers": [{
+                    "ContainerName": "ucnb", "ContainerPort": HUB_PORT, "TargetGroupArn": {"Ref": "HubTargets"},
+                }],
+            },
+        }),
+    );
+    let outputs = vec![(
+        "HubAddress".to_owned(),
+        json!({
+            "Description": format!("Point {} at this", hub.domain),
+            "Value": get("HubLoadBalancer", "DNSName"),
+        }),
+    )];
+    (made, outputs)
 }
 
 /// A template of its own for the image repository, which must hold the image before
@@ -770,7 +1288,7 @@ mod tests {
         );
         assert!(!may.contains(r#""Resource":"*""#), "{may}");
         // The example's network is its own: none is made.
-        assert!(!made.contains_key("Network") && template.get("Outputs").is_none());
+        assert!(!made.contains_key("Network") && template["Outputs"].get("Subnets").is_none());
         let repository = repository(&infra).unwrap();
         let made_there = &repository["Resources"]["Repository"]["Properties"];
         assert_eq!(made_there["RepositoryName"], "ucnb");
@@ -819,11 +1337,144 @@ mod tests {
         let text = template.to_string();
         for sub in text.split("${").skip(1) {
             let name = sub.split(['}', '.']).next().unwrap();
+            // `Subnets` is the hub's own: a name its Fn::Sub gives a value to.
             assert!(
-                made.contains_key(name) || name.starts_with("AWS::"),
+                made.contains_key(name) || name.starts_with("AWS::") || name == "Subnets",
                 "${{{name}}} is not made"
             );
         }
+    }
+
+    #[test]
+    fn a_hub_is_made_behind_a_sign_in_and_given_its_own_settings() {
+        let infra: Infra = serde_norway::from_str(PLATFORM).unwrap();
+        let template = template(&infra).unwrap();
+        let made = template["Resources"].as_object().unwrap();
+
+        // Nobody reaches the hub without signing in, and the secret is not in the file.
+        let listener = &made["HubListener"]["Properties"];
+        assert_eq!(listener["Protocol"], "HTTPS");
+        assert_eq!(listener["DefaultActions"][0]["Type"], "authenticate-oidc");
+        assert_eq!(listener["DefaultActions"][1]["Type"], "forward");
+        let sign_in = &listener["DefaultActions"][0]["AuthenticateOidcConfig"];
+        assert_eq!(sign_in["OnUnauthenticatedRequest"], "authenticate");
+        assert_eq!(
+            sign_in["ClientSecret"],
+            "{{resolve:secretsmanager:arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/hub-oidc-AbCdEf:SecretString:client_secret}}"
+        );
+        // Internal, and let in only from the ranges named; each group only from the
+        // one before it.
+        assert_eq!(made["HubLoadBalancer"]["Properties"]["Scheme"], "internal");
+        let people = &made["HubBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"];
+        assert_eq!(people.as_array().unwrap().len(), 1);
+        assert_eq!(people[0]["CidrIp"], "10.0.0.0/8");
+        for group in ["HubSecurityGroup", "HubSessionSecurityGroup"] {
+            assert!(
+                made[group]["Properties"]
+                    .get("SecurityGroupIngress")
+                    .is_none(),
+                "{group}"
+            );
+        }
+        let way_in = |name: &str| {
+            let p = &made[name]["Properties"];
+            (
+                p["SourceSecurityGroupId"]["Fn::GetAtt"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                p["FromPort"].as_u64().unwrap(),
+            )
+        };
+        assert_eq!(
+            way_in("HubFromBalancer"),
+            ("HubBalancerSecurityGroup".to_owned(), 8640)
+        );
+        assert_eq!(
+            way_in("HubSessionFromHub"),
+            ("HubSecurityGroup".to_owned(), 8642)
+        );
+
+        // The hub alone reaches the notebooks; a session reaches what is named.
+        let may = |role: &str| {
+            made[role]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"].to_string()
+        };
+        assert!(may("HubRole").contains("HubNotebooks") && may("HubRole").contains("ecs:RunTask"));
+        assert!(
+            !may("HubSessionRole").contains("HubNotebooks")
+                && !may("HubSessionRole").contains("ecs:")
+        );
+        assert!(may("HubSessionRole").contains("trading-landing/prices*"));
+        // One hub for a cluster, never two.
+        let service = &made["HubService"]["Properties"];
+        assert_eq!(service["DesiredCount"], 1);
+        assert_eq!(service["DeploymentConfiguration"]["MaximumPercent"], 100);
+        assert_eq!(
+            service["NetworkConfiguration"]["AwsvpcConfiguration"]["AssignPublicIp"],
+            "DISABLED"
+        );
+
+        // What it is told of the place it runs in is a config the hub takes.
+        let told = made["HubTask"]["Properties"]["ContainerDefinitions"][0]["Environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["Name"] == "UCNB_CONFIG_EXTRA")
+            .unwrap();
+        let text = told["Value"]["Fn::Sub"][0].as_str().unwrap();
+        let text = text
+            .replace(
+                "${HubLoadBalancer}",
+                "arn:aws:elasticloadbalancing:eu-west-1:1:loadbalancer/app/h/1",
+            )
+            .replace("${AWS::Region}", "eu-west-1")
+            .replace("${Subnets}", "subnet-a\", \"subnet-b")
+            .replace("${HubSessionSecurityGroup.GroupId}", "sg-1");
+        assert!(!text.contains("${"), "{text}");
+        let cfg = crate::config::Config::parse(&text).unwrap();
+        assert_eq!(
+            cfg.hub.public_url.as_deref(),
+            Some("https://ucnb.example.com")
+        );
+        let ecs = cfg.hub.ecs.unwrap();
+        assert_eq!(
+            (ecs.cluster.as_str(), ecs.task_definition.as_str(), ecs.port),
+            ("ucnb-hub", "ucnb-hub-session", 8642)
+        );
+        assert_eq!(ecs.subnets, ["subnet-a", "subnet-b"]);
+        assert_eq!(cfg.hub.notebooks.unwrap().bucket, "ucnb-notebooks");
+        assert_eq!(cfg.hub.alb.unwrap().claim, "email");
+        assert_eq!(
+            template["Outputs"]["HubAddress"]["Value"]["Fn::GetAtt"][0],
+            "HubLoadBalancer"
+        );
+
+        // Mistakes are said: open to everyone by accident, a secret written down, no
+        // way in named, a size Fargate does not run, one zone for the load balancer.
+        let wrong = PLATFORM
+            .replace("allow: [10.0.0.0/8]", "allow: [0.0.0.0/0]")
+            .replace("client_secret: arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/hub-oidc-AbCdEf", "client_secret: s3cr3t")
+            .replace("session: {cpu: 1024, memory_mb: 4096}", "session: {cpu: 1024, memory_mb: 1000}")
+            .replace("subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]", "subnets: [subnet-0a1b2c3d]")
+            .replace("token_endpoint: https://", "token_endpoint: http://");
+        let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
+        let said = problems(&wrong).join("\n");
+        for part in [
+            "is everyone: say internet_facing: true",
+            "never the secret itself",
+            "is not a Fargate size",
+            "subnets in two zones",
+            "token_endpoint must start with https://",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        let none = PLATFORM.replace("allow: [10.0.0.0/8]", "allow: []");
+        let none: Infra = serde_norway::from_str(&none).unwrap();
+        assert!(
+            problems(&none)
+                .join("\n")
+                .contains("allow must list the address ranges")
+        );
     }
 
     #[test]
