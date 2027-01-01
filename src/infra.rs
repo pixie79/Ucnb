@@ -76,6 +76,18 @@ pub fn problems(infra: &Infra) -> Vec<String> {
     for problem in access_problems(&stack.access) {
         say(problem);
     }
+    // People's notebooks are the hub's alone: not a job's either.
+    let notebooks = infra
+        .hub
+        .as_ref()
+        .and_then(|hub| hub.notebooks_bucket.as_deref());
+    for place in stack.access.read.iter().chain(&stack.access.write) {
+        if notebooks.is_some() && notebooks == place.split('/').next() {
+            say(format!(
+                "access: {place:?} is the hub's notebooks bucket, which jobs are never given"
+            ));
+        }
+    }
     for (level, subscribers) in &stack.alerts {
         if subscribers.is_empty() {
             say(format!(
@@ -725,6 +737,24 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
     if infra.stack.is_none() {
         say("needs a stack section beside it: the hub is made by the same template".into());
     }
+    // Its names are its own: the jobs' cluster and task family are in the same template.
+    if let Some(fargate) = &infra.fargate {
+        let jobs = [
+            name_in(&fargate.cluster, "cluster/"),
+            name_in(&fargate.task_definition, "task-definition/"),
+        ];
+        let ours = [
+            hub.name.clone(),
+            format!("{}-service", hub.name),
+            format!("{}-session", hub.name),
+        ];
+        if let Some(both) = ours.iter().find(|name| jobs.contains(&name.as_str())) {
+            say(format!(
+                "name {:?} gives it {both:?}, which the jobs already use: choose another",
+                hub.name
+            ));
+        }
+    }
     let plain = |name: &str| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
@@ -1242,6 +1272,8 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
                 "LaunchType": "FARGATE",
                 // One hub for a cluster, never two: the old one stops before the new starts.
                 "DeploymentConfiguration": {"MinimumHealthyPercent": 0, "MaximumPercent": 100},
+                // Which ECS would otherwise switch on, and which needs room for a second.
+                "AvailabilityZoneRebalancing": "DISABLED",
                 "NetworkConfiguration": {"AwsvpcConfiguration": {
                     "Subnets": subnets,
                     "SecurityGroups": [get("HubSecurityGroup", "GroupId")],
@@ -1575,6 +1607,21 @@ mod tests {
             "401"
         );
         assert!(made["HubLoadBalancer"]["Properties"].get("Name").is_none());
+        let taken = PLATFORM.replace("name: ucnb-hub", "name: ucnb").replace(
+            "write: [risk-results]",
+            "write: [risk-results, ucnb-notebooks]",
+        );
+        let taken: Infra = serde_norway::from_str(&taken).unwrap();
+        let said = problems(&taken).join("\n");
+        assert!(
+            said.contains("which the jobs already use")
+                && said.contains("which jobs are never given"),
+            "{said}"
+        );
+        assert_eq!(
+            made["HubService"]["Properties"]["AvailabilityZoneRebalancing"],
+            "DISABLED"
+        );
         let dotted = PLATFORM.replace(
             "notebooks_bucket: ucnb-notebooks",
             "notebooks_bucket: ucnb.notebooks",

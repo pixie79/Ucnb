@@ -577,9 +577,7 @@ async fn pass(State(hub): State<Arc<Hub>>, mut req: Request) -> Response {
         return refuse(StatusCode::BAD_REQUEST, "bad request");
     };
     *req.uri_mut() = uri;
-    // The session checks that it is addressed as itself: let the client fill that in.
-    req.headers_mut().remove(header::HOST);
-    req.headers_mut().insert(header::AUTHORIZATION, bearer);
+    for_session(req.headers_mut(), bearer);
     match hub.client.request(req).await {
         Ok(res) => res.map(Body::new).into_response(),
         Err(e) => {
@@ -658,4 +656,48 @@ pub async fn serve(cfg: &Config, config_path: PathBuf) -> Result<()> {
     hub.people.lock().await.clear();
     hub.spares.lock().await.clear();
     Ok(())
+}
+
+/// A request's headers as its session is to see them.
+fn for_session(headers: &mut axum::http::HeaderMap, bearer: HeaderValue) {
+    // The session checks that it is addressed as itself: let the client fill that in.
+    headers.remove(header::HOST);
+    headers.insert(header::AUTHORIZATION, bearer);
+    // What a load balancer adds when it signs someone in is for the hub alone: the
+    // person's access token at the sign-in provider is not for their Python to read.
+    for name in [
+        "x-amzn-oidc-accesstoken",
+        "x-amzn-oidc-data",
+        "x-amzn-oidc-identity",
+    ] {
+        headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod session_headers {
+    use super::*;
+
+    #[test]
+    fn a_session_is_not_sent_what_the_load_balancer_added() {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("host", "ucnb.example.com"),
+            ("authorization", "Bearer theirs"),
+            ("x-amzn-oidc-accesstoken", "a token"),
+            ("x-amzn-oidc-data", "a.signed.token"),
+            ("x-amzn-oidc-identity", "1"),
+            ("content-type", "application/json"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        for_session(
+            &mut headers,
+            HeaderValue::from_static("Bearer the-session's"),
+        );
+        let mut left: Vec<&str> = headers.keys().map(|name| name.as_str()).collect();
+        left.sort();
+        assert_eq!(left, ["authorization", "content-type"]);
+        assert_eq!(headers["authorization"], "Bearer the-session's");
+    }
 }
