@@ -210,7 +210,7 @@ hub:
 | `internet_facing` | `true` for a load balancer the internet can reach. It is internal if left out, and then `0.0.0.0/0` under `allow` is refused. Needs `load_balancer_subnets`. |
 | `vpc`, `subnets` | The network and the private subnets the hub and sessions run in, in two zones. Leave both out to use the network `stack` makes. |
 | `load_balancer_subnets` | Subnets for the load balancer, in two zones. `subnets`, if left out. |
-| `oidc` | Who signs people in: the provider's `issuer` and three endpoints, the `client_id`, and `client_secret`. `scope` (`openid email` if left out) and `claim` (`email`) can be set too. |
+| `oidc` | Who signs people in: the provider's `issuer` and three endpoints, the `client_id`, and `client_secret`. `scope` (`openid email` if left out) and `claim` (`email`) can be set too. `claim` names each person's session and notebook folder for good: if your provider can give one person's email to another later, set `claim: sub`. |
 | `notebooks_bucket` | A bucket to make for people's notebooks. Leave out for none. |
 | `session` | Each person's session as a Fargate size. 1024 cpu and 4096 MB if left out. |
 | `access` | What a session may reach, each thing named, as under [`stack`](scheduling.md#what-is-locked-down). |
@@ -230,8 +230,9 @@ and, if named, the notebooks bucket.
   else gets in, and all three send only HTTPS out.
 - **The hub alone reaches the notebooks bucket.** A session's role gets
   what `access` names and nothing else.
-- **The hub's role** may start, find and stop tasks of the session's
-  task definition in its own cluster, and no others.
+- **The hub's role** may start tasks of the session's task definition,
+  and find, stop and tag tasks in the sessions' cluster. Its own task
+  runs in a second cluster (`<name>-service`), out of its own reach.
 
 ### What you still set
 

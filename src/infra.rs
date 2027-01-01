@@ -63,11 +63,7 @@ pub fn problems(infra: &Infra) -> Vec<String> {
         ));
     }
     if let Some(network) = &stack.network {
-        let prefix = network
-            .cidr
-            .split_once('/')
-            .and_then(|(_, bits)| bits.parse::<u8>().ok());
-        if !prefix.is_some_and(|bits| (16..=22).contains(&bits)) {
+        if !range_bits(&network.cidr).is_some_and(|bits| (16..=22).contains(&bits)) {
             say(format!(
                 "network: cidr {:?} must be a block from /16 to /22, such as 10.40.0.0/16",
                 network.cidr
@@ -131,8 +127,33 @@ fn access_problems(access: &Access) -> Vec<String> {
 /// nothing else may.
 fn one_secret(arn: &str) -> bool {
     let named = arn.strip_suffix("-??????").unwrap_or(arn);
-    let name = named.split_once(":secret:").map_or("", |(_, name)| name);
-    arn.starts_with("arn:") && !name.is_empty() && !named.contains(['*', '?'])
+    // arn : partition : secretsmanager : region : account : secret : name, and no more.
+    let parts: Vec<&str> = named.split(':').collect();
+    let [
+        "arn",
+        partition,
+        "secretsmanager",
+        region,
+        account,
+        "secret",
+        name,
+    ] = parts[..]
+    else {
+        return false;
+    };
+    !named.contains(['*', '?'])
+        && !partition.is_empty()
+        && !region.is_empty()
+        && account.len() == 12
+        && account.chars().all(|c| c.is_ascii_digit())
+        && !name.is_empty()
+}
+
+/// The prefix length of an IPv4 address range, such as 10.0.0.0/8.
+fn range_bits(range: &str) -> Option<u8> {
+    let (address, bits) = range.split_once('/')?;
+    address.parse::<std::net::Ipv4Addr>().ok()?;
+    bits.parse::<u8>().ok().filter(|bits| *bits <= 32)
 }
 
 /// The policy statements for what `access` names.
@@ -192,7 +213,8 @@ fn private_bucket(name: &str, bucket: &str) -> [(String, Value); 2] {
         ),
         (
             format!("{name}Policy"),
-            json!({"Type": "AWS::S3::BucketPolicy", "Properties": {
+            // Kept with the bucket: a kept bucket without it would take plain HTTP.
+            json!({"Type": "AWS::S3::BucketPolicy", "DeletionPolicy": "Retain", "UpdateReplacePolicy": "Retain", "Properties": {
                 "Bucket": {"Ref": name},
                 "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
                     "Effect": "Deny",
@@ -705,9 +727,12 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
     let plain = |name: &str| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
-    if !plain(&hub.name) || hub.name.len() > 24 {
+    // A load balancer's name may not start or end with -, or start with internal-.
+    let edges =
+        hub.name.starts_with('-') || hub.name.ends_with('-') || hub.name.starts_with("internal-");
+    if !plain(&hub.name) || hub.name.len() > 24 || edges {
         say(format!(
-            "name {:?} may use letters, digits and -, 24 at most",
+            "name {:?} may use letters, digits and - (not at either end, and not starting internal-), 24 at most",
             hub.name
         ));
     }
@@ -731,9 +756,7 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
         say("allow must list the address ranges let in, such as 10.0.0.0/8".into());
     }
     for range in &hub.allow {
-        let bits = range
-            .split_once('/')
-            .and_then(|(_, bits)| bits.parse::<u8>().ok());
+        let bits = range_bits(range);
         if bits.is_none() {
             say(format!(
                 "allow: {range:?} must be an address range, such as 10.0.0.0/8"
@@ -803,13 +826,23 @@ fn hub_problems(infra: &Infra) -> Vec<String> {
     for problem in access_problems(&hub.access) {
         say(problem);
     }
+    // The hub alone reaches people's notebooks: a session given the bucket could read
+    // everyone's.
+    for place in hub.access.read.iter().chain(&hub.access.write) {
+        if hub.notebooks_bucket.as_deref() == place.split('/').next() {
+            say(format!(
+                "access: {place:?} is the notebooks bucket, which sessions are never given"
+            ));
+        }
+    }
     out
 }
 
 /// Whether Fargate runs a task of this size.
 fn fargate_size(cpu: u32, memory_mb: u32) -> Option<()> {
     let (low, high, step) = match cpu {
-        256 => (512, 2048, 512),
+        // The smallest comes in three sizes only.
+        256 => return [512, 1024, 2048].contains(&memory_mb).then_some(()),
         512 => (1024, 4096, 1024),
         1024 => (2048, 8192, 1024),
         2048 => (4096, 16384, 1024),
@@ -962,6 +995,12 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
         "HubCluster",
         json!({"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": name}}),
     );
+    // The hub's own task runs in a cluster apart, so that what the hub may do to
+    // tasks (describe, stop, tag) reaches sessions and never itself.
+    add(
+        "HubServiceCluster",
+        json!({"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": format!("{name}-service")}}),
+    );
     add("HubLogs", logs(format!("/ecs/{name}")));
     add("HubSessionLogs", logs(format!("/ecs/{session_family}")));
 
@@ -1097,7 +1136,12 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
                 "HubSessionLogs",
                 SESSION_PORT,
                 json!({
-                    "Environment": [{"Name": "UCNB_CONFIG", "Value": hub.config}],
+                    // A session needs the address too: Databricks sends the browser
+                    // back to it after a sign-in.
+                    "Environment": [
+                        {"Name": "UCNB_CONFIG", "Value": hub.config},
+                        {"Name": "UCNB_CONFIG_EXTRA", "Value": format!("[hub]\npublic_url = \"https://{}\"\n", hub.domain)},
+                    ],
                 }),
             ),
         ),
@@ -1131,7 +1175,7 @@ fn hub(infra: &Infra, hub: &HubStack, image: &str) -> (Named, Named) {
             "DependsOn": ["HubListener", "HubFromBalancer", "HubSessionFromHub", "HubSessionTask"],
             "Properties": {
                 "ServiceName": name,
-                "Cluster": {"Ref": "HubCluster"},
+                "Cluster": {"Ref": "HubServiceCluster"},
                 "TaskDefinition": {"Ref": "HubTask"},
                 "DesiredCount": 1,
                 "LaunchType": "FARGATE",
@@ -1405,6 +1449,65 @@ mod tests {
                 && !may("HubSessionRole").contains("ecs:")
         );
         assert!(may("HubSessionRole").contains("trading-landing/prices*"));
+        // The hub's own task is in a cluster apart from the one it may act in, and the
+        // session is told the address too.
+        assert_eq!(
+            made["HubService"]["Properties"]["Cluster"],
+            json!({"Ref": "HubServiceCluster"})
+        );
+        assert!(
+            may("HubRole").contains(":task/ucnb-hub/*")
+                && !may("HubRole").contains("ucnb-hub-service")
+        );
+        let told =
+            &made["HubSessionTask"]["Properties"]["ContainerDefinitions"][0]["Environment"][1];
+        assert_eq!(
+            told["Value"],
+            "[hub]\npublic_url = \"https://ucnb.example.com\"\n"
+        );
+        assert_eq!(made["HubNotebooksPolicy"]["DeletionPolicy"], "Retain");
+        for (cpu, memory_mb, sold) in [
+            (256, 1536, false),
+            (256, 2048, true),
+            (1024, 4096, true),
+            (1024, 1000, false),
+        ] {
+            assert_eq!(
+                fargate_size(cpu, memory_mb).is_some(),
+                sold,
+                "{cpu} {memory_mb}"
+            );
+        }
+        for (range, bits) in [
+            ("10.0.0.0/8", Some(8)),
+            ("not-an-ip/24", None),
+            ("10.0.0.0/33", None),
+            ("10.0.0.0", None),
+        ] {
+            assert_eq!(range_bits(range), bits, "{range}");
+        }
+        for (arn, one) in [
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:a/b-AbCdEf",
+                true,
+            ),
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:a-??????",
+                true,
+            ),
+            ("arn:aws:s3:eu-west-1:123456789012:secret:a", false),
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:a:SecretString:x",
+                false,
+            ),
+            ("arn:aws:secretsmanager:eu-west-1:12345:secret:a", false),
+            (
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:",
+                false,
+            ),
+        ] {
+            assert_eq!(one_secret(arn), one, "{arn}");
+        }
         // One hub for a cluster, never two.
         let service = &made["HubService"]["Properties"];
         assert_eq!(service["DesiredCount"], 1);
@@ -1456,7 +1559,9 @@ mod tests {
             .replace("client_secret: arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/hub-oidc-AbCdEf", "client_secret: s3cr3t")
             .replace("session: {cpu: 1024, memory_mb: 4096}", "session: {cpu: 1024, memory_mb: 1000}")
             .replace("subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]", "subnets: [subnet-0a1b2c3d]")
-            .replace("token_endpoint: https://", "token_endpoint: http://");
+            .replace("token_endpoint: https://", "token_endpoint: http://")
+            .replace("read: [trading-landing/prices]\n", "read: [trading-landing/prices, ucnb-notebooks/notebooks]\n")
+            .replace("name: ucnb-hub", "name: internal-hub");
         let wrong: Infra = serde_norway::from_str(&wrong).unwrap();
         let said = problems(&wrong).join("\n");
         for part in [
@@ -1465,6 +1570,8 @@ mod tests {
             "is not a Fargate size",
             "subnets in two zones",
             "token_endpoint must start with https://",
+            "is the notebooks bucket, which sessions are never given",
+            "not starting internal-",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }

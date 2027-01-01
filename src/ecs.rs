@@ -225,7 +225,9 @@ impl Ecs {
         let mut arns = Vec::new();
         let mut next = Value::Null;
         loop {
-            let mut body = json!({"cluster": self.cfg.cluster, "startedBy": STARTED_BY, "desiredStatus": "RUNNING"});
+            // ECS takes startedBy only as the one filter; without another it lists
+            // the tasks it wants running.
+            let mut body = json!({"cluster": self.cfg.cluster, "startedBy": STARTED_BY});
             if !next.is_null() {
                 body["nextToken"] = next;
             }

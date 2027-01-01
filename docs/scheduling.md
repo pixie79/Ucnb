@@ -176,7 +176,7 @@ template: deploying it is your own pipeline's work.
 
 ```yaml
 stack:
-  image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.20.0
+  image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.21.0
   history_bucket: ucnb-history
   repository: ucnb
   access:
