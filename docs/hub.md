@@ -25,7 +25,8 @@ Set it up in this order:
 4. [Where sessions run](#where-sessions-run): processes on one machine, or a container each on ECS.
 
 **Not yet run on AWS**: ECS, the load balancer's token and the bucket are
-tested against stand-ins.
+tested against stand-ins. On AWS, [the template](#on-aws-from-the-template)
+makes all of it and sets steps 1, 3 and 4 for you.
 
 | Setting | Meaning |
 |---|---|
@@ -169,3 +170,87 @@ security_groups = ["sg-0abc"]
   network path to the tasks, to the hub.
 - Stopping the hub leaves its tasks running for the next hub. If you
   remove a hub for good, stop the tasks started by `ucnb-hub` yourself.
+
+
+## On AWS, from the template
+
+`ucnb jobs infra` (see [the infrastructure template](scheduling.md#the-infrastructure-template))
+makes a hub too, from a `hub` section in `infra/platform.yaml` beside
+`stack`. The template has been checked with cfn-lint and never deployed.
+
+```yaml
+hub:
+  name: ucnb-hub
+  config: /etc/ucnb/config.toml
+  domain: ucnb.example.com
+  certificate: arn:aws:acm:eu-west-1:123456789012:certificate/0a1b2c3d-0000-4000-8000-000000000000
+  allow: [10.0.0.0/8]
+  vpc: vpc-0a1b2c3d
+  subnets: [subnet-0a1b2c3d, subnet-1a2b3c4d]
+  oidc:
+    issuer: https://login.example.com/oauth2/default
+    authorization_endpoint: https://login.example.com/oauth2/default/v1/authorize
+    token_endpoint: https://login.example.com/oauth2/default/v1/token
+    user_info_endpoint: https://login.example.com/oauth2/default/v1/userinfo
+    client_id: 0oa1b2c3d4e5f6g7h8i9
+    client_secret: arn:aws:secretsmanager:eu-west-1:123456789012:secret:ucnb/hub-oidc-AbCdEf
+  notebooks_bucket: ucnb-notebooks
+  session: {cpu: 1024, memory_mb: 4096}
+  access:
+    read: [trading-landing/prices]
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | What its resources are called. `ucnb-hub` if left out. |
+| `image` | The image the hub and sessions run. The stack's, if left out. |
+| `config` | Where the config file is inside the image. |
+| `domain`, `certificate` | The name people open it at, and the ACM certificate for that name. |
+| `allow` | The address ranges let in to the load balancer. Nothing is assumed: an empty list is refused. |
+| `internet_facing` | `true` for a load balancer the internet can reach. It is internal if left out, and then `0.0.0.0/0` under `allow` is refused. Needs `load_balancer_subnets`. |
+| `vpc`, `subnets` | The network and the private subnets the hub and sessions run in, in two zones. Leave both out to use the network `stack` makes. |
+| `load_balancer_subnets` | Subnets for the load balancer, in two zones. `subnets`, if left out. They must cover every zone `subnets` is in: the hub's one task may start in any of those. |
+| `oidc` | Who signs people in: the provider's `issuer` and three endpoints, the `client_id`, and `client_secret`. `scope` (`openid email` if left out) and `claim` (`email`) can be set too. `claim` names each person's session and notebook folder for good: if your provider can give one person's email to another later, set `claim: sub`. |
+| `notebooks_bucket` | A bucket to make for people's notebooks: lower-case letters, digits and `-`, no dots. Leave out for none. |
+| `session` | Each person's session as a Fargate size. 1024 cpu and 4096 MB if left out. |
+| `access` | What a session may reach, each thing named, as under [`stack`](scheduling.md#what-is-locked-down). |
+
+What it makes: the load balancer with an HTTPS listener that signs
+everyone in before anything reaches the hub; the hub as a service of one
+task; the task definition a session runs as; a cluster, roles, log groups
+and, if named, the notebooks bucket.
+
+- **The client secret is never in the file or the template.**
+  `client_secret` is the ARN of a Secrets Manager secret whose value is
+  JSON with a `client_secret` key. CloudFormation reads it when the stack
+  is made.
+- **Three security groups, each let in only from the one before it**:
+  people reach the load balancer on 443 from the ranges under `allow`,
+  the load balancer reaches the hub, the hub reaches sessions. Nothing
+  else gets in, and all three send only HTTPS out.
+- **The hub alone reaches the notebooks bucket.** A session's role gets
+  what `access` names and nothing else.
+- **The hub's role** may start tasks of the session's task definition,
+  and find, stop and tag tasks in the sessions' cluster. Its own task
+  runs in a second cluster (`<name>-service`), out of its own reach.
+
+### What you still set
+
+The template tells the hub where it runs, through `UCNB_CONFIG_EXTRA`: a
+piece of config laid over the file in the image. It sets `listen`,
+`public_url`, `[hub.alb]`, `[hub.ecs]` and `[hub.notebooks]`, so leave
+those out of the file. The file keeps what is yours: the workspaces,
+`idle_seconds`, `spare`, `max_sessions` and the rest.
+
+Then:
+
+1. Register `https://<domain>/oauth2/idpresponse` as the redirect
+   address with your sign-in provider.
+2. Point the domain at the stack's `HubAddress` output.
+3. For "Sign in with browser" to Databricks, register
+   `https://<domain>/api/auth/callback` as in
+   [Signing in to Databricks](#signing-in-to-databricks).
+
+The load balancer must be able to reach the sign-in provider over HTTPS:
+with an internal load balancer that means a route out (a NAT gateway)
+from its subnets.

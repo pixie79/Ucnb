@@ -499,10 +499,16 @@ mod ecs {
                     json!({"tasks": tasks, "failures": []})
                 }
                 "ListTasks" => {
-                    assert_eq!(
-                        (&body["startedBy"], &body["desiredStatus"]),
-                        (&json!("ucnb-hub"), &json!("RUNNING"))
-                    );
+                    // As ECS has it: startedBy is the only filter it takes with it.
+                    assert_eq!(body["startedBy"], "ucnb-hub");
+                    let filters = [
+                        "desiredStatus",
+                        "family",
+                        "launchType",
+                        "serviceName",
+                        "containerInstance",
+                    ];
+                    assert!(filters.iter().all(|f| body.get(f).is_none()), "{body}");
                     let arns: Vec<String> = (0..cloud.tasks.len())
                         .filter(|i| !cloud.tasks[*i].stopped)
                         .map(|i| format!("arn:aws:ecs:eu-west-1:1:task/jobs/{i}"))
@@ -748,6 +754,20 @@ async fn a_load_balancers_token_is_checked() {
 
     let good = token(&real, header.clone(), alice.clone());
     assert_eq!(ask("x-amzn-oidc-data", good.clone()).await, StatusCode::OK);
+    // As a load balancer sends it: the expiry in the signed header, none in the claims.
+    let mut dated = header.clone();
+    dated["exp"] = json!(later);
+    let as_sent = token(
+        &real,
+        dated,
+        json!({"email": "alice@example.com", "sub": "1"}),
+    );
+    assert_eq!(ask("x-amzn-oidc-data", as_sent).await, StatusCode::OK);
+    // The expiry written as text, as AWS's own example has it.
+    let mut texted = header.clone();
+    texted["exp"] = json!(later.to_string());
+    let as_text = token(&real, texted, json!({"email": "alice@example.com"}));
+    assert_eq!(ask("x-amzn-oidc-data", as_text).await, StatusCode::OK);
 
     // The same token with another name put in it.
     let parts: Vec<&str> = good.split('.').collect();
@@ -793,6 +813,14 @@ async fn a_load_balancers_token_is_checked() {
                 header.clone(),
                 json!({"email": "alice@example.com", "exp": later - 600}),
             ),
+        ),
+        (
+            "expired by its header",
+            token(&real, with(("exp", json!(later - 600))), alice.clone()),
+        ),
+        (
+            "an expiry that is not one, beside a good one",
+            token(&real, with(("exp", json!("soon"))), alice.clone()),
         ),
         (
             "no expiry",

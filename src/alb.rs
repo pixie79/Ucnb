@@ -123,7 +123,22 @@ impl Alb {
             .map_err(|_| anyhow::anyhow!("the token's signature is wrong"))?;
         let claims: Value = serde_json::from_slice(&part(body)?).context("not a token")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        if claims["exp"].as_u64().is_none_or(|exp| exp <= now) {
+        // The load balancer puts the expiry in the signed header; some tokens carry
+        // one among the claims too. There must be one, and none may have passed.
+        let mut dated = false;
+        for exp in [&header["exp"], &claims["exp"]] {
+            // A number, or a number written as text; anything else is no expiry at all.
+            let at = match exp {
+                Value::Null => continue,
+                Value::String(text) => text.parse::<u64>().ok(),
+                other => other.as_u64(),
+            };
+            if at.is_none_or(|at| at <= now) {
+                bail!("the token has expired");
+            }
+            dated = true;
+        }
+        if !dated {
             bail!("the token has expired");
         }
         match claims[&self.cfg.claim].as_str().map(str::trim) {

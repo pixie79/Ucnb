@@ -40,6 +40,100 @@ pub struct Infra {
     /// What `ucnb jobs infra` makes: without it the resources above are someone else's.
     #[serde(default)]
     pub stack: Option<Stack>,
+    /// A hub for the team, made by the same template: a load balancer that signs people
+    /// in, the hub's service and the task each person's session runs as.
+    #[serde(default)]
+    pub hub: Option<HubStack>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubStack {
+    /// What its resources are named, and named from.
+    #[serde(default = "hub_name")]
+    pub name: String,
+    /// The image the hub and its sessions run: the stack's, if left out.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Where the config file is inside the image.
+    pub config: String,
+    /// The name people open it at, such as ucnb.example.com.
+    pub domain: String,
+    /// The ACM certificate for that name.
+    pub certificate: String,
+    /// Reachable from the internet, not only from inside the network.
+    #[serde(default)]
+    pub internet_facing: bool,
+    /// The address ranges let in to the load balancer.
+    pub allow: Vec<String>,
+    /// The network it runs in: the one the stack makes, if left out.
+    #[serde(default)]
+    pub vpc: Option<String>,
+    /// Private subnets for the hub and the sessions.
+    #[serde(default)]
+    pub subnets: Vec<String>,
+    /// Subnets in two zones for the load balancer: `subnets`, if left out.
+    #[serde(default)]
+    pub load_balancer_subnets: Vec<String>,
+    pub oidc: Oidc,
+    /// A bucket to make for people's notebooks.
+    #[serde(default)]
+    pub notebooks_bucket: Option<String>,
+    #[serde(default)]
+    pub session: Size,
+    /// What a session may read and write, each thing named.
+    #[serde(default)]
+    pub access: Access,
+    #[serde(default = "a_month")]
+    pub log_retention_days: u32,
+}
+
+fn hub_name() -> String {
+    "ucnb-hub".to_owned()
+}
+
+/// Who signs people in at the load balancer.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oidc {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub user_info_endpoint: String,
+    pub client_id: String,
+    /// The Secrets Manager secret that holds the client secret, under the key
+    /// `client_secret`. The secret itself is never written down here.
+    pub client_secret: String,
+    #[serde(default = "oidc_scope")]
+    pub scope: String,
+    /// Which of the person's details names them.
+    #[serde(default = "oidc_claim")]
+    pub claim: String,
+}
+
+fn oidc_scope() -> String {
+    "openid email".to_owned()
+}
+
+fn oidc_claim() -> String {
+    "email".to_owned()
+}
+
+/// Each person's session: a Fargate size.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Size {
+    pub cpu: u32,
+    pub memory_mb: u32,
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self {
+            cpu: 1024,
+            memory_mb: 4096,
+        }
+    }
 }
 
 /// What the generated CloudFormation template needs beyond the names above.

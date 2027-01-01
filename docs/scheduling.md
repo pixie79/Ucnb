@@ -96,6 +96,7 @@ fold_history: lambda
 | `fargate` | Cluster, task definition, the container's name in it, subnets and security groups. `public_ip: true` if the subnets have no NAT. Leave out if there is none. |
 | `fold_history` | `lambda` or `fargate`: keep an hourly schedule that runs `ucnb jobs fold` there (see [run history](run-history.md)). Leave out for none. |
 | `stack` | What `ucnb jobs infra` makes (see [the infrastructure template](#the-infrastructure-template)). Leave out if all of the above is made some other way. |
+| `hub` | A [hub](hub.md#on-aws-from-the-template) for the team, made by the same template. Needs `stack`. Leave out for none. |
 
 ## 3. Plan and apply
 
@@ -175,7 +176,7 @@ template: deploying it is your own pipeline's work.
 
 ```yaml
 stack:
-  image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.20.0
+  image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/ucnb:0.21.0
   history_bucket: ucnb-history
   repository: ucnb
   access:
